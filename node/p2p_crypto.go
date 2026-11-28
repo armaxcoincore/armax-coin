@@ -41,8 +41,27 @@ func SetStrictTLS(enforce bool) {
 	}
 }
 
-// IsStrictTLS returns whether strict TLS 1.3 transport is enforced
+// IsStrictTLS returns whether strict TLS 1.3 transport is enforced, either by an explicit
+// SetStrictTLS(true) call or because a registered PeerServer has RequireTLS set. Deriving the
+// second case from the registry keeps the policy tied to the live server instance, so an
+// embedded node started with RequireTLS=false is not affected by an earlier instance.
 func IsStrictTLS() bool {
+	if isStrictTLSFlag() {
+		return true
+	}
+	peerServersMu.RLock()
+	defer peerServersMu.RUnlock()
+	for _, ps := range peerServers {
+		if ps != nil && ps.RequireTLS {
+			return true
+		}
+	}
+	return false
+}
+
+// isStrictTLSFlag reports only the explicit global flag. It never touches the PeerServer
+// registry, so it is safe to call while peerServersMu is already held.
+func isStrictTLSFlag() bool {
 	return atomic.LoadInt32(&strictTLS) == 1
 }
 

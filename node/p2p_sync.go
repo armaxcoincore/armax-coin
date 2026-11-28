@@ -206,7 +206,8 @@ func resolvePeerServer(netID string) (*PeerServer, error) {
 			return nil, fmt.Errorf("cannot route P2P traffic for network %q: no server registered and active servers enforce strict TLS/TOFU (unauthenticated dial refused)", netID)
 		}
 	}
-	if IsStrictTLS() {
+	// peerServersMu is held here; the loop above already covered registered RequireTLS servers.
+	if isStrictTLSFlag() {
 		return nil, fmt.Errorf("cannot route P2P traffic for network %q: strict TLS is enforced globally (unauthenticated dial refused)", netID)
 	}
 

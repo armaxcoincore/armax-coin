@@ -1846,9 +1846,9 @@ func InitServerFromConfig(bc *core.Blockchain, cfg *Config) (*PeerServer, *Serve
 	}
 
 	// 4. Strict TLS 1.3 Transport Setting [N-08, N-18]
-	if cfg.RequireTLS {
-		SetStrictTLS(true)
-	}
+	// cfg.RequireTLS is applied per instance via peerServer.RequireTLS below; IsStrictTLS()
+	// derives the global policy from registered servers, so the one-way global flag is not
+	// set here and cannot leak into a later InitServerFromConfig(RequireTLS: false).
 
 	// Resolve effective data directory [P1-A]
 	effectiveDataDir := cfg.DataDir
