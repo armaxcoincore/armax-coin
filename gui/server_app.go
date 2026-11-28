@@ -1323,6 +1323,19 @@ func handleWalletInfo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// newPassphraseErrorMessage maps a wallet.ValidateNewKeystorePassphrase error to the message the
+// GUI has always shown, so the shared policy does not change user-facing text.
+func newPassphraseErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, wallet.ErrPassphraseTooShort):
+		return fmt.Sprintf("Passphrase must be at least %d characters", wallet.MinKeystorePassphraseLength)
+	case errors.Is(err, wallet.ErrLegacyPassphrase):
+		return "Cannot use insecure legacy default passphrase"
+	default:
+		return "Invalid passphrase"
+	}
+}
+
 func handleWalletCreate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1337,12 +1350,8 @@ func handleWalletCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		return
 	}
-	if len(req.Passphrase) < 12 {
-		http.Error(w, "Passphrase must be at least 12 characters", http.StatusBadRequest)
-		return
-	}
-	if wallet.IsLegacyPassphrase(req.Passphrase) {
-		http.Error(w, "Cannot use insecure legacy default passphrase", http.StatusBadRequest)
+	if err := wallet.ValidateNewKeystorePassphrase(req.Passphrase); err != nil {
+		http.Error(w, newPassphraseErrorMessage(err), http.StatusBadRequest)
 		return
 	}
 
@@ -1394,12 +1403,8 @@ func handleWalletRestore(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Mnemonic cannot be empty", http.StatusBadRequest)
 		return
 	}
-	if len(req.Passphrase) < 12 {
-		http.Error(w, "Passphrase must be at least 12 characters", http.StatusBadRequest)
-		return
-	}
-	if wallet.IsLegacyPassphrase(req.Passphrase) {
-		http.Error(w, "Cannot use insecure legacy default passphrase", http.StatusBadRequest)
+	if err := wallet.ValidateNewKeystorePassphrase(req.Passphrase); err != nil {
+		http.Error(w, newPassphraseErrorMessage(err), http.StatusBadRequest)
 		return
 	}
 

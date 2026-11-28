@@ -36,18 +36,28 @@ func IsLegacyPassphrase(passphrase string) bool {
 }
 
 // MinKeystorePassphraseLength is the minimum length of a passphrase protecting a newly written
-// keystore. It matches the rule already enforced by WalletManager and MigrateKeystorePassphrase.
+// keystore.
 const MinKeystorePassphraseLength = 12
 
-// ValidateNewKeystorePassphrase applies the policy for a passphrase that will protect a newly
-// created or restored keystore: at least MinKeystorePassphraseLength characters and not the
-// legacy default passphrase. Unlocking an existing keystore is not subject to this policy.
+var (
+	// ErrPassphraseTooShort reports a new keystore passphrase shorter than
+	// MinKeystorePassphraseLength.
+	ErrPassphraseTooShort = fmt.Errorf("passphrase must be at least %d characters", MinKeystorePassphraseLength)
+	// ErrLegacyPassphrase reports a new keystore passphrase equal to the legacy default.
+	ErrLegacyPassphrase = errors.New("cannot use insecure legacy default passphrase")
+)
+
+// ValidateNewKeystorePassphrase applies the single policy for a passphrase that will protect a
+// newly written keystore (create, restore, import, passphrase migration): at least
+// MinKeystorePassphraseLength characters and not the legacy default passphrase. It returns
+// ErrPassphraseTooShort or ErrLegacyPassphrase. Unlocking an existing keystore is not subject to
+// this policy.
 func ValidateNewKeystorePassphrase(passphrase string) error {
 	if len(passphrase) < MinKeystorePassphraseLength {
-		return fmt.Errorf("passphrase must be at least %d characters", MinKeystorePassphraseLength)
+		return ErrPassphraseTooShort
 	}
 	if IsLegacyPassphrase(passphrase) {
-		return errors.New("cannot use insecure legacy default passphrase")
+		return ErrLegacyPassphrase
 	}
 	return nil
 }
@@ -68,13 +78,10 @@ func IsKeystoreUsingLegacyPassphrase(filePath string) bool {
 }
 
 // MigrateKeystorePassphrase upgrades an existing keystore protected by oldPassphrase
-// to a new secure passphrase (minimum 12 characters, non-empty, and distinct from legacy passphrase) [L3-1].
+// to a new passphrase that satisfies ValidateNewKeystorePassphrase [L3-1].
 func MigrateKeystorePassphrase(filePath, oldPassphrase, newPassphrase string) (*Wallet, error) {
-	if len(newPassphrase) < 12 {
-		return nil, errors.New("new passphrase must be at least 12 characters")
-	}
-	if IsLegacyPassphrase(newPassphrase) {
-		return nil, errors.New("cannot migrate to the insecure legacy default passphrase")
+	if err := ValidateNewKeystorePassphrase(newPassphrase); err != nil {
+		return nil, fmt.Errorf("cannot migrate keystore to the new passphrase: %w", err)
 	}
 
 	w, err := DecryptAndLoadKeystore(oldPassphrase, filePath)
