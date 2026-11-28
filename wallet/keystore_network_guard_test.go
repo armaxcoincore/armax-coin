@@ -32,6 +32,23 @@ func writeTestnetKeystore(t *testing.T) (string, string) {
 	return path, w.Address
 }
 
+// writeTestnetV1Keystore creates a version 1 keystore (no network tag, no associated data) on
+// Testnet, as earlier releases wrote them, and returns its path and wallet address.
+func writeTestnetV1Keystore(t *testing.T) (string, string) {
+	t.Helper()
+	if err := core.SetNetwork("testnet"); err != nil {
+		t.Fatalf("SetNetwork(testnet): %v", err)
+	}
+	w, err := NewWallet()
+	if err != nil {
+		t.Fatalf("NewWallet: %v", err)
+	}
+	defer w.Zeroize()
+	path := filepath.Join(t.TempDir(), "guard_v1.json")
+	writeV1Keystore(t, w, networkGuardPass, path)
+	return path, w.Address
+}
+
 // rewriteKeystoreField sets (or deletes, when value is nil) a top-level keystore JSON field.
 func rewriteKeystoreField(t *testing.T, path, field string, value any) {
 	t.Helper()
@@ -92,8 +109,7 @@ func TestKeystoreNetworkGuard_LegacyUntagged(t *testing.T) {
 	core.SetNetworkForTesting(true)
 	t.Cleanup(func() { core.SetNetworkForTesting(false) })
 
-	path, addr := writeTestnetKeystore(t)
-	rewriteKeystoreField(t, path, "network", nil)
+	path, addr := writeTestnetV1Keystore(t)
 
 	w, err := DecryptAndLoadKeystore(networkGuardPass, path)
 	if err != nil || w.Address != addr {
@@ -140,13 +156,15 @@ func TestKeystoreNetworkGuard_ExplicitOverride(t *testing.T) {
 }
 
 // TestKeystoreNetworkGuard_TagMustMatchAddress verifies a network tag that contradicts the stored
-// address prefix is treated as tampering.
+// address prefix is treated as tampering. It uses a version 1 keystore, where a hand-written tag
+// is not covered by associated data; on version 2 any edit of the tag fails decryption (see
+// TestKeystoreV2_MetadataBoundByAAD).
 func TestKeystoreNetworkGuard_TagMustMatchAddress(t *testing.T) {
 	core.LockNetworkForTesting(t)
 	core.SetNetworkForTesting(true)
 	t.Cleanup(func() { core.SetNetworkForTesting(false) })
 
-	path, _ := writeTestnetKeystore(t)
+	path, _ := writeTestnetV1Keystore(t)
 	rewriteKeystoreField(t, path, "network", "ARMX-MAINNET-1")
 	if _, err := DecryptAndLoadKeystore(networkGuardPass, path); err == nil || !strings.Contains(err.Error(), "integrity failure") {
 		t.Fatalf("expected integrity failure for contradictory network tag, got %v", err)
