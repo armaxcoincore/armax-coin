@@ -55,7 +55,7 @@ func FloorDiv(a, b int64) int64 {
 //	exponent = FloorDiv(driftSeconds * 65536, tau)
 //	shifts = exponent >> 16
 //	fraction = exponent & 0xffff
-//	factor = 65536 + ((1957664074821 * fraction + 971821376 * fraction^2 + 5127 * fraction^3 + 2^47) >> 48)
+//	factor = 65536 + ((195766423245049 * fraction + 971821376 * fraction^2 + 5127 * fraction^3 + 2^47) >> 48)
 //	target = (anchorTarget * factor) >> 16
 //	if shifts >= 0: target <<= shifts
 //	if shifts < 0:  target >>= (-shifts)
@@ -257,6 +257,15 @@ func ASERTDriftCacheLen() int {
 
 // CalculateArmaxASERTTarget evaluates the Armax-ASERT-AW consensus target for a candidate block
 // at nextIndex with candidateTimestamp on top of chain.
+//
+// Timestamp model: the schedule drift is stepped from the tip to the candidate using the
+// candidate's own timestamp. The canonical aserti3-2d uses the parent's timestamp instead, so
+// here the target a block must meet depends on the timestamp that block carries. The accepted
+// timestamp range is bounded by the consensus timestamp rules (median-time-past floor and the
+// future-timestamp limit), which bounds how far the candidate timestamp can shift the target.
+// Both the miner template and block validation evaluate this function with the same inputs, so
+// the behavior is deterministic and consensus-identical; changing it to a parent-timestamp model
+// would be a consensus change that needs a new activation height.
 func CalculateArmaxASERTTarget(chain []Block, nextIndex int, candidateTimestamp int64) *big.Int {
 	rawAct := GetASERTActivationHeight()
 	if rawAct < 0 || rawAct > math.MaxInt32 || nextIndex <= 0 {
