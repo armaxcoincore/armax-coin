@@ -7,12 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/node"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
@@ -203,39 +205,16 @@ func main() {
 		}
 	}
 
-	daemonHost := "127.0.0.1"
-	daemonPort := activeNet.RPCPort
+	defaultDaemonPort := activeNet.RPCPort
 	if effRPCPort != "" {
-		daemonPort = effRPCPort
+		defaultDaemonPort = effRPCPort
 	}
-	// Parse positional host:port arguments if passed (e.g. -daemon 127.0.0.1:19333 or 127.0.0.1:19333)
-	for _, arg := range flag.Args() {
-		if strings.Contains(arg, ":") {
-			parts := strings.Split(arg, ":")
-			if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-				daemonHost = parts[0]
-				daemonPort = parts[1]
-				break
-			}
-		}
-	}
-	daemonRPCURL := "http://" + daemonHost + ":" + daemonPort
+	// Positional daemon argument (e.g. 127.0.0.1:19333, [::1]:19333, or https://node.example:19333)
+	daemonRPCURL := resolveDaemonURL(flag.Args(), defaultDaemonPort)
 
+	queryClient := &http.Client{Timeout: 3 * time.Second}
 	queryDaemon := func(path string) ([]byte, error) {
-		client := &http.Client{Timeout: 3 * time.Second}
-		req, err := http.NewRequest("GET", daemonRPCURL+path, nil)
-		if err != nil {
-			return nil, err
-		}
-		if *rpcUserFlag != "" || *rpcPasswordFlag != "" {
-			req.SetBasicAuth(*rpcUserFlag, *rpcPasswordFlag)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		return io.ReadAll(resp.Body)
+		return daemonGet(queryClient, daemonRPCURL, path, *rpcUserFlag, *rpcPasswordFlag)
 	}
 
 	var bc *core.Blockchain
@@ -795,4 +774,48 @@ func main() {
 	fmt.Println("Tip: Run as full daemon with optional background miner:")
 	fmt.Printf("  go run main.go -daemon -rpcport %s -p2pport %s -mine\n", core.MainnetRPCPort, core.MainnetP2PPort)
 	fmt.Println("==================================================")
+}
+
+// resolveDaemonURL picks the daemon base URL for the query commands. It takes the first
+// positional argument that is either an http(s):// URL or a host:port pair (IPv6 literals in
+// brackets, e.g. [::1]:19333) and otherwise falls back to http://127.0.0.1:<defaultPort>.
+// Arguments with embedded credentials are ignored so a password typed into a URL is never
+// printed or sent.
+func resolveDaemonURL(args []string, defaultPort string) string {
+	for _, arg := range args {
+		arg = strings.TrimSpace(arg)
+		lower := strings.ToLower(arg)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			u, err := url.Parse(arg)
+			if err != nil || u.Hostname() == "" || u.User != nil {
+				continue
+			}
+			return strings.ToLower(u.Scheme) + "://" + u.Host
+		}
+		host, port, err := net.SplitHostPort(arg)
+		if err != nil || host == "" || port == "" {
+			continue
+		}
+		return "http://" + net.JoinHostPort(host, port)
+	}
+	return "http://" + net.JoinHostPort("127.0.0.1", defaultPort)
+}
+
+// daemonGet performs an authenticated GET against the daemon RPC. Credentials are attached
+// only over https:// or to a loopback daemon (see internal/rpcauth); otherwise the request
+// fails before any connection is made.
+func daemonGet(client *http.Client, baseURL, path, user, pass string) ([]byte, error) {
+	req, err := http.NewRequest("GET", baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
 }
