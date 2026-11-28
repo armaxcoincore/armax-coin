@@ -35,6 +35,23 @@ func IsLegacyPassphrase(passphrase string) bool {
 	return subtle.ConstantTimeCompare([]byte(passphrase), []byte(legacy)) == 1
 }
 
+// MinKeystorePassphraseLength is the minimum length of a passphrase protecting a newly written
+// keystore. It matches the rule already enforced by WalletManager and MigrateKeystorePassphrase.
+const MinKeystorePassphraseLength = 12
+
+// ValidateNewKeystorePassphrase applies the policy for a passphrase that will protect a newly
+// created or restored keystore: at least MinKeystorePassphraseLength characters and not the
+// legacy default passphrase. Unlocking an existing keystore is not subject to this policy.
+func ValidateNewKeystorePassphrase(passphrase string) error {
+	if len(passphrase) < MinKeystorePassphraseLength {
+		return fmt.Errorf("passphrase must be at least %d characters", MinKeystorePassphraseLength)
+	}
+	if IsLegacyPassphrase(passphrase) {
+		return errors.New("cannot use insecure legacy default passphrase")
+	}
+	return nil
+}
+
 // IsKeystoreUsingLegacyPassphrase checks if an on-disk keystore can be unlocked
 // using the legacy default passphrase [L3-1].
 func IsKeystoreUsingLegacyPassphrase(filePath string) bool {

@@ -314,8 +314,21 @@ func getPassphrase(confirm bool) (string, error) {
 	return pass, nil
 }
 
+// getNewKeystorePassphrase reads the passphrase for a keystore about to be written and applies
+// the same policy as the GUI wallet manager, before any key material is generated or restored.
+func getNewKeystorePassphrase() (string, error) {
+	pass, err := getPassphrase(true)
+	if err != nil {
+		return "", err
+	}
+	if err := wallet.ValidateNewKeystorePassphrase(pass); err != nil {
+		return "", err
+	}
+	return pass, nil
+}
+
 func createWallet(filePath string, force bool) {
-	passphrase, err := getPassphrase(true)
+	passphrase, err := getNewKeystorePassphrase()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[-] Error:", err)
 		os.Exit(1)
@@ -349,7 +362,7 @@ func createWallet(filePath string, force bool) {
 }
 
 func restoreWallet(mnemonic, filePath string, force bool) {
-	passphrase, err := getPassphrase(true)
+	passphrase, err := getNewKeystorePassphrase()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[-] Error:", err)
 		os.Exit(1)
