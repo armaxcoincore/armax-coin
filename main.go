@@ -34,7 +34,7 @@ func main() {
 	dataDirFlag := flag.String("datadir", "", "Custom data directory for blockchain database and peer state")
 	logDirFlag := flag.String("logdir", "", "Directory for daemon log files")
 	peersFlag := flag.String("peers", "", "Comma-separated list of initial P2P peer addresses")
-	noSeedsFlag := flag.Bool("noseeds", false, "Disable configured and default seed peers")
+	noSeedsFlag := flag.Bool("noseeds", false, "Disable configured and default seed peers (peers given with -peers are kept)")
 	mineFlag := flag.Bool("mine", false, "Enable automated background CPU mining")
 	genFlag := flag.Bool("gen", false, "Enable automated background CPU mining (alias for -mine)")
 	minerAddrFlag := flag.String("miner", "", "Miner reward address for background mining")
@@ -582,8 +582,8 @@ func main() {
 		}
 
 		// Override seed peers if specified via CLI [N-20]
+		var cliPeers []string
 		if *peersFlag != "" {
-			var cliPeers []string
 			for _, p := range strings.Split(*peersFlag, ",") {
 				trimmed := strings.TrimSpace(p)
 				if trimmed != "" {
@@ -604,12 +604,10 @@ func main() {
 					cliPeers = append(cliPeers, trimmed)
 				}
 			}
-			if len(cliPeers) > 0 {
-				cfg.SeedPeers = cliPeers
-			}
 		}
-		if *noSeedsFlag {
-			cfg.SeedPeers = nil
+		cfg.SeedPeers = resolveSeedPeers(cfg.SeedPeers, cliPeers, *noSeedsFlag)
+		if *noSeedsFlag && len(cfg.SeedPeers) == 0 {
+			fmt.Println("[*] -noseeds: no seed or explicit peers configured; this node will not dial any peer")
 		}
 
 		// Append CLI whitelist IPs if specified
@@ -818,4 +816,18 @@ func daemonGet(client *http.Client, baseURL, path, user, pass string) ([]byte, e
 	}
 	defer resp.Body.Close()
 	return io.ReadAll(resp.Body)
+}
+
+// resolveSeedPeers returns the initial peer list after applying the -peers and -noseeds flags.
+// Explicit -peers entries replace the configured/default seeds, and -noseeds only drops the
+// configured/default seeds: an operator who passes both gets exactly the explicit peers, so an
+// isolated node can still dial the loopback peers it was told about.
+func resolveSeedPeers(configured, cliPeers []string, noSeeds bool) []string {
+	if len(cliPeers) > 0 {
+		return cliPeers
+	}
+	if noSeeds {
+		return nil
+	}
+	return configured
 }
