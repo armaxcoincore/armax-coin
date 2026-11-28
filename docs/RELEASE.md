@@ -184,4 +184,5 @@ This checklist defines the formal verification gates required before tagging, pa
 - [ ] Trigger `.github/workflows/release.yml` with version tag.
 - [ ] Binaries compiled and published for all 4 target platforms.
 - [ ] Master `SHA256SUMS` and detached PGP signature `SHA256SUMS.asc` generated and verified.
-- [ ] Mark release as **Pre-release** on GitHub until mainnet readiness gates are satisfied.
+- [ ] The workflow publishes the release as **Latest** with the title "Public Testnet Release" (releases up to `v1.0.13` stay Pre-release). A Latest Testnet release does not launch Mainnet: Mainnet stays locked until the `docs/MAINNET_READINESS.md` gates are satisfied.
+- [ ] After the workflow finishes, confirm `gh release view <tag> --json isPrerelease` is `false` and `gh api repos/armaxcoincore/armax-coin/releases/latest --jq .tag_name` returns the new tag.

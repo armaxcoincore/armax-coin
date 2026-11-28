@@ -56,6 +56,14 @@ jobs:
             exit 1
           fi
 
+          # 3b. The tagged commit must already be reachable from main, so a tag
+          # pushed on an unreviewed or side branch cannot produce signed binaries.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${TAG_COMMIT}" FETCH_HEAD; then
+            echo "Error: Tag '${RELEASE_VERSION}' points to commit ${TAG_COMMIT}, which is not contained in origin/main." >&2
+            exit 1
+          fi
+
           # 4. Ensure release does not already exist to preserve immutable audit trail
           if gh release view "${RELEASE_VERSION}" >/dev/null 2>&1; then
             echo "Error: A release for tag '${RELEASE_VERSION}' already exists. Overwrites are strictly prohibited." >&2
@@ -92,7 +100,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - name: Go Format Check
         run: |
@@ -172,7 +180,9 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          # No shared build cache: signed binaries must not reuse artifacts
+          # written by other workflows.
+          cache: false
 
       - name: Compile Binaries (${{ matrix.os }}/${{ matrix.arch }})
         env:
@@ -237,6 +247,9 @@ jobs:
 
           sudo apt-get update -qq
           sudo apt-get install -y -qq osslsigncode
+          # Record the exact signer version in the build log. Informational only: a
+          # non-zero exit from the version query must not abort signing.
+          osslsigncode --version || true
 
           SIGN_DIR="${RUNNER_TEMP}/armax_win_sign"
           mkdir -p "${SIGN_DIR}"
@@ -423,5 +436,5 @@ jobs:
           gh release create "${RELEASE_VERSION}" release_assets/* \
             --verify-tag \
             --title "Armaxcoin ${RELEASE_VERSION} (Public Testnet Release)" \
-            --prerelease \
+            --latest \
             --generate-notes
