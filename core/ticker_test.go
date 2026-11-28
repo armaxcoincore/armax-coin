@@ -15,6 +15,10 @@ func TestTickerForNetworkID(t *testing.T) {
 		{RegtestProfile.NetworkID, "tARMX"},
 		{SoakProfile.NetworkID, "tARMX"},
 		{"", "tARMX"},
+		{"mainnet", "ARMX"},
+		{" armx-mainnet-1 ", "ARMX"},
+		{"testnet", "tARMX"},
+		{"ARMX-UNKNOWN-9", "tARMX"},
 	}
 	for _, c := range cases {
 		if got := TickerForNetworkID(c.netID); got != c.want {

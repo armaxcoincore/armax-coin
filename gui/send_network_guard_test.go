@@ -85,6 +85,32 @@ func TestWebUI_SendConfirmationShowsNetworkAndTicker(t *testing.T) {
 	}
 }
 
+// TestWebUI_AmountsUseIntegerArithmetic verifies that the UI formats and sums amounts with
+// integer (BigInt) Armoid arithmetic, not floating-point division, so balances near MaxSupply and
+// sums such as 0.1 + 0.2 are shown exactly.
+func TestWebUI_AmountsUseIntegerArithmetic(t *testing.T) {
+	jsFunc := func(name string) string {
+		t.Helper()
+		start := strings.Index(webUIHTML, "function "+name+"(")
+		if start < 0 {
+			t.Fatalf("%s not found", name)
+		}
+		body := webUIHTML[start:]
+		return body[:strings.Index(body, "\n}\n")]
+	}
+	for _, name := range []string{"armoidsToDecimal", "parseArmxToArmoids", "formatArmx", "formatNum", "setSendMax", "updateSendPreview"} {
+		body := jsFunc(name)
+		for _, banned := range []string{"parseFloat(", "/ 1e8", "/ 100000000)", ".toFixed("} {
+			if strings.Contains(body, banned) {
+				t.Fatalf("%s still uses floating-point amount math (%q)", name, banned)
+			}
+		}
+	}
+	if !strings.Contains(jsFunc("armoidsToDecimal"), "100000000n") || !strings.Contains(jsFunc("parseArmxToArmoids"), `\d{1,8}`) {
+		t.Fatal("amount helpers must use BigInt Armoids and accept at most 8 decimals")
+	}
+}
+
 // TestWebUI_AddressPrefixPlaceholders verifies the served UI no longer hardcodes the Testnet prefix
 // and that every placeholder token is substituted by the page handler.
 func TestWebUI_AddressPrefixPlaceholders(t *testing.T) {

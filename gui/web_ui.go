@@ -1302,12 +1302,32 @@ function copyText(val) {
   }
 }
 
+// armoidsToDecimal formats an Armoid integer as an exact 8-decimal string with integer (BigInt)
+// arithmetic, so large balances are never rounded by floating-point division.
+function armoidsToDecimal(armoids) {
+  let v;
+  try { v = BigInt(armoids || 0); } catch (e) { v = BigInt(Math.trunc(Number(armoids) || 0)); }
+  const neg = v < 0n;
+  if (neg) v = -v;
+  const frac = (v % 100000000n).toString().padStart(8, '0');
+  return (neg ? '-' : '') + (v / 100000000n).toString() + '.' + frac;
+}
+
+// parseArmxToArmoids parses a user-entered decimal amount (at most 8 decimals) into Armoids as a
+// BigInt. It returns null for anything that is not a plain non-negative decimal number.
+function parseArmxToArmoids(text) {
+  const s = String(text || '').trim();
+  const m = /^(\d+)(?:\.(\d{1,8}))?$/.exec(s);
+  if (!m) return null;
+  return BigInt(m[1]) * 100000000n + BigInt((m[2] || '').padEnd(8, '0'));
+}
+
 function formatArmx(armoids) {
-  return ((armoids || 0) / 100000000).toFixed(8) + " " + currentTicker;
+  return armoidsToDecimal(armoids) + " " + currentTicker;
 }
 
 function formatNum(armoids) {
-  return ((armoids || 0) / 100000000).toFixed(8);
+  return armoidsToDecimal(armoids);
 }
 
 function formatHashrate(hps) {
@@ -2063,21 +2083,22 @@ function selectFeeTier(tier, btn) {
 }
 
 function setSendMax() {
-  const feeArmx = parseFloat(document.getElementById('txtSendFee').value || '0') || (currentFeeEstimate.min_fee_armoids / 1e8);
-  const feeArmoids = Math.round(feeArmx * 1e8);
-  if (currentSpendableArmoids > feeArmoids) {
-    document.getElementById('txtSendAmount').value = ((currentSpendableArmoids - feeArmoids) / 1e8).toFixed(8);
+  let feeArmoids = parseArmxToArmoids(document.getElementById('txtSendFee').value);
+  if (feeArmoids === null || feeArmoids === 0n) feeArmoids = BigInt(Math.trunc(Number(currentFeeEstimate.min_fee_armoids) || 11000));
+  const spendable = BigInt(Math.trunc(Number(currentSpendableArmoids) || 0));
+  if (spendable > feeArmoids) {
+    document.getElementById('txtSendAmount').value = armoidsToDecimal(spendable - feeArmoids);
     updateSendPreview();
   }
 }
 
 function updateSendPreview() {
-  const amt = parseFloat(document.getElementById('txtSendAmount').value || '0') || 0;
-  const fee = parseFloat(document.getElementById('txtSendFee').value || '0') || 0;
-  document.getElementById('lblSendTotal').innerText = (amt + fee).toFixed(8) + ' ' + currentTicker;
+  const amt = parseArmxToArmoids(document.getElementById('txtSendAmount').value) || 0n;
+  const fee = parseArmxToArmoids(document.getElementById('txtSendFee').value) || 0n;
+  document.getElementById('lblSendTotal').innerText = armoidsToDecimal(amt + fee) + ' ' + currentTicker;
   const warnEl = document.getElementById('lblFeeWarning');
-  const minArmx = (currentFeeEstimate.min_fee_armoids || 11000) / 1e8;
-  if (fee > 0 && fee + 1e-9 < minArmx) {
+  const minFee = BigInt(Math.trunc(Number(currentFeeEstimate.min_fee_armoids) || 11000));
+  if (fee > 0n && fee < minFee) {
     warnEl.innerText = 'Fee below required minimum relay fee (' + currentFeeEstimate.min_fee_formatted + ' ' + currentTicker + '). Node will reject.';
     warnEl.style.display = 'block';
   } else {

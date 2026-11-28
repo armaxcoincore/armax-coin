@@ -9,11 +9,12 @@ const (
 	TestnetTicker = "tARMX"
 )
 
-// TickerForNetworkID returns the display ticker for a network ID.
+// TickerForNetworkID returns the display ticker for a network ID or alias.
 // Only the mainnet network uses ARMX; every other network uses tARMX so that
-// test coins are never mistaken for mainnet coins.
+// test coins are never mistaken for mainnet coins. Aliases resolve the same way
+// as NetworkBadgeForNetworkID, so a badge and its ticker always agree.
 func TickerForNetworkID(netID string) string {
-	if netID == MainnetProfile.NetworkID {
+	if p, ok := ProfileForNetworkID(netID); ok && p.NetworkID == MainnetProfile.NetworkID {
 		return MainnetTicker
 	}
 	return TestnetTicker
