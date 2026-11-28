@@ -343,6 +343,15 @@ func DecryptAndLoadKeystore(passphrase, filePath string) (*Wallet, error) {
 	if ks.Crypto.Cipher != "aes-256-gcm" || ks.Crypto.KDF != "argon2id" {
 		return nil, fmt.Errorf("unsupported crypto suite: %s/%s", ks.Crypto.KDF, ks.Crypto.Cipher)
 	}
+	// Every keystore this software writes stores the address and public key. Without them the
+	// network binding below cannot be determined and the post-decryption binding checks have
+	// nothing to compare, so a keystore missing either field is refused outright.
+	if strings.TrimSpace(ks.Address) == "" {
+		return nil, errors.New("keystore integrity failure: missing stored address")
+	}
+	if strings.TrimSpace(ks.PublicKey) == "" {
+		return nil, errors.New("keystore integrity failure: missing stored public key")
+	}
 
 	// 1b. Network binding: refuse a keystore of another network before the passphrase is used,
 	// so a Testnet key is never unlocked on Mainnet (or vice versa) by accident.
@@ -426,25 +435,23 @@ func DecryptAndLoadKeystore(passphrase, filePath string) (*Wallet, error) {
 
 	// Verify cryptographic binding between decrypted seed and unencrypted keystore metadata.
 	// w.Address is always derived for the active network.
-	if ks.Address != "" {
-		bound := core.MatchAddress(ks.Address, w.Address)
-		if !bound && foreignNetwork {
-			// Deliberate foreign-network unlock: the stored address carries the other network's
-			// prefix, so compare the network-independent payloads instead.
-			storedHex, errStored := core.AddressToHexForNetwork(ks.Address, ksNetID)
-			derivedHex, errDerived := core.AddressToHex(w.Address)
-			bound = errStored == nil && errDerived == nil && storedHex == derivedHex
-		}
-		if !bound {
-			w.Zeroize()
-			return nil, errors.New("keystore integrity failure: stored address does not match decrypted private key")
-		}
+	bound := core.MatchAddress(ks.Address, w.Address)
+	if !bound && foreignNetwork {
+		// Deliberate foreign-network unlock: the stored address carries the other network's
+		// prefix, so compare the network-independent payloads instead.
+		storedHex, errStored := core.AddressToHexForNetwork(ks.Address, ksNetID)
+		derivedHex, errDerived := core.AddressToHex(w.Address)
+		bound = errStored == nil && errDerived == nil && storedHex == derivedHex
+	}
+	if !bound {
+		w.Zeroize()
+		return nil, errors.New("keystore integrity failure: stored address does not match decrypted private key")
 	}
 	if foreignNetwork {
 		core.LogWarn(core.LogCategoryValidation, "keystore created for %s unlocked on %s via %s=1; reusing keys across networks is discouraged",
 			ksNetID, activeNetID, AllowForeignNetworkKeystoreEnv)
 	}
-	if ks.PublicKey != "" && !strings.EqualFold(strings.TrimSpace(ks.PublicKey), w.PublicKey) {
+	if !strings.EqualFold(strings.TrimSpace(ks.PublicKey), w.PublicKey) {
 		w.Zeroize()
 		return nil, errors.New("keystore integrity failure: stored public key does not match decrypted private key")
 	}
