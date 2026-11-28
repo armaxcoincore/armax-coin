@@ -9,6 +9,19 @@ import (
 	"testing"
 )
 
+// TestCLI_RefusesCleartextRemoteCredentials verifies that armwallet does not send RPC
+// credentials over http:// to a non-loopback daemon. The refusal happens before any connection
+// is attempted, so the test never touches the network.
+func TestCLI_RefusesCleartextRemoteCredentials(t *testing.T) {
+	cmd := exec.Command("go", "run", ".", "-network", "testnet", "-mempool",
+		"-daemon", "http://203.0.113.9:19333", "-rpcuser", "u", "-rpcpassword", "p")
+	cmd.Env = append(os.Environ(), "ARMX_DATA_DIR="+t.TempDir())
+	out, _ := cmd.CombinedOutput()
+	if !strings.Contains(string(out), "refusing to send RPC credentials") {
+		t.Fatalf("expected a credential refusal, got:\n%s", out)
+	}
+}
+
 // TestCLI_DefaultWalletNetworkPath verifies that 'armwallet -create' without -file/-wallet
 // creates the wallet in <ARMX_DATA_DIR>/<network>/wallet.json.
 func TestCLI_DefaultWalletNetworkPath(t *testing.T) {

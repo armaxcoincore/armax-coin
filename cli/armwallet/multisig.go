@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
 
@@ -334,8 +335,8 @@ func multisigBroadcast(env multisigEnv, inputs []string, daemonURL, user, pass s
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		if user != "" || pass != "" {
-			req.SetBasicAuth(user, pass)
+		if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
+			return nil, err
 		}
 		return client.Do(req)
 	}

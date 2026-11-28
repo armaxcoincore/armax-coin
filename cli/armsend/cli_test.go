@@ -140,6 +140,19 @@ func TestArmsendMempoolAgainstFakeDaemon(t *testing.T) {
 	}
 }
 
+// TestArmsendRefusesCleartextRemoteCredentials verifies that armsend does not send RPC
+// credentials over http:// to a non-loopback daemon. The refusal happens before any connection
+// is attempted, so the test never touches the network.
+func TestArmsendRefusesCleartextRemoteCredentials(t *testing.T) {
+	out, code := runArmsend(t, "-mempool", "-daemon", "http://203.0.113.9:19333", "-rpcuser", "u", "-rpcpassword", "p")
+	if code == 0 || !strings.Contains(out, "refusing to send RPC credentials") {
+		t.Fatalf("expected refusal (code=%d):\n%s", code, out)
+	}
+	if strings.Contains(out, "p@") || strings.Contains(out, "-rpcpassword p") {
+		t.Fatalf("output must not echo the password:\n%s", out)
+	}
+}
+
 func TestArmsendConfirmationsNotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)

@@ -123,6 +123,12 @@ func TestMultisigCLI_AirGappedFlow(t *testing.T) {
 		t.Fatalf("transaction posted to a daemon that did not report its network")
 	}
 
+	// RPC credentials are never sent over cleartext http:// to a non-loopback daemon; the
+	// refusal happens before any connection is attempted.
+	if code, _, errOut := runMultisigForTest(t, "", with("broadcast", "-in", finalPath, "-daemon", "http://203.0.113.9:19333", "-rpcuser", "u", "-rpcpassword", "p")...); code == 0 || !strings.Contains(errOut, "refusing to send RPC credentials") {
+		t.Fatalf("broadcast with credentials to a cleartext remote daemon: exit %d %s", code, errOut)
+	}
+
 	good := daemon(true)
 	defer good.Close()
 	if code, _, errOut := runMultisigForTest(t, "", with("broadcast", "-in", finalPath, "-daemon", good.URL)...); code != 0 {

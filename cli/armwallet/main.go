@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/wallet"
 	"golang.org/x/term"
 )
@@ -204,8 +205,8 @@ func main() {
 		if err != nil {
 			return nil, err
 		}
-		if *rpcUserPtr != "" || *rpcPasswordPtr != "" {
-			req.SetBasicAuth(*rpcUserPtr, *rpcPasswordPtr)
+		if err := rpcauth.SetBasicAuth(req, *rpcUserPtr, *rpcPasswordPtr); err != nil {
+			return nil, err
 		}
 		return client.Do(req)
 	}

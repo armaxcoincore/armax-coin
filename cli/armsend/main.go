@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
 
@@ -257,8 +258,8 @@ func main() {
 		if err != nil {
 			return nil, err
 		}
-		if *rpcUserPtr != "" || *rpcPasswordPtr != "" {
-			req.SetBasicAuth(*rpcUserPtr, *rpcPasswordPtr)
+		if err := rpcauth.SetBasicAuth(req, *rpcUserPtr, *rpcPasswordPtr); err != nil {
+			return nil, err
 		}
 		return client.Do(req)
 	}
@@ -271,8 +272,8 @@ func main() {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", contentType)
-		if *rpcUserPtr != "" || *rpcPasswordPtr != "" {
-			req.SetBasicAuth(*rpcUserPtr, *rpcPasswordPtr)
+		if err := rpcauth.SetBasicAuth(req, *rpcUserPtr, *rpcPasswordPtr); err != nil {
+			return nil, err
 		}
 		return client.Do(req)
 	}
