@@ -46,10 +46,20 @@ func freeLoopbackPort(t *testing.T) string {
 	return port
 }
 
-// runIsolatedDaemon starts the built armcoind with an isolated Testnet data directory and
-// loopback-only binds, plus extraArgs. The returned stop function kills the process and waits
-// for it to exit so the temporary directories can be removed.
-func runIsolatedDaemon(t *testing.T, bin, dataDir string, extraArgs ...string) (*syncBuffer, func()) {
+// daemonStartAttempts bounds how often runIsolatedDaemon retries with fresh ports when a port
+// picked by freeLoopbackPort was taken by another process before armcoind could bind it.
+const daemonStartAttempts = 3
+
+// isPortConflict reports whether daemon output shows a failed bind on an already used port.
+func isPortConflict(output string) bool {
+	return strings.Contains(output, "address already in use") ||
+		strings.Contains(output, "Only one usage of each socket address")
+}
+
+// startIsolatedDaemon starts the built armcoind once with an isolated Testnet data directory,
+// fresh loopback-only ports, and extraArgs. exited is closed when the process ends; stop kills
+// the process and waits for it, so the temporary directories can be removed.
+func startIsolatedDaemon(t *testing.T, bin, dataDir string, extraArgs ...string) (out *syncBuffer, stop func(), exited <-chan struct{}) {
 	t.Helper()
 	args := []string{
 		"-network", "testnet", "-daemon",
@@ -60,22 +70,61 @@ func runIsolatedDaemon(t *testing.T, bin, dataDir string, extraArgs ...string) (
 	}
 	args = append(args, extraArgs...)
 
-	out := &syncBuffer{}
+	out = &syncBuffer{}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = out
 	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("failed to start armcoind: %v", err)
 	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
 	var once sync.Once
-	stop := func() {
+	stop = func() {
 		once.Do(func() {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			<-done
 		})
 	}
 	t.Cleanup(stop)
-	return out, stop
+	return out, stop, done
+}
+
+// runIsolatedDaemon starts armcoind via startIsolatedDaemon and waits until its P2P server is
+// listening. The free ports are only reserved while freeLoopbackPort probes them, so if the
+// daemon reports a port conflict it is restarted with fresh ports, up to daemonStartAttempts
+// times. Any other early exit fails the test with the daemon output.
+func runIsolatedDaemon(t *testing.T, bin, dataDir string, extraArgs ...string) (*syncBuffer, func()) {
+	t.Helper()
+	var lastOutput string
+	for attempt := 1; attempt <= daemonStartAttempts; attempt++ {
+		out, stop, exited := startIsolatedDaemon(t, bin, dataDir, extraArgs...)
+		waitFor(30*time.Second, func() bool {
+			select {
+			case <-exited:
+				return true
+			default:
+			}
+			s := out.String()
+			return strings.Contains(s, "actively listening") || isPortConflict(s)
+		})
+		lastOutput = out.String()
+		if isPortConflict(lastOutput) {
+			stop()
+			continue
+		}
+		select {
+		case <-exited:
+			t.Fatalf("armcoind exited before its P2P server started; output:\n%s", lastOutput)
+		default:
+		}
+		return out, stop
+	}
+	t.Fatalf("armcoind hit a port conflict on %d attempts; last output:\n%s", daemonStartAttempts, lastOutput)
+	return nil, nil
 }
 
 // waitFor polls cond until it returns true or the timeout expires.

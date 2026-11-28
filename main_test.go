@@ -9,7 +9,6 @@ import (
 	"github.com/armaxcoincore/armax-coin/core"
 )
 
-// TestDaemonVersionFlag verifies that armcoind returns correct release version
 // TestResolveSeedPeers_NoSeedsKeepsExplicitPeers verifies that -noseeds drops only the
 // configured/default seeds and never the peers given with -peers.
 func TestResolveSeedPeers_NoSeedsKeepsExplicitPeers(t *testing.T) {
@@ -42,6 +41,7 @@ func TestResolveSeedPeers_NoSeedsKeepsExplicitPeers(t *testing.T) {
 	}
 }
 
+// TestDaemonVersionFlag verifies that armcoind returns correct release version
 func TestDaemonVersionFlag(t *testing.T) {
 	cmd := exec.Command("go", "run", "main.go", "-version")
 	out, err := cmd.CombinedOutput()
