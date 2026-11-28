@@ -263,7 +263,7 @@ Armaxcoin uses post-quantum ML-DSA-65 keys derived from standard 24-word BIP-39 
 ```bash
 ./armwallet -network testnet -create -wallet testnet_wallet.json
 ```
-You will be prompted to enter a strong passphrase and securely record your 24-word recovery phrase.
+You will be prompted to enter a strong passphrase and securely record your 24-word recovery phrase. The passphrase must be at least 12 characters and must not be the legacy default passphrase; `-create`, `-restore` and `-restore-interactive` exit with an error and write no keystore otherwise.
 
 #### Check Wallet Address and Balance:
 ```bash
