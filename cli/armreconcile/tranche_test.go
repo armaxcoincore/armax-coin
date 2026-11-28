@@ -53,7 +53,7 @@ func TestTranche_UsesOnlyFinalTreasuryInflowsAndPaysProRata(t *testing.T) {
 	c := newTestChain()
 	for h := 1; h <= 20; h++ {
 		tc := coinbase(treasury, armx(12))
-		tc.Signature = treasuryRewardSignature
+		tc.Signature = core.TreasuryRewardSignature
 		c.add(coinbase(miner, armx(48)), tc)
 	}
 	// A treasury coinbase outside tx[1] or without the sentinel does not fund tranches.
