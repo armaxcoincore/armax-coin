@@ -74,8 +74,10 @@ func TestMultisigCLI_AirGappedFlow(t *testing.T) {
 	recipient := wallet.MustNewWallet()
 	defer recipient.Zeroize()
 	spendPath := filepath.Join(dir, "spend.json")
-	if code, _, errOut := runMultisigForTest(t, "", with("propose", "-descriptor", descPath, "-to", recipient.Address, "-amount", "2.5", "-nonce", "1", "-out", spendPath)...); code != 0 {
+	if code, out, errOut := runMultisigForTest(t, "", with("propose", "-descriptor", descPath, "-to", recipient.Address, "-amount", "2.5", "-nonce", "1", "-out", spendPath)...); code != 0 {
 		t.Fatalf("propose exit %d: %s", code, errOut)
+	} else if !strings.Contains(out, "(REGTEST)") || !strings.Contains(out, "amount=2.50000000 tARMX") {
+		t.Fatalf("proposed spend summary lacks the network badge or ticker: %s", out)
 	}
 
 	signed1 := filepath.Join(dir, "spend.s1.json")
@@ -125,8 +127,10 @@ func TestMultisigCLI_AirGappedFlow(t *testing.T) {
 
 	good := daemon(true)
 	defer good.Close()
-	if code, _, errOut := runMultisigForTest(t, "", with("broadcast", "-in", finalPath, "-daemon", good.URL)...); code != 0 {
+	if code, out, errOut := runMultisigForTest(t, "", with("broadcast", "-in", finalPath, "-daemon", good.URL)...); code != 0 {
 		t.Fatalf("broadcast exit %d: %s", code, errOut)
+	} else if !strings.Contains(out, "on REGTEST: 2.50000000 tARMX to "+recipient.Address) {
+		t.Fatalf("broadcast summary lacks the network badge or ticker: %s", out)
 	}
 	if posted.Load() != 1 {
 		t.Fatalf("expected one multisig transaction posted, got %d", posted.Load())

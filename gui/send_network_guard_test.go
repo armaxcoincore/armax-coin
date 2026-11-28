@@ -47,6 +47,44 @@ func TestHandleSend_RejectsCrossNetworkRecipient(t *testing.T) {
 	}
 }
 
+// TestWebUI_SendConfirmationShowsNetworkAndTicker verifies that the send flow asks for a
+// confirmation naming the network and ticker before anything is signed or broadcast, and that the
+// send-form badge is colored per network.
+func TestWebUI_SendConfirmationShowsNetworkAndTicker(t *testing.T) {
+	start := strings.Index(webUIHTML, "async function submitSendTransaction()")
+	if start < 0 {
+		t.Fatal("submitSendTransaction not found")
+	}
+	body := webUIHTML[start:]
+	if end := strings.Index(body[1:], "\nasync function "); end > 0 {
+		body = body[:end+1]
+	}
+	confirmAt := strings.Index(body, "window.confirm(sendConfirmationText(to, amount, fee))")
+	sendAt := strings.Index(body, "fetch('/api/send'")
+	if confirmAt < 0 || sendAt < 0 || confirmAt > sendAt {
+		t.Fatalf("send confirmation must run before /api/send (confirm at %d, fetch at %d)", confirmAt, sendAt)
+	}
+
+	fnStart := strings.Index(webUIHTML, "function sendConfirmationText(")
+	if fnStart < 0 {
+		t.Fatal("sendConfirmationText not found")
+	}
+	fn := webUIHTML[fnStart:]
+	fn = fn[:strings.Index(fn, "\n}\n")]
+	for _, want := range []string{"ACTIVE_NETWORK_LABEL", "currentTicker", "'MAINNET'", "real economic value"} {
+		if !strings.Contains(fn, want) {
+			t.Fatalf("sendConfirmationText does not reference %s", want)
+		}
+	}
+
+	if !strings.Contains(webUIHTML, "async function bootstrapApplication() {\n  applySendNetworkBadge();") {
+		t.Fatal("bootstrapApplication must color the send network badge on start")
+	}
+	if !strings.Contains(webUIHTML, "ACTIVE_NETWORK_LABEL === 'MAINNET' ? 'danger' : 'warn'") {
+		t.Fatal("send network badge must use a distinct style for Mainnet")
+	}
+}
+
 // TestWebUI_AddressPrefixPlaceholders verifies the served UI no longer hardcodes the Testnet prefix
 // and that every placeholder token is substituted by the page handler.
 func TestWebUI_AddressPrefixPlaceholders(t *testing.T) {

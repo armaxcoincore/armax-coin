@@ -1399,7 +1399,30 @@ async function retryEmbeddedNode() {
   } catch (_) {}
 }
 
+// applySendNetworkBadge colors the send-form network badge: red for Mainnet (real value), amber
+// for every test network, so the two can never look alike.
+function applySendNetworkBadge() {
+  const badge = document.getElementById('lblSendNetworkBadge');
+  if (!badge) return;
+  badge.classList.remove('warn', 'danger');
+  badge.classList.add(ACTIVE_NETWORK_LABEL === 'MAINNET' ? 'danger' : 'warn');
+}
+
+// sendConfirmationText is the summary the user must accept before a transaction is signed and
+// broadcast. It names the network and the ticker next to every amount.
+function sendConfirmationText(to, amount, fee) {
+  return 'Confirm transaction on ' + ACTIVE_NETWORK_LABEL + ' (' + currentTicker + ')\n\n' +
+    'Recipient: ' + to + '\n' +
+    'Amount:    ' + amount + ' ' + currentTicker + '\n' +
+    'Fee:       ' + (fee || 'automatic') + (fee ? ' ' + currentTicker : '') + '\n\n' +
+    (ACTIVE_NETWORK_LABEL === 'MAINNET'
+      ? 'This is a MAINNET payment with real economic value and cannot be reversed.'
+      : 'This is a ' + ACTIVE_NETWORK_LABEL + ' payment; ' + currentTicker + ' has no market value.') +
+    '\n\nSign and broadcast?';
+}
+
 async function bootstrapApplication() {
+  applySendNetworkBadge();
   const loadScreen = document.getElementById('startupLoadingScreen');
   const loadText = document.getElementById('lblLoadingStatus');
   const loadRetry = document.getElementById('btnLoadingRetry');
@@ -2076,6 +2099,10 @@ async function submitSendTransaction() {
       ' address (expected ' + ACTIVE_ADDR_PREFIX + '...). Check that you are not sending to another network.';
     return;
   }
+  if (!window.confirm(sendConfirmationText(to, amount, fee))) {
+    box.innerText = 'Cancelled: nothing was signed or broadcast.';
+    return;
+  }
   btn.disabled = true;
   try {
     const res = await fetch('/api/send', {
@@ -2089,7 +2116,8 @@ async function submitSendTransaction() {
       return;
     }
     const out = JSON.parse(text);
-    box.innerText = 'Transaction Broadcasted!\nTXID: ' + out.txid + '\nNonce: #' + out.nonce + '\nFee: ' + formatArmx(out.fee);
+    box.innerText = 'Transaction Broadcasted on ' + ACTIVE_NETWORK_LABEL + '!\nTXID: ' + out.txid +
+      '\nAmount: ' + amount + ' ' + currentTicker + '\nNonce: #' + out.nonce + '\nFee: ' + formatArmx(out.fee);
     document.getElementById('txtSendTo').value = '';
     document.getElementById('txtSendAmount').value = '';
     document.getElementById('txtSendPass').value = '';

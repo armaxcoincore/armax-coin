@@ -364,6 +364,8 @@ func multisigBroadcast(env multisigEnv, inputs []string, daemonURL, user, pass s
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("transaction rejected by node (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	fmt.Fprintf(env.stdout, "[+] Broadcast %s\n", tx.HashHex())
+	netID := core.NetworkID()
+	fmt.Fprintf(env.stdout, "[+] Broadcast %s on %s: %s to %s (fee %s)\n", tx.HashHex(), core.NetworkBadgeForNetworkID(netID),
+		core.FormatAmountWithTicker(tx.Amount, netID), tx.Recipient, core.FormatAmountWithTicker(tx.Fee, netID))
 	return nil
 }

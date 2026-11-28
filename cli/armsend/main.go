@@ -60,6 +60,12 @@ func exitError(jsonMode bool, msg string) {
 	os.Exit(1)
 }
 
+// sendNetworkLabel returns the network badge and ticker shown in send summaries, for example
+// "TESTNET (tARMX)", so the operator sees which network and coin a payment uses.
+func sendNetworkLabel(netID string) string {
+	return core.NetworkBadgeForNetworkID(netID) + " (" + core.TickerForNetworkID(netID) + ")"
+}
+
 func printUsage() {
 	fmt.Fprint(os.Stderr, `armsend - send coins and query transactions
 
@@ -648,11 +654,12 @@ func main() {
 		fmt.Println("==================================================")
 		fmt.Println(" DRY-RUN TRANSACTION VALIDATION SUCCEEDED:")
 		fmt.Println("==================================================")
+		fmt.Printf("  Network        : %s\n", sendNetworkLabel(activeNet.NetworkID))
 		fmt.Printf("  TXID / Hash    : %s\n", tx.HashHex())
 		fmt.Printf("  Sender         : %s\n", tx.Sender)
 		fmt.Printf("  Recipient      : %s\n", tx.Recipient)
-		fmt.Printf("  Amount         : %.8f %s (%d Armoids)\n", float64(tx.Amount)/1e8, core.ActiveTicker(), tx.Amount)
-		fmt.Printf("  Miner Fee      : %.8f %s (%d Armoids)\n", float64(tx.Fee)/1e8, core.ActiveTicker(), tx.Fee)
+		fmt.Printf("  Amount         : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Amount, activeNet.NetworkID), tx.Amount)
+		fmt.Printf("  Miner Fee      : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Fee, activeNet.NetworkID), tx.Fee)
 		fmt.Printf("  Nonce          : #%d\n", tx.Nonce)
 		fmt.Printf("  Payload Size   : %d bytes (ML-DSA-65 quantum-safe)\n", tx.Size())
 		fmt.Println("  Broadcast      : SKIPPED (dry-run mode: no transaction broadcast)")
@@ -662,6 +669,9 @@ func main() {
 
 	txData, _ := json.Marshal(tx)
 	if !*jsonPtr {
+		fmt.Printf("[~] Sending %s (fee %s) to %s on %s\n",
+			core.FormatAmountWithTicker(tx.Amount, activeNet.NetworkID), core.FormatAmountWithTicker(tx.Fee, activeNet.NetworkID),
+			tx.Recipient, sendNetworkLabel(activeNet.NetworkID))
 		fmt.Printf("[~] Broadcasting transaction to mempool: %s/tx/new...\n", daemonURL)
 	}
 
@@ -706,11 +716,12 @@ func main() {
 	} else {
 		fmt.Println("==================================================")
 		fmt.Println(" POST-QUANTUM TRANSACTION BROADCAST SUCCESSFUL!")
+		fmt.Printf("   Network     : %s\n", sendNetworkLabel(activeNet.NetworkID))
 		fmt.Printf("   TXID / Hash : %s\n", txHash)
 		fmt.Printf("   Sender      : %s\n", tx.Sender)
 		fmt.Printf("   Recipient   : %s\n", tx.Recipient)
-		fmt.Printf("   Amount      : %.8f %s (%d Armoids)\n", float64(tx.Amount)/1e8, core.ActiveTicker(), tx.Amount)
-		fmt.Printf("   Miner Fee   : %.8f %s (%d Armoids)\n", float64(tx.Fee)/1e8, core.ActiveTicker(), tx.Fee)
+		fmt.Printf("   Amount      : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Amount, activeNet.NetworkID), tx.Amount)
+		fmt.Printf("   Miner Fee   : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Fee, activeNet.NetworkID), tx.Fee)
 		fmt.Printf("   Nonce       : #%d\n", tx.Nonce)
 		fmt.Printf("   Size        : %d bytes (ML-DSA-65 NIST FIPS 204)\n", tx.Size())
 		fmt.Printf("   Timestamp   : %s\n", time.Now().Format("2006-01-02 15:04:05"))
