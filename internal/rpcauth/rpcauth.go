@@ -1,0 +1,95 @@
+// Package rpcauth guards the credentials that the command-line tools send to a daemon's HTTP
+// RPC. Basic Auth credentials and the X-Mine-Key header are bearer secrets: sent over cleartext
+// http:// to a host that is not on the local machine they can be read and replayed by anyone on
+// the path. Every client in this repository attaches them through this package so the rule is
+// enforced in one place.
+package rpcauth
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+// MineKeyHeader is the HTTP header that carries the mining secret.
+const MineKeyHeader = "X-Mine-Key"
+
+// ErrCleartextCredentials is returned when RPC credentials would be sent over http:// to a host
+// that is not loopback.
+var ErrCleartextCredentials = errors.New("refusing to send RPC credentials over cleartext http:// to a non-loopback host; use https:// or a loopback daemon")
+
+// IsLoopbackHost reports whether host (without port or brackets) is the local machine:
+// "localhost", an IPv4 127.0.0.0/8 address, or the IPv6 loopback ::1. Names other than
+// "localhost" are never resolved, so a DNS answer cannot turn a remote host into a local one.
+func IsLoopbackHost(host string) bool {
+	host = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// IsLoopbackURL reports whether the URL points at the local machine. Unparseable URLs are
+// treated as not loopback.
+func IsLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	return IsLoopbackHost(u.Hostname())
+}
+
+// CheckTransport returns ErrCleartextCredentials when secrets must not be sent to endpoint:
+// the scheme is not https and the host is not loopback. A loopback daemon may use http://
+// because the traffic never leaves the machine.
+func CheckTransport(endpoint string) error {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("invalid RPC endpoint %q: cannot verify the transport for credentials", sanitize(endpoint))
+	}
+	if strings.EqualFold(u.Scheme, "https") || IsLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("%w (host %q)", ErrCleartextCredentials, u.Hostname())
+}
+
+// SetBasicAuth attaches Basic Auth credentials to req. With empty credentials it does nothing.
+// With credentials it first checks the request URL via CheckTransport and returns the error
+// without touching the request when the transport is not allowed.
+func SetBasicAuth(req *http.Request, user, pass string) error {
+	if user == "" && pass == "" {
+		return nil
+	}
+	if err := CheckTransport(req.URL.String()); err != nil {
+		return err
+	}
+	req.SetBasicAuth(user, pass)
+	return nil
+}
+
+// SetMineKey attaches the mining secret header to req under the same transport rule as
+// SetBasicAuth. With an empty key it does nothing.
+func SetMineKey(req *http.Request, key string) error {
+	if key == "" {
+		return nil
+	}
+	if err := CheckTransport(req.URL.String()); err != nil {
+		return err
+	}
+	req.Header.Set(MineKeyHeader, key)
+	return nil
+}
+
+// sanitize drops any userinfo from a URL before it is echoed in an error, so a password typed
+// into a daemon URL is never printed.
+func sanitize(raw string) string {
+	if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.User != nil {
+		u.User = nil
+		return u.String()
+	}
+	return raw
+}
