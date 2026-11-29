@@ -242,6 +242,15 @@ $$\text{HTLC} = (\text{HashLock}, \text{TimeLock}, \text{Preimage})$$
 
 1. **Payment Channel Execution (Off-Chain Microtransactions):** The recipient claims funds by revealing secret preimage $S$ such that $\text{SHA-256}(S) == \text{HashLock}$.
 2. **Intended Refund Path:** The experimental HTLC primitive describes a refund after its timelock. HTLC consensus activation is not implemented, so this must not be treated as a currently available or guaranteed recovery mechanism.
+3. **TimeLock Domain:** A TimeLock below `1,000,000,000` is a block height; from `1,000,000,000` upward it is a Unix timestamp in seconds. Each value is checked only in its own domain.
+
+**Activation blockers.** The library checks the fields of a single transaction only. Before any HTLC type can be activated, the protocol needs:
+
+- **Escrow state:** an escrow record per hash lock in the state manager that binds the locked amount, the claim recipient, and the refund sender, and is marked spent, so a lock cannot be claimed or refunded twice.
+- **Recipient binding:** a claim valid only for the recipient fixed by the lock and signed by that recipient's ML-DSA-65 key; otherwise a preimage seen in the mempool can be copied into another claim.
+- **Consensus activation:** an activation height for the new types, with their fields covered by the transaction hash and the binary encoding.
+
+Until then, transaction and block validation reject every non-`STANDARD` type and any `HashLock`, `TimeLock`, or `Preimage` field.
 
 ---
 
