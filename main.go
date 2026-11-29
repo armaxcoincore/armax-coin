@@ -63,7 +63,7 @@ func main() {
 	debugCategoriesFlag := flag.String("debug", "", "Enable debug logging for categories (comma-separated: net, sync, mempool, validation, rpc, discovery, miner, or 'all')")
 	printToConsoleFlag := flag.Bool("printtoconsole", true, "Send log output to console/terminal (standard daemon behavior)")
 	shutdownFlag := flag.Bool("shutdown", false, "Safely request shutdown of a running daemon via authenticated RPC")
-	armaxHashHeightFlag := flag.Int64("armaxhash-height", -2, "Block height where PoW transitions to ArmaxHash (-1 = disabled)")
+	armaxHashHeightFlag := flag.Int64("armaxhash-height", -2, "Regtest only: block height where PoW transitions to ArmaxHash (-1 = disabled)")
 	storeRewriteFlag := flag.String("store-rewrite", "", "Offline: rewrite stored block records as 'plain' (v1.0.6-compatible downgrade) or 'compressed'; stop the node first")
 	storeCompressionFlag := flag.Bool("store-compression", false, "Compress newly written block/undo/snapshot records (v1.0.6 cannot read them; use -store-rewrite plain to downgrade)")
 	whitelistFlag := flag.String("whitelist", "", "Comma-separated list of IP addresses immune to P2P ban scores and rate limits")
@@ -71,10 +71,6 @@ func main() {
 
 	if *storeCompressionFlag {
 		core.SetStoreCompression(true)
-	}
-
-	if *armaxHashHeightFlag >= -1 {
-		core.SetArmaxHashActivationHeight(*armaxHashHeightFlag)
 	}
 
 	// Resolve mining CLI flag aliases
@@ -167,6 +163,17 @@ func main() {
 		os.Exit(1)
 	}
 	activeNet := core.GetActiveNetwork()
+
+	armaxHashHeightSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "armaxhash-height" {
+			armaxHashHeightSet = true
+		}
+	})
+	if err := applyArmaxHashHeightFlag(armaxHashHeightSet, *armaxHashHeightFlag, activeNet.Name); err != nil {
+		fmt.Printf("[-] Error: %v\n", err)
+		os.Exit(1)
+	}
 
 	fmt.Println("==================================================")
 	fmt.Println(core.NetworkWarningLine())
@@ -816,6 +823,24 @@ func daemonGet(client *http.Client, baseURL, path, user, pass string) ([]byte, e
 	}
 	defer resp.Body.Close()
 	return io.ReadAll(resp.Body)
+}
+
+// applyArmaxHashHeightFlag applies -armaxhash-height only on the regtest profile. The flag
+// rewrites the local PoW schedule, so on a shared network it would make the node reject the
+// canonical chain, quarantine its own database, and ban honest peers. It is checked after the
+// network profile is resolved so the decision uses the network the node will actually run.
+func applyArmaxHashHeightFlag(set bool, height int64, networkName string) error {
+	if !set {
+		return nil
+	}
+	if networkName != core.RegtestProfile.Name {
+		return fmt.Errorf("-armaxhash-height is only allowed with -network regtest (active network: %s)", networkName)
+	}
+	if height < -1 {
+		return fmt.Errorf("-armaxhash-height must be -1 (disabled) or a block height >= 0, got %d", height)
+	}
+	core.SetArmaxHashActivationHeight(height)
+	return nil
 }
 
 // resolveSeedPeers returns the initial peer list after applying the -peers and -noseeds flags.
