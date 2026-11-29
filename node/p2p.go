@@ -2126,7 +2126,8 @@ func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
 	// If parent block is already known in our local chain, enforce exact ExpectedTarget [T3]
 	if p.Blockchain != nil {
 		p.Blockchain.Lock.RLock()
-		if parentBlock, err := p.Blockchain.GetBlockByHash(b.PrevHash); err == nil && parentBlock != nil {
+		// Unsafe variant: RLock is already held; a nested RLock deadlocks behind a pending writer.
+		if parentBlock, err := p.Blockchain.GetBlockByHashUnsafe(b.PrevHash); err == nil && parentBlock != nil {
 			if b.Index == parentBlock.Index+1 && b.Index > 0 {
 				chainPrefix := p.Blockchain.Chain
 				if b.Index <= len(chainPrefix) {
@@ -5141,7 +5142,8 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 				if len(cleanLoc) != 64 {
 					continue
 				}
-				if b, err := p.Blockchain.GetBlockByHash(cleanLoc); err == nil && b != nil {
+				// Unsafe variant: RLock is already held for the whole locator scan.
+				if b, err := p.Blockchain.GetBlockByHashUnsafe(cleanLoc); err == nil && b != nil {
 					if b.Index < len(p.Blockchain.Chain) && p.Blockchain.Chain[b.Index].Hash == b.Hash {
 						ancestorHeight = b.Index
 						ancestorHash = b.Hash
