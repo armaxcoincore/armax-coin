@@ -226,12 +226,7 @@ func main() {
 	stopPtr := flag.Bool("stop", false, "Display instructions to safely stop active mining process")
 	infoPtr := flag.Bool("info", false, "Display active network profile configuration and exit [L3-8]")
 	versionPtr := flag.Bool("version", false, "Display software release version and exit [L4-4]")
-	armaxHashHeightPtr := flag.Int64("armaxhash-height", -2, "Block height where PoW transitions to ArmaxHash (-1 = disabled)")
 	flag.Parse()
-
-	if *armaxHashHeightPtr >= -1 {
-		core.SetArmaxHashActivationHeight(*armaxHashHeightPtr)
-	}
 
 	if *rpcUserPtr != "" {
 		*userPtr = *rpcUserPtr
