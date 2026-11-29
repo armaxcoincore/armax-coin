@@ -6,9 +6,14 @@ import "testing"
 // however it was set, never changes the fixed Mainnet PoW schedule, while it still applies on
 // the other profiles.
 func TestGetArmaxHashActivationHeight_IgnoresOverrideOnMainnet(t *testing.T) {
-	LockNetworkForTesting(t)
+	// AcquireNetworkTestLock keeps this test in the untagged build as well.
+	unlock := AcquireNetworkTestLock()
 	origNet := ActiveNetwork
-	t.Cleanup(func() { ActiveNetwork = origNet })
+	t.Cleanup(func() {
+		ActiveNetwork = origNet
+		ResetArmaxHashActivationHeightOverride()
+		unlock()
+	})
 
 	SetArmaxHashActivationHeight(42)
 

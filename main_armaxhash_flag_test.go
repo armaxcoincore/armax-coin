@@ -10,7 +10,14 @@ import (
 // TestArmcoind_RejectsArmaxHashHeightOutsideRegtest checks that the PoW schedule override is
 // refused on every shared network and only applied on regtest.
 func TestArmcoind_RejectsArmaxHashHeightOutsideRegtest(t *testing.T) {
-	core.LockNetworkForTesting(t)
+	// AcquireNetworkTestLock (not the testhooks-only LockNetworkForTesting) keeps this test in
+	// the untagged build, which the hygiene check compiles.
+	unlock := core.AcquireNetworkTestLock()
+	core.ResetArmaxHashActivationHeightOverride()
+	t.Cleanup(func() {
+		core.ResetArmaxHashActivationHeightOverride()
+		unlock()
+	})
 
 	tests := []struct {
 		name    string
