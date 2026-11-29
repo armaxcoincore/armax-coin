@@ -27,20 +27,26 @@ var (
 	// Matches bracketed IPv6 tokens such as [2001:db8::1]:19335 or [::1]
 	reBracketedIPv6 = regexp.MustCompile(`\[([0-9a-fA-F:.]+(?:%[0-9a-zA-Z_.-]+)?)\](:\d{1,5})?`)
 
-	// Matches candidate bare IPv6 tokens (at least two colons)
-	reBareIPv6Candidate = regexp.MustCompile(`[0-9a-fA-F:]*:[0-9a-fA-F:]+(?:\.\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})?`)
+	// Matches candidate bare IPv6 tokens (at least two colons). The optional tail covers the
+	// three remaining octets of an embedded IPv4 address such as ::ffff:203.0.113.7, so the
+	// mapped address is replaced as one token instead of leaking three octets.
+	reBareIPv6Candidate = regexp.MustCompile(`[0-9a-fA-F:]*:[0-9a-fA-F:]+(?:\.\d{1,3}\.\d{1,3}\.\d{1,3})?`)
 
 	// Matches candidate IPv4 dotted-quad addresses
 	reIPv4Candidate = regexp.MustCompile(`\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}`)
 
-	// Matches Windows user profile paths: C:\Users\<username>, C:\\Users\\<username>, C:/Users/<username>
-	reWinUsersPath = regexp.MustCompile(`(?i)([a-z]:(?:\\\\|\\|/)users(?:\\\\|\\|/))([^\\/:*?"<>|\r\n\t ]+)`)
+	// Matches Windows user profile paths: C:\Users\<username>, C:\\Users\\<username>, C:/Users/<username>,
+	// and UNC paths such as \\server\Users\<username> or \\server\c$\Users\<username>.
+	reWinUsersPath = regexp.MustCompile(`(?i)((?:[a-z]:|\\\\[^\\/:*?"<>|\r\n\t ]+(?:(?:\\\\|\\)[^\\/:*?"<>|\r\n\t ]+)?)(?:\\\\|\\|/)users(?:\\\\|\\|/))([^\\/:*?"<>|\r\n\t ]+)`)
 
 	// Matches legacy Windows Documents and Settings paths
 	reWinDocsPath = regexp.MustCompile(`(?i)([a-z]:(?:\\\\|\\|/)documents and settings(?:\\\\|\\|/))([^\\/:*?"<>|\r\n\t ]+)`)
 
-	// Matches Unix/Linux /home/<username> and macOS /Users/<username> paths
-	reUnixUserPath = regexp.MustCompile(`((?:^|[\s"'=:(])(?:/home/|/Users/))([^\\/:*?"<>|\r\n\t ]+)`)
+	// Matches Unix/Linux /home/<username> and macOS /Users/<username> paths, also inside file:// URLs
+	reUnixUserPath = regexp.MustCompile(`((?:^|[\s"'=:(]|file://)(?:/home/|/Users/))([^\\/:*?"<>|\r\n\t ]+)`)
+
+	// Matches the root account home directory, also inside file:// URLs
+	reUnixRootHome = regexp.MustCompile(`((?:^|[\s"'=:(]|file://)/)root(/|$|[\s"'),;])`)
 )
 
 // RedactIPs sanitizes all IPv4/IPv6 addresses (including ip:port, [ipv6]:port, LAN/private IPs)
@@ -136,6 +142,8 @@ func RedactLocalPaths(input string) string {
 		return sub[1] + "[redacted-user]"
 	})
 
+	out = reUnixRootHome.ReplaceAllString(out, "${1}[redacted-user]${2}")
+
 	return out
 }
 
@@ -186,8 +194,19 @@ func replaceBareIPv6Tokens(s string) string {
 		// Skip if inside brackets (already handled) or adjacent to identifier characters
 		if start > 0 {
 			prev := s[start-1]
-			if prev == '[' || isAlphaNumOrUnderscore(prev) {
+			if prev == '[' {
 				continue
+			}
+			if isAlphaNumOrUnderscore(prev) {
+				// A label glued to the address by a single colon ("addr:2001:db8::1") would
+				// otherwise hide the address from redaction: drop the label part and keep
+				// the rest only if it still parses as IPv6 below.
+				cand := s[start:end]
+				i := strings.IndexByte(cand, ':')
+				if i < 0 || i+1 >= len(cand) || cand[i+1] == ':' {
+					continue
+				}
+				start += i + 1
 			}
 		}
 		if end < len(s) {
@@ -238,15 +257,16 @@ func replaceIPv4Tokens(s string) string {
 
 	for _, loc := range matches {
 		start, end := loc[0], loc[1]
+		// '-' is a boundary here: "ip-203.0.113.7" and "203.0.113.7-retry" still carry an address.
 		if start > 0 {
 			prev := s[start-1]
-			if prev == '.' || isAlphaNumOrUnderscore(prev) {
+			if prev == '.' || isIdentByte(prev) {
 				continue
 			}
 		}
 		if end < len(s) {
 			next := s[end]
-			if next == '.' || isAlphaNumOrUnderscore(next) {
+			if next == '.' || isIdentByte(next) {
 				continue
 			}
 		}
@@ -298,39 +318,66 @@ func isValidPortString(s string) bool {
 	return err == nil && p >= 1 && p <= 65535
 }
 
-func isAlphaNumOrUnderscore(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-'
+func isIdentByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
 }
 
-// isConfiguredOrDNSSeed checks whether an endpoint belongs to the configured seed list or is a DNS hostname seed.
-func isConfiguredOrDNSSeed(endpoint string, defaultSeeds []string) bool {
+func isAlphaNumOrUnderscore(c byte) bool {
+	return isIdentByte(c) || c == '-'
+}
+
+// isDefaultSeedEndpoint reports whether an endpoint is one of the network profile's DefaultSeeds,
+// compared by host (with or without port). Any other hostname is an ordinary peer: a peer address
+// learned from the network must never be presented as an official seed.
+func isDefaultSeedEndpoint(endpoint string, defaultSeeds []string) bool {
 	ep := strings.TrimSpace(endpoint)
 	if ep == "" {
 		return false
 	}
+	epHost := ep
+	if h, _, err := net.SplitHostPort(ep); err == nil && h != "" {
+		epHost = h
+	}
 	for _, s := range defaultSeeds {
 		sc := strings.TrimSpace(s)
+		if sc == "" {
+			continue
+		}
 		if strings.EqualFold(sc, ep) {
 			return true
 		}
-		if host, _, err := net.SplitHostPort(sc); err == nil && host != "" {
-			if strings.EqualFold(host, ep) {
-				return true
-			}
-			if epHost, _, epErr := net.SplitHostPort(ep); epErr == nil && strings.EqualFold(host, epHost) {
-				return true
-			}
+		seedHost := sc
+		if h, _, err := net.SplitHostPort(sc); err == nil && h != "" {
+			seedHost = h
+		}
+		if strings.EqualFold(seedHost, epHost) {
+			return true
 		}
 	}
-	host := ep
-	if h, _, err := net.SplitHostPort(ep); err == nil && h != "" {
+	return false
+}
+
+// seedDisplayAddress returns how a seed endpoint is shown: hostnames as-is, IP addresses
+// redacted, identically for the string and the object form of the /peers response.
+func seedDisplayAddress(addr string) string {
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
 		host = h
 	}
-	host = strings.Trim(host, "[]")
-	if net.ParseIP(stripIPv6Zone(host)) == nil && strings.Contains(host, ".") {
-		return true
+	if net.ParseIP(stripIPv6Zone(strings.Trim(host, "[]"))) != nil {
+		return RedactIPs(addr)
 	}
-	return false
+	return addr
+}
+
+// seedRole labels a seed row. "DNS Seed" is reserved for the network's DefaultSeeds; any other
+// endpoint the local daemon itself flags as a seed (its configured -peers, or an address a
+// seed hostname resolved to) is shown as a "Seed Peer".
+func seedRole(addr string, defaultSeeds []string) string {
+	if isDefaultSeedEndpoint(addr, defaultSeeds) {
+		return "DNS Seed"
+	}
+	return "Seed Peer"
 }
 
 // buildGUIPeerEntries converts raw /peers JSON from armcoind into privacy-filtered GUIPeerEntry rows.
@@ -346,10 +393,11 @@ func buildGUIPeerEntries(raw []byte, netProfile core.NetworkProfile) []GUIPeerEn
 			if p == "" {
 				continue
 			}
-			if isConfiguredOrDNSSeed(p, netProfile.DefaultSeeds) {
+			if isDefaultSeedEndpoint(p, netProfile.DefaultSeeds) {
+				seedDisp := seedDisplayAddress(p)
 				entries = append(entries, GUIPeerEntry{
-					DisplayAddress: p,
-					Endpoint:       p,
+					DisplayAddress: seedDisp,
+					Endpoint:       seedDisp,
 					SubLabel:       "Seed endpoint",
 					Role:           "DNS Seed",
 					Status:         "Active",
@@ -393,7 +441,7 @@ func buildGUIPeerEntries(raw []byte, netProfile core.NetworkProfile) []GUIPeerEn
 				continue
 			}
 			isSeedFlag, _ := obj["is_seed"].(bool)
-			isSeed := isSeedFlag || isConfiguredOrDNSSeed(addr, netProfile.DefaultSeeds)
+			isSeed := isSeedFlag || isDefaultSeedEndpoint(addr, netProfile.DefaultSeeds)
 
 			isActive := true
 			if act, ok := obj["is_active"].(bool); ok {
@@ -405,20 +453,12 @@ func buildGUIPeerEntries(raw []byte, netProfile core.NetworkProfile) []GUIPeerEn
 			}
 
 			if isSeed {
-				seedDisp := addr
-				// If a seed object contains a bare IP instead of a DNS hostname, redact the IP.
-				if host, _, splitErr := net.SplitHostPort(seedDisp); splitErr == nil {
-					if net.ParseIP(stripIPv6Zone(strings.Trim(host, "[]"))) != nil {
-						seedDisp = RedactIPs(seedDisp)
-					}
-				} else if net.ParseIP(stripIPv6Zone(strings.Trim(seedDisp, "[]"))) != nil {
-					seedDisp = RedactIPs(seedDisp)
-				}
+				seedDisp := seedDisplayAddress(addr)
 				entries = append(entries, GUIPeerEntry{
 					DisplayAddress: seedDisp,
 					Endpoint:       seedDisp,
 					SubLabel:       "Seed endpoint",
-					Role:           "DNS Seed",
+					Role:           seedRole(addr, netProfile.DefaultSeeds),
 					Status:         status,
 					IsSeed:         true,
 					IsActive:       isActive,
