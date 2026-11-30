@@ -166,7 +166,11 @@ func TestWhitelistHotReload(t *testing.T) {
 	futureTime := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(whitelistPath, futureTime, futureTime)
 
-	// isWhitelisted triggers hot-reload check automatically
+	// isWhitelisted only reads memory; the runtime map GC worker picks up the file change.
+	if ps.isWhitelisted("198.51.100.20") {
+		t.Fatal("isWhitelisted must not reload whitelist.json by itself")
+	}
+	ps.pruneStaleRuntimeMaps()
 	if !ps.isWhitelisted("198.51.100.20") {
 		t.Fatal("198.51.100.20 should be whitelisted dynamically after file change")
 	}
