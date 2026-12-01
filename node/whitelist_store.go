@@ -26,7 +26,9 @@ func (p *PeerServer) whitelistStorePath() string {
 }
 
 // loadWhitelist reads and parses whitelist.json and env var ARMX_WHITELIST_IPS.
-// Any active bans or accumulated ban scores matching a whitelisted IP are automatically purged.
+// Any active bans or accumulated ban scores matching a whitelisted IP are automatically purged,
+// so the caller must not hold banLock. Load it before loadBans so restored bans skip
+// whitelisted IPs.
 func (p *PeerServer) loadWhitelist() {
 	path := p.whitelistStorePath()
 	newWhitelist := make(map[string]struct{})
@@ -102,25 +104,33 @@ func (p *PeerServer) loadWhitelist() {
 	}
 }
 
+// reloadWhitelistIfChanged reloads whitelist.json when its modification time is newer than the
+// loaded copy. It runs from the runtime map GC worker, never from isWhitelisted, because
+// loadWhitelist takes banLock and isWhitelisted is called with banLock held.
+func (p *PeerServer) reloadWhitelistIfChanged() {
+	path := p.whitelistStorePath()
+	if path == "" {
+		return
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	p.whitelistLock.RLock()
+	lastMod := p.whitelistModTime
+	p.whitelistLock.RUnlock()
+	if fi.ModTime().After(lastMod) {
+		p.loadWhitelist()
+	}
+}
+
 // isWhitelisted checks whether the given IP is immune to ban scoring and rate limits.
-// Periodically checks if whitelist.json on disk has been updated (hot reload).
+// It only reads the in-memory set: callers include banIPLocked and loadBans, which hold banLock,
+// and the per-connection and per-frame rate limit checks, which must not touch the disk.
 func (p *PeerServer) isWhitelisted(ip string) bool {
 	cleanIP := normalizeIP(ip)
 	if cleanIP == "" {
 		return false
-	}
-
-	// Hot-reload check if whitelist.json file modification time changed
-	path := p.whitelistStorePath()
-	if path != "" {
-		if fi, err := os.Stat(path); err == nil {
-			p.whitelistLock.RLock()
-			lastMod := p.whitelistModTime
-			p.whitelistLock.RUnlock()
-			if fi.ModTime().After(lastMod) {
-				p.loadWhitelist()
-			}
-		}
 	}
 
 	p.whitelistLock.RLock()

@@ -2675,8 +2675,8 @@ func NewPeerServer(port string, bc *core.Blockchain, opts ...string) *PeerServer
 	}
 	ps.netIDVal.Store(&canonicalNetID)
 	ps.loadPeers()
-	ps.loadBans()
 	ps.loadWhitelist()
+	ps.loadBans()
 
 	// Seed DHT routing table with known peers
 	for _, p := range ps.Peers {
@@ -3625,8 +3625,8 @@ func (p *PeerServer) SetDataDir(dir string) error {
 
 	p.closeOutboundSessions(nil)
 	p.loadPeers()
-	p.loadBans()
 	p.loadWhitelist()
+	p.loadBans()
 	return nil
 }
 
@@ -3685,6 +3685,8 @@ func (p *PeerServer) SetNetworkID(netID string) error {
 
 	p.closeOutboundSessions(nil)
 	p.loadPeers()
+	p.loadWhitelist()
+	p.loadBans()
 	return nil
 }
 
@@ -6551,6 +6553,10 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 		return
 	}
 	now := time.Now()
+
+	// 0. whitelist.json hot reload. Runs before step 1 and outside banLock: loadWhitelist takes
+	// whitelistLock and then banLock on its own.
+	p.reloadWhitelistIfChanged()
 
 	// 1. Ban & rate-limiting state (banLock)
 	p.banLock.Lock()
