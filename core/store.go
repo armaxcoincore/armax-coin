@@ -365,49 +365,87 @@ func decodeTxLocation(buf []byte) (uint64, uint64, error) {
 }
 
 // GetBlockByHash retrieves a block by its block hash using bktHashIndex in O(1) [N-21, C-25, T9]
+//
+// It takes bc.Lock.RLock for the in-memory fallback, so callers that already hold bc.Lock must
+// use GetBlockByHashUnsafe: a second RLock on the same goroutine blocks behind any pending
+// writer (for example ResolveFork) and deadlocks the node.
 func (bc *Blockchain) GetBlockByHash(hash string) (*Block, error) {
-	cleanHash := strings.ToLower(strings.TrimSpace(hash))
-	if len(cleanHash) != 64 || !isHex(cleanHash) {
-		return nil, fmt.Errorf("invalid block hash format: %s", hash)
+	cleanHash, err := normalizeBlockHash(hash)
+	if err != nil {
+		return nil, err
+	}
+	if found := bc.lookupStoredBlockByHash(cleanHash); found != nil {
+		return found, nil
 	}
 
-	// 1. Query persistent store bktHashIndex in O(1)
-	db, err := bc.getStoreDB()
-	if err == nil {
-		var found *Block
-		_ = db.View(func(tx *bolt.Tx) error {
-			bktH := tx.Bucket(bktHashIndex)
-			if bktH == nil {
-				return nil
-			}
-			hBytes := bktH.Get([]byte(cleanHash))
-			if hBytes == nil {
-				return nil
-			}
-			bktB := tx.Bucket(bktBlocks)
-			if bktB == nil {
-				return nil
-			}
-			bData := bktB.Get(hBytes)
-			if bData == nil {
-				return nil
-			}
-			var b Block
-			if err := unmarshalRecord(bData, &b); err == nil {
-				found = &b
-			}
-			return nil
-		})
-		if found != nil {
-			return found, nil
-		}
-	}
-
-	// 2. Fallback: Check recent in-memory chain under RLock (bounded to last 200 blocks) [T9]
 	bc.Lock.RLock()
 	defer bc.Lock.RUnlock()
-	chainLen := len(bc.Chain)
-	start := chainLen - 1
+	if found := bc.findRecentBlockByHashUnsafe(cleanHash); found != nil {
+		return found, nil
+	}
+	return nil, fmt.Errorf("block with hash %s not found", hash)
+}
+
+// GetBlockByHashUnsafe is GetBlockByHash for callers that already hold bc.Lock (read or write).
+// It never acquires bc.Lock itself.
+func (bc *Blockchain) GetBlockByHashUnsafe(hash string) (*Block, error) {
+	cleanHash, err := normalizeBlockHash(hash)
+	if err != nil {
+		return nil, err
+	}
+	if found := bc.lookupStoredBlockByHash(cleanHash); found != nil {
+		return found, nil
+	}
+	if found := bc.findRecentBlockByHashUnsafe(cleanHash); found != nil {
+		return found, nil
+	}
+	return nil, fmt.Errorf("block with hash %s not found", hash)
+}
+
+func normalizeBlockHash(hash string) (string, error) {
+	cleanHash := strings.ToLower(strings.TrimSpace(hash))
+	if len(cleanHash) != 64 || !isHex(cleanHash) {
+		return "", fmt.Errorf("invalid block hash format: %s", hash)
+	}
+	return cleanHash, nil
+}
+
+// lookupStoredBlockByHash queries the persistent bktHashIndex in O(1); nil when absent or unavailable.
+func (bc *Blockchain) lookupStoredBlockByHash(cleanHash string) *Block {
+	db, err := bc.getStoreDB()
+	if err != nil {
+		return nil
+	}
+	var found *Block
+	_ = db.View(func(tx *bolt.Tx) error {
+		bktH := tx.Bucket(bktHashIndex)
+		if bktH == nil {
+			return nil
+		}
+		hBytes := bktH.Get([]byte(cleanHash))
+		if hBytes == nil {
+			return nil
+		}
+		bktB := tx.Bucket(bktBlocks)
+		if bktB == nil {
+			return nil
+		}
+		bData := bktB.Get(hBytes)
+		if bData == nil {
+			return nil
+		}
+		var b Block
+		if err := unmarshalRecord(bData, &b); err == nil {
+			found = &b
+		}
+		return nil
+	})
+	return found
+}
+
+// findRecentBlockByHashUnsafe scans the last 200 in-memory blocks [T9]; the caller holds bc.Lock.
+func (bc *Blockchain) findRecentBlockByHashUnsafe(cleanHash string) *Block {
+	start := len(bc.Chain) - 1
 	bound := start - 200
 	if bound < 0 {
 		bound = 0
@@ -415,11 +453,10 @@ func (bc *Blockchain) GetBlockByHash(hash string) (*Block, error) {
 	for i := start; i >= bound; i-- {
 		if strings.EqualFold(bc.Chain[i].Hash, cleanHash) {
 			b := bc.Chain[i]
-			return &b, nil
+			return &b
 		}
 	}
-
-	return nil, fmt.Errorf("block with hash %s not found", hash)
+	return nil
 }
 
 // GetTransactionByHash retrieves a transaction, its block index, timestamp, and block hash in O(1) using bktTxIndex [N-21, C-25, T9]
