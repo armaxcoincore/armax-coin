@@ -1822,7 +1822,9 @@ async function pollStatsAndBalance() {
     const mp = Number(st.mempool_size || st.mempool || 0);
     document.getElementById('lblNetHeight').innerText = h.toLocaleString();
     document.getElementById('lblNetPeers').innerText = p + ' active';
-    document.getElementById('lblNetDiff').innerText = (st.difficulty_formatted ? st.difficulty_formatted + ' · ' : '') + 'Diff ' + (st.difficulty || 0);
+    const lblDiff = document.getElementById('lblNetDiff');
+    lblDiff.innerText = st.difficulty_formatted || String(st.difficulty || 0);
+    lblDiff.title = st.difficulty_hashes ? Number(st.difficulty_hashes).toLocaleString() + ' expected hashes per block' : '';
     if (document.getElementById('lblNetDAA')) {
       document.getElementById('lblNetDAA').innerText = st.daa_engine || 'Armax-ASERT-AW';
     }
