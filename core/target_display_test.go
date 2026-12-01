@@ -52,6 +52,9 @@ func TestFormatHashes(t *testing.T) {
 		{15480000, "15.48 M"},
 		{1250000000, "1.25 G"},
 		{4800000000000, "4.80 T"},
+		{999990000000000, "999.99 T"},
+		{1000000000000000, "1.00 P"},
+		{2500000000000000, "2.50 P"},
 	}
 
 	for _, tc := range cases {
@@ -64,6 +67,34 @@ func TestFormatHashes(t *testing.T) {
 	// Nil / zero check
 	if got := FormatHashes(nil); got != "1 H" {
 		t.Errorf("FormatHashes(nil) = %s, want '1 H'", got)
+	}
+}
+
+// TestFormatDifficulty verifies that a target renders as expected hashes per block in SI
+// notation, matching the explorer's difficulty column.
+func TestFormatDifficulty(t *testing.T) {
+	// Testnet reported difficulty_hashes = 275275356088 ("275.28 G" in the explorer).
+	tipTarget := new(big.Int).Div(MaxTarget256, big.NewInt(275275356088))
+
+	cases := []struct {
+		name   string
+		target *big.Int
+		want   string
+	}{
+		{"max target", MaxTarget256, "1 H"},
+		{"half target", new(big.Int).Rsh(MaxTarget256, 1), "2 H"},
+		{"2^40 hashes", new(big.Int).Rsh(MaxTarget256, 40), "1.10 T"},
+		{"2^52 hashes", new(big.Int).Rsh(MaxTarget256, 52), "4.50 P"},
+		{"nil target", nil, FormatHashes(MaxTarget256)},
+		{"zero target", big.NewInt(0), FormatHashes(MaxTarget256)},
+		{"testnet tip", tipTarget, "275.28 G"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatDifficulty(tc.target); got != tc.want {
+				t.Fatalf("FormatDifficulty() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
