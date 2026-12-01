@@ -2275,8 +2275,8 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 			dt := block.Timestamp - latest.Timestamp
 			// ahead > 0 means the header timestamp is later than this node's clock at receipt.
 			ahead := block.Timestamp - time.Now().Unix()
-			core.LogInfo(core.LogCategoryValidation, "Block #%d accepted from %s | hash: %s | txs: %d | diff: %d | dt: %ds | ahead: %ds",
-				block.Index, remoteAddr, hashPrefix, len(block.Transactions), block.Difficulty, dt, ahead)
+			core.LogInfo(core.LogCategoryValidation, "Block #%d accepted from %s | hash: %s | txs: %d | diff: %s | dt: %ds | ahead: %ds",
+				block.Index, remoteAddr, hashPrefix, len(block.Transactions), core.FormatDifficulty(block.GetTarget()), dt, ahead)
 			go p.RelayBlock(block, remoteAddr)
 			p.processOrphans(calcHash)
 			p.processOrphanTxs()
