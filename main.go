@@ -7,12 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/node"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
@@ -32,7 +34,7 @@ func main() {
 	dataDirFlag := flag.String("datadir", "", "Custom data directory for blockchain database and peer state")
 	logDirFlag := flag.String("logdir", "", "Directory for daemon log files")
 	peersFlag := flag.String("peers", "", "Comma-separated list of initial P2P peer addresses")
-	noSeedsFlag := flag.Bool("noseeds", false, "Disable configured and default seed peers")
+	noSeedsFlag := flag.Bool("noseeds", false, "Disable configured and default seed peers (peers given with -peers are kept)")
 	mineFlag := flag.Bool("mine", false, "Enable automated background CPU mining")
 	genFlag := flag.Bool("gen", false, "Enable automated background CPU mining (alias for -mine)")
 	minerAddrFlag := flag.String("miner", "", "Miner reward address for background mining")
@@ -61,7 +63,6 @@ func main() {
 	debugCategoriesFlag := flag.String("debug", "", "Enable debug logging for categories (comma-separated: net, sync, mempool, validation, rpc, discovery, miner, or 'all')")
 	printToConsoleFlag := flag.Bool("printtoconsole", true, "Send log output to console/terminal (standard daemon behavior)")
 	shutdownFlag := flag.Bool("shutdown", false, "Safely request shutdown of a running daemon via authenticated RPC")
-	armaxHashHeightFlag := flag.Int64("armaxhash-height", -2, "Block height where PoW transitions to ArmaxHash (-1 = disabled)")
 	storeRewriteFlag := flag.String("store-rewrite", "", "Offline: rewrite stored block records as 'plain' (v1.0.6-compatible downgrade) or 'compressed'; stop the node first")
 	storeCompressionFlag := flag.Bool("store-compression", false, "Compress newly written block/undo/snapshot records (v1.0.6 cannot read them; use -store-rewrite plain to downgrade)")
 	whitelistFlag := flag.String("whitelist", "", "Comma-separated list of IP addresses immune to P2P ban scores and rate limits")
@@ -69,10 +70,6 @@ func main() {
 
 	if *storeCompressionFlag {
 		core.SetStoreCompression(true)
-	}
-
-	if *armaxHashHeightFlag >= -1 {
-		core.SetArmaxHashActivationHeight(*armaxHashHeightFlag)
 	}
 
 	// Resolve mining CLI flag aliases
@@ -203,39 +200,16 @@ func main() {
 		}
 	}
 
-	daemonHost := "127.0.0.1"
-	daemonPort := activeNet.RPCPort
+	defaultDaemonPort := activeNet.RPCPort
 	if effRPCPort != "" {
-		daemonPort = effRPCPort
+		defaultDaemonPort = effRPCPort
 	}
-	// Parse positional host:port arguments if passed (e.g. -daemon 127.0.0.1:19333 or 127.0.0.1:19333)
-	for _, arg := range flag.Args() {
-		if strings.Contains(arg, ":") {
-			parts := strings.Split(arg, ":")
-			if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-				daemonHost = parts[0]
-				daemonPort = parts[1]
-				break
-			}
-		}
-	}
-	daemonRPCURL := "http://" + daemonHost + ":" + daemonPort
+	// Positional daemon argument (e.g. 127.0.0.1:19333, [::1]:19333, or https://node.example:19333)
+	daemonRPCURL := resolveDaemonURL(flag.Args(), defaultDaemonPort)
 
+	queryClient := &http.Client{Timeout: 3 * time.Second}
 	queryDaemon := func(path string) ([]byte, error) {
-		client := &http.Client{Timeout: 3 * time.Second}
-		req, err := http.NewRequest("GET", daemonRPCURL+path, nil)
-		if err != nil {
-			return nil, err
-		}
-		if *rpcUserFlag != "" || *rpcPasswordFlag != "" {
-			req.SetBasicAuth(*rpcUserFlag, *rpcPasswordFlag)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		return io.ReadAll(resp.Body)
+		return daemonGet(queryClient, daemonRPCURL, path, *rpcUserFlag, *rpcPasswordFlag)
 	}
 
 	var bc *core.Blockchain
@@ -603,8 +577,8 @@ func main() {
 		}
 
 		// Override seed peers if specified via CLI [N-20]
+		var cliPeers []string
 		if *peersFlag != "" {
-			var cliPeers []string
 			for _, p := range strings.Split(*peersFlag, ",") {
 				trimmed := strings.TrimSpace(p)
 				if trimmed != "" {
@@ -625,12 +599,10 @@ func main() {
 					cliPeers = append(cliPeers, trimmed)
 				}
 			}
-			if len(cliPeers) > 0 {
-				cfg.SeedPeers = cliPeers
-			}
 		}
-		if *noSeedsFlag {
-			cfg.SeedPeers = nil
+		cfg.SeedPeers = resolveSeedPeers(cfg.SeedPeers, cliPeers, *noSeedsFlag)
+		if *noSeedsFlag && len(cfg.SeedPeers) == 0 {
+			fmt.Println("[*] -noseeds: no seed or explicit peers configured; this node will not dial any peer")
 		}
 
 		// Append CLI whitelist IPs if specified
@@ -795,4 +767,62 @@ func main() {
 	fmt.Println("Tip: Run as full daemon with optional background miner:")
 	fmt.Printf("  go run main.go -daemon -rpcport %s -p2pport %s -mine\n", core.MainnetRPCPort, core.MainnetP2PPort)
 	fmt.Println("==================================================")
+}
+
+// resolveDaemonURL picks the daemon base URL for the query commands. It takes the first
+// positional argument that is either an http(s):// URL or a host:port pair (IPv6 literals in
+// brackets, e.g. [::1]:19333) and otherwise falls back to http://127.0.0.1:<defaultPort>.
+// Arguments with embedded credentials are ignored so a password typed into a URL is never
+// printed or sent.
+func resolveDaemonURL(args []string, defaultPort string) string {
+	for _, arg := range args {
+		arg = strings.TrimSpace(arg)
+		lower := strings.ToLower(arg)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			u, err := url.Parse(arg)
+			if err != nil || u.Hostname() == "" || u.User != nil {
+				continue
+			}
+			return strings.ToLower(u.Scheme) + "://" + u.Host
+		}
+		host, port, err := net.SplitHostPort(arg)
+		if err != nil || host == "" || port == "" {
+			continue
+		}
+		return "http://" + net.JoinHostPort(host, port)
+	}
+	return "http://" + net.JoinHostPort("127.0.0.1", defaultPort)
+}
+
+// daemonGet performs an authenticated GET against the daemon RPC. Credentials are attached
+// only over https:// or to a loopback daemon (see internal/rpcauth); otherwise the request
+// fails before any connection is made.
+func daemonGet(client *http.Client, baseURL, path, user, pass string) ([]byte, error) {
+	req, err := http.NewRequest("GET", baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+
+// resolveSeedPeers returns the initial peer list after applying the -peers and -noseeds flags.
+// Explicit -peers entries replace the configured/default seeds, and -noseeds only drops the
+// configured/default seeds: an operator who passes both gets exactly the explicit peers, so an
+// isolated node can still dial the loopback peers it was told about.
+func resolveSeedPeers(configured, cliPeers []string, noSeeds bool) []string {
+	if len(cliPeers) > 0 {
+		return cliPeers
+	}
+	if noSeeds {
+		return nil
+	}
+	return configured
 }

@@ -31,6 +31,7 @@ import (
 
 	"github.com/armaxcoincore/armax-coin/armaxhash"
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/node"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
@@ -225,12 +226,7 @@ func main() {
 	stopPtr := flag.Bool("stop", false, "Display instructions to safely stop active mining process")
 	infoPtr := flag.Bool("info", false, "Display active network profile configuration and exit [L3-8]")
 	versionPtr := flag.Bool("version", false, "Display software release version and exit [L4-4]")
-	armaxHashHeightPtr := flag.Int64("armaxhash-height", -2, "Block height where PoW transitions to ArmaxHash (-1 = disabled)")
 	flag.Parse()
-
-	if *armaxHashHeightPtr >= -1 {
-		core.SetArmaxHashActivationHeight(*armaxHashHeightPtr)
-	}
 
 	if *rpcUserPtr != "" {
 		*userPtr = *rpcUserPtr
@@ -383,6 +379,7 @@ func main() {
 	}
 
 	// Auto-detect RPC cookie if no explicit user/pass/key provided
+	cookieAutoLoaded := false
 	if *keyPtr == "" && (*userPtr == "" || *passPtr == "") {
 		cookieCandidates := []string{
 			node.GetRPCAuthCookiePath(),
@@ -404,6 +401,7 @@ func main() {
 				if len(parts) == 2 {
 					*userPtr = parts[0]
 					*passPtr = parts[1]
+					cookieAutoLoaded = true
 					fmt.Printf("[+] Loaded RPC authentication from %s\n", cand)
 					break
 				}
@@ -429,6 +427,10 @@ func main() {
 	if len(parsedDaemons) == 0 {
 		parsedDaemons = []string{"http://127.0.0.1:" + activeNet.RPCPort}
 	}
+	if err := guardDaemonCredentials(parsedDaemons, &cookieAutoLoaded, keyPtr, userPtr, passPtr); err != nil {
+		fmt.Printf("[-] %v\n", err)
+		os.Exit(1)
+	}
 
 	numThreads, usingPhysicalDefault := GetOptimalCPUWorkerThreads(*threadsPtr)
 	if numThreads < 1 {
@@ -443,8 +445,9 @@ func main() {
 	if *getMiningInfoPtr {
 		activeDaemon := parsedDaemons[0]
 		req, _ := http.NewRequest("GET", activeDaemon+"/getmininginfo", nil)
-		if *userPtr != "" || *passPtr != "" {
-			req.SetBasicAuth(*userPtr, *passPtr)
+		if err := rpcauth.SetBasicAuth(req, *userPtr, *passPtr); err != nil {
+			fmt.Printf("[-] %v\n", err)
+			os.Exit(1)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -526,8 +529,9 @@ func main() {
 	if *mempoolPtr || *getMempoolInfoPtr {
 		activeDaemon := parsedDaemons[0]
 		req, _ := http.NewRequest("GET", activeDaemon+"/mempool", nil)
-		if *userPtr != "" || *passPtr != "" {
-			req.SetBasicAuth(*userPtr, *passPtr)
+		if err := rpcauth.SetBasicAuth(req, *userPtr, *passPtr); err != nil {
+			fmt.Printf("[-] %v\n", err)
+			os.Exit(1)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -958,17 +962,49 @@ func main() {
 
 var errNodeSyncing = errors.New("node is still synchronizing blockchain")
 
+// guardDaemonCredentials enforces the credential transport rule before any request is sent.
+// A cookie loaded automatically from the local data directory belongs to the local daemon, so it
+// is dropped when any configured daemon is not loopback. Explicit credentials or a mining key
+// are only allowed toward a non-loopback daemon over https://.
+func guardDaemonCredentials(daemons []string, cookieAutoLoaded *bool, key, user, pass *string) error {
+	var remote []string
+	for _, d := range daemons {
+		if !rpcauth.IsLoopbackURL(d) {
+			remote = append(remote, d)
+		}
+	}
+	if len(remote) == 0 {
+		return nil
+	}
+	if *cookieAutoLoaded {
+		*user, *pass = "", ""
+		*cookieAutoLoaded = false
+		fmt.Println("[!] The local RPC cookie was not sent to non-loopback daemon(s); use -key, or -user/-pass over https://, for a remote node.")
+	}
+	if *key == "" && *user == "" && *pass == "" {
+		return nil
+	}
+	for _, d := range remote {
+		if err := rpcauth.CheckTransport(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // fetchBlockTemplate queries the daemon for a new mining block candidate
 func fetchBlockTemplate(client *http.Client, daemonURL, key, user, pass string) (*BlockTemplate, error) {
 	req, err := http.NewRequest("GET", daemonURL+"/getblocktemplate", nil)
 	if err != nil {
 		return nil, err
 	}
-	if key != "" {
-		req.Header.Set("X-Mine-Key", key)
+	if err := rpcauth.SetMineKey(req, key); err != nil {
+		return nil, err
 	}
 	if user != "" && pass != "" {
-		req.SetBasicAuth(user, pass)
+		if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
+			return nil, err
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1007,11 +1043,13 @@ func submitSolvedBlock(client *http.Client, daemonURL string, block core.Block, 
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if key != "" {
-		req.Header.Set("X-Mine-Key", key)
+	if err := rpcauth.SetMineKey(req, key); err != nil {
+		return nil, err
 	}
 	if user != "" && pass != "" {
-		req.SetBasicAuth(user, pass)
+		if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
+			return nil, err
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1075,11 +1113,20 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if key != "" {
-			req.Header.Set("X-Mine-Key", key)
+		authErr := rpcauth.SetMineKey(req, key)
+		if authErr == nil && user != "" && pass != "" {
+			authErr = rpcauth.SetBasicAuth(req, user, pass)
 		}
-		if user != "" && pass != "" {
-			req.SetBasicAuth(user, pass)
+		if authErr != nil {
+			cancelReq()
+			fmt.Printf("[-] %v\n", authErr)
+			select {
+			case <-loopCtx.Done():
+				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
 		}
 
 		timestamp := time.Now().Format("15:04:05")
