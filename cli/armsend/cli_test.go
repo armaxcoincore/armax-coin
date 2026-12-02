@@ -392,6 +392,17 @@ func TestAF05_ArmsendPreSignValidationAndBroadcastFlow(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected valid send to succeed, code=%d out=%s", code, out)
 	}
+	// The send summary names the network and carries the Testnet ticker on every amount.
+	for _, want := range []string{
+		"Sending 2.50000000 tARMX (fee 0.00011000 tARMX) to " + recipientWallet.Address + " on TESTNET (tARMX)",
+		"Network     : TESTNET (tARMX)",
+		"Amount      : 2.50000000 tARMX (250000000 Armoids)",
+		"Miner Fee   : 0.00011000 tARMX (11000 Armoids)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("send summary is missing %q:\n%s", want, out)
+		}
+	}
 	if atomic.LoadInt32(&broadcastCalls) != 1 {
 		t.Fatalf("expected 1 broadcast call to /tx/new, got %d", broadcastCalls)
 	}

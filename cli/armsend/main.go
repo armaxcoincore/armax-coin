@@ -61,6 +61,18 @@ func exitError(jsonMode bool, msg string) {
 	os.Exit(1)
 }
 
+// sendNetworkLabel returns the network badge and ticker shown in send summaries, for example
+// "TESTNET (tARMX)", so the operator sees which network and coin a payment uses.
+func sendNetworkLabel(netID string) string {
+	return core.NetworkBadgeForNetworkID(netID) + " (" + core.TickerForNetworkID(netID) + ")"
+}
+
+// amountText formats Armoids exactly (no float rounding) with the active network's ticker, for
+// human-readable output. JSON output keeps its existing numeric fields for compatibility.
+func amountText(armoids int64) string {
+	return core.FormatAmountWithTicker(armoids, core.GetActiveNetwork().NetworkID)
+}
+
 func printUsage() {
 	fmt.Fprint(os.Stderr, `armsend - send coins and query transactions
 
@@ -314,8 +326,8 @@ func main() {
 		fmt.Printf("  Block Index    : #%d (Hash: %s)\n", txInfo.BlockIndex, txInfo.BlockHash)
 		fmt.Printf("  Sender         : %s\n", txInfo.Tx.Sender)
 		fmt.Printf("  Recipient      : %s\n", txInfo.Tx.Recipient)
-		fmt.Printf("  Amount         : %.8f %s (%d Armoids)\n", float64(txInfo.Tx.Amount)/1e8, core.ActiveTicker(), txInfo.Tx.Amount)
-		fmt.Printf("  Miner Fee      : %.8f %s (%d Armoids)\n", float64(txInfo.Tx.Fee)/1e8, core.ActiveTicker(), txInfo.Tx.Fee)
+		fmt.Printf("  Amount         : %s (%d Armoids)\n", amountText(txInfo.Tx.Amount), txInfo.Tx.Amount)
+		fmt.Printf("  Miner Fee      : %s (%d Armoids)\n", amountText(txInfo.Tx.Fee), txInfo.Tx.Fee)
 		fmt.Printf("  Nonce          : #%d\n", txInfo.Tx.Nonce)
 		fmt.Printf("  Size           : %d bytes\n", txInfo.Tx.Size())
 		fmt.Println("==================================================")
@@ -374,8 +386,8 @@ func main() {
 		fmt.Println(" TRANSACTION FEE ESTIMATE:")
 		fmt.Println("==================================================")
 		fmt.Printf("  Estimated Payload Size : ~%d bytes (Post-Quantum ML-DSA-65)\n", typicalTxSize)
-		fmt.Printf("  Estimated Minimum Fee  : %.8f %s (%d Armoids)\n", float64(estFee)/1e8, core.ActiveTicker(), estFee)
-		fmt.Printf("  TxBinaryV1 Compact Fee : %.8f %s (%d Armoids for ~%d bytes)\n", float64(binFee)/1e8, core.ActiveTicker(), binFee, binaryTxSize)
+		fmt.Printf("  Estimated Minimum Fee  : %s (%d Armoids)\n", amountText(estFee), estFee)
+		fmt.Printf("  TxBinaryV1 Compact Fee : %s (%d Armoids for ~%d bytes)\n", amountText(binFee), binFee, binaryTxSize)
 		fmt.Println("==================================================")
 		return
 	}
@@ -553,17 +565,17 @@ func main() {
 	if preSignAvailBal < finalAmount+preSignMinFee {
 		preSignTotal := finalAmount + preSignMinFee
 		if balResp.ImmatureBalance > 0 {
-			exitError(*jsonPtr, fmt.Sprintf("Insufficient spendable balance: has %.8f %s spendable (%.8f %s immature < %d blocks), requires %.8f %s (amount %.8f + fee %.8f)",
-				float64(preSignAvailBal)/1e8, core.ActiveTicker(), float64(balResp.ImmatureBalance)/1e8, core.ActiveTicker(), activeNet.CoinbaseMaturity,
-				float64(preSignTotal)/1e8, core.ActiveTicker(), float64(finalAmount)/1e8, float64(preSignMinFee)/1e8))
+			exitError(*jsonPtr, fmt.Sprintf("Insufficient spendable balance: has %s spendable (%s immature < %d blocks), requires %s (amount %s + fee %s)",
+				amountText(preSignAvailBal), amountText(balResp.ImmatureBalance), activeNet.CoinbaseMaturity,
+				amountText(preSignTotal), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(preSignMinFee)))
 		}
-		exitError(*jsonPtr, fmt.Sprintf("Insufficient balance: has %.8f %s, requires %.8f %s (amount %.8f + fee %.8f)",
-			float64(preSignAvailBal)/1e8, core.ActiveTicker(), float64(preSignTotal)/1e8, core.ActiveTicker(), float64(finalAmount)/1e8, float64(preSignMinFee)/1e8))
+		exitError(*jsonPtr, fmt.Sprintf("Insufficient balance: has %s, requires %s (amount %s + fee %s)",
+			amountText(preSignAvailBal), amountText(preSignTotal), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(preSignMinFee)))
 	}
 
 	if !*jsonPtr {
 		fmt.Printf("[+] Sender Address     : %s\n", w.Address)
-		fmt.Printf("[+] Available Balance  : %.8f %s (%d Armoids)\n", float64(balResp.PendingBalance)/1e8, core.ActiveTicker(), balResp.PendingBalance)
+		fmt.Printf("[+] Available Balance  : %s (%d Armoids)\n", amountText(balResp.PendingBalance), balResp.PendingBalance)
 		fmt.Printf("[+] Current Nonce      : #%d\n", balResp.PendingNonce)
 	}
 
@@ -590,13 +602,13 @@ func main() {
 	if userFee < minRequiredFee {
 		if userFee == 0 {
 			if !*jsonPtr {
-				fmt.Printf("[+] Automatic fee applied: %.8f %s (%d Armoids for %d effective bytes)\n",
-					float64(minRequiredFee)/1e8, core.ActiveTicker(), minRequiredFee, effSize)
+				fmt.Printf("[+] Automatic fee applied: %s (%d Armoids for %d effective bytes)\n",
+					amountText(minRequiredFee), minRequiredFee, effSize)
 			}
 		} else {
 			if !*jsonPtr {
-				fmt.Fprintf(os.Stderr, "[!] User fee (%.8f %s) below minimum relay fee. Automatically upgraded to: %.8f %s (%d Armoids for %d effective bytes)\n",
-					float64(userFee)/1e8, core.ActiveTicker(), float64(minRequiredFee)/1e8, core.ActiveTicker(), minRequiredFee, effSize)
+				fmt.Fprintf(os.Stderr, "[!] User fee (%s) below minimum relay fee. Automatically upgraded to: %s (%d Armoids for %d effective bytes)\n",
+					amountText(userFee), amountText(minRequiredFee), minRequiredFee, effSize)
 			}
 		}
 		tx.Fee = minRequiredFee
@@ -621,12 +633,12 @@ func main() {
 	}
 	if availBal < totalCost {
 		if balResp.ImmatureBalance > 0 {
-			exitError(*jsonPtr, fmt.Sprintf("Insufficient spendable balance: has %.8f %s spendable (%.8f %s immature < %d blocks), requires %.8f %s (amount %.8f + fee %.8f)",
-				float64(availBal)/1e8, core.ActiveTicker(), float64(balResp.ImmatureBalance)/1e8, core.ActiveTicker(), activeNet.CoinbaseMaturity,
-				float64(totalCost)/1e8, core.ActiveTicker(), float64(finalAmount)/1e8, float64(tx.Fee)/1e8))
+			exitError(*jsonPtr, fmt.Sprintf("Insufficient spendable balance: has %s spendable (%s immature < %d blocks), requires %s (amount %s + fee %s)",
+				amountText(availBal), amountText(balResp.ImmatureBalance), activeNet.CoinbaseMaturity,
+				amountText(totalCost), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(tx.Fee)))
 		}
-		exitError(*jsonPtr, fmt.Sprintf("Insufficient balance: has %.8f %s, requires %.8f %s (amount %.8f + fee %.8f)",
-			float64(availBal)/1e8, core.ActiveTicker(), float64(totalCost)/1e8, core.ActiveTicker(), float64(finalAmount)/1e8, float64(tx.Fee)/1e8))
+		exitError(*jsonPtr, fmt.Sprintf("Insufficient balance: has %s, requires %s (amount %s + fee %s)",
+			amountText(availBal), amountText(totalCost), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(tx.Fee)))
 	}
 
 	// Handle Dry-Run Mode
@@ -649,11 +661,12 @@ func main() {
 		fmt.Println("==================================================")
 		fmt.Println(" DRY-RUN TRANSACTION VALIDATION SUCCEEDED:")
 		fmt.Println("==================================================")
+		fmt.Printf("  Network        : %s\n", sendNetworkLabel(activeNet.NetworkID))
 		fmt.Printf("  TXID / Hash    : %s\n", tx.HashHex())
 		fmt.Printf("  Sender         : %s\n", tx.Sender)
 		fmt.Printf("  Recipient      : %s\n", tx.Recipient)
-		fmt.Printf("  Amount         : %.8f %s (%d Armoids)\n", float64(tx.Amount)/1e8, core.ActiveTicker(), tx.Amount)
-		fmt.Printf("  Miner Fee      : %.8f %s (%d Armoids)\n", float64(tx.Fee)/1e8, core.ActiveTicker(), tx.Fee)
+		fmt.Printf("  Amount         : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Amount, activeNet.NetworkID), tx.Amount)
+		fmt.Printf("  Miner Fee      : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Fee, activeNet.NetworkID), tx.Fee)
 		fmt.Printf("  Nonce          : #%d\n", tx.Nonce)
 		fmt.Printf("  Payload Size   : %d bytes (ML-DSA-65 quantum-safe)\n", tx.Size())
 		fmt.Println("  Broadcast      : SKIPPED (dry-run mode: no transaction broadcast)")
@@ -663,6 +676,9 @@ func main() {
 
 	txData, _ := json.Marshal(tx)
 	if !*jsonPtr {
+		fmt.Printf("[~] Sending %s (fee %s) to %s on %s\n",
+			core.FormatAmountWithTicker(tx.Amount, activeNet.NetworkID), core.FormatAmountWithTicker(tx.Fee, activeNet.NetworkID),
+			tx.Recipient, sendNetworkLabel(activeNet.NetworkID))
 		fmt.Printf("[~] Broadcasting transaction to mempool: %s/tx/new...\n", daemonURL)
 	}
 
@@ -707,11 +723,12 @@ func main() {
 	} else {
 		fmt.Println("==================================================")
 		fmt.Println(" POST-QUANTUM TRANSACTION BROADCAST SUCCESSFUL!")
+		fmt.Printf("   Network     : %s\n", sendNetworkLabel(activeNet.NetworkID))
 		fmt.Printf("   TXID / Hash : %s\n", txHash)
 		fmt.Printf("   Sender      : %s\n", tx.Sender)
 		fmt.Printf("   Recipient   : %s\n", tx.Recipient)
-		fmt.Printf("   Amount      : %.8f %s (%d Armoids)\n", float64(tx.Amount)/1e8, core.ActiveTicker(), tx.Amount)
-		fmt.Printf("   Miner Fee   : %.8f %s (%d Armoids)\n", float64(tx.Fee)/1e8, core.ActiveTicker(), tx.Fee)
+		fmt.Printf("   Amount      : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Amount, activeNet.NetworkID), tx.Amount)
+		fmt.Printf("   Miner Fee   : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Fee, activeNet.NetworkID), tx.Fee)
 		fmt.Printf("   Nonce       : #%d\n", tx.Nonce)
 		fmt.Printf("   Size        : %d bytes (ML-DSA-65 NIST FIPS 204)\n", tx.Size())
 		fmt.Printf("   Timestamp   : %s\n", time.Now().Format("2006-01-02 15:04:05"))

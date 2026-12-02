@@ -1302,12 +1302,32 @@ function copyText(val) {
   }
 }
 
+// armoidsToDecimal formats an Armoid integer as an exact 8-decimal string with integer (BigInt)
+// arithmetic, so large balances are never rounded by floating-point division.
+function armoidsToDecimal(armoids) {
+  let v;
+  try { v = BigInt(armoids || 0); } catch (e) { v = BigInt(Math.trunc(Number(armoids) || 0)); }
+  const neg = v < 0n;
+  if (neg) v = -v;
+  const frac = (v % 100000000n).toString().padStart(8, '0');
+  return (neg ? '-' : '') + (v / 100000000n).toString() + '.' + frac;
+}
+
+// parseArmxToArmoids parses a user-entered decimal amount (at most 8 decimals) into Armoids as a
+// BigInt. It returns null for anything that is not a plain non-negative decimal number.
+function parseArmxToArmoids(text) {
+  const s = String(text || '').trim();
+  const m = /^(\d+)(?:\.(\d{1,8}))?$/.exec(s);
+  if (!m) return null;
+  return BigInt(m[1]) * 100000000n + BigInt((m[2] || '').padEnd(8, '0'));
+}
+
 function formatArmx(armoids) {
-  return ((armoids || 0) / 100000000).toFixed(8) + " " + currentTicker;
+  return armoidsToDecimal(armoids) + " " + currentTicker;
 }
 
 function formatNum(armoids) {
-  return ((armoids || 0) / 100000000).toFixed(8);
+  return armoidsToDecimal(armoids);
 }
 
 function formatHashrate(hps) {
@@ -1399,7 +1419,30 @@ async function retryEmbeddedNode() {
   } catch (_) {}
 }
 
+// applySendNetworkBadge colors the send-form network badge: red for Mainnet (real value), amber
+// for every test network, so the two can never look alike.
+function applySendNetworkBadge() {
+  const badge = document.getElementById('lblSendNetworkBadge');
+  if (!badge) return;
+  badge.classList.remove('warn', 'danger');
+  badge.classList.add(ACTIVE_NETWORK_LABEL === 'MAINNET' ? 'danger' : 'warn');
+}
+
+// sendConfirmationText is the summary the user must accept before a transaction is signed and
+// broadcast. It names the network and the ticker next to every amount.
+function sendConfirmationText(to, amount, fee) {
+  return 'Confirm transaction on ' + ACTIVE_NETWORK_LABEL + ' (' + currentTicker + ')\n\n' +
+    'Recipient: ' + to + '\n' +
+    'Amount:    ' + amount + ' ' + currentTicker + '\n' +
+    'Fee:       ' + (fee || 'automatic') + (fee ? ' ' + currentTicker : '') + '\n\n' +
+    (ACTIVE_NETWORK_LABEL === 'MAINNET'
+      ? 'This is a MAINNET payment with real economic value and cannot be reversed.'
+      : 'This is a ' + ACTIVE_NETWORK_LABEL + ' payment; ' + currentTicker + ' has no market value.') +
+    '\n\nSign and broadcast?';
+}
+
 async function bootstrapApplication() {
+  applySendNetworkBadge();
   const loadScreen = document.getElementById('startupLoadingScreen');
   const loadText = document.getElementById('lblLoadingStatus');
   const loadRetry = document.getElementById('btnLoadingRetry');
@@ -2040,21 +2083,22 @@ function selectFeeTier(tier, btn) {
 }
 
 function setSendMax() {
-  const feeArmx = parseFloat(document.getElementById('txtSendFee').value || '0') || (currentFeeEstimate.min_fee_armoids / 1e8);
-  const feeArmoids = Math.round(feeArmx * 1e8);
-  if (currentSpendableArmoids > feeArmoids) {
-    document.getElementById('txtSendAmount').value = ((currentSpendableArmoids - feeArmoids) / 1e8).toFixed(8);
+  let feeArmoids = parseArmxToArmoids(document.getElementById('txtSendFee').value);
+  if (feeArmoids === null || feeArmoids === 0n) feeArmoids = BigInt(Math.trunc(Number(currentFeeEstimate.min_fee_armoids) || 11000));
+  const spendable = BigInt(Math.trunc(Number(currentSpendableArmoids) || 0));
+  if (spendable > feeArmoids) {
+    document.getElementById('txtSendAmount').value = armoidsToDecimal(spendable - feeArmoids);
     updateSendPreview();
   }
 }
 
 function updateSendPreview() {
-  const amt = parseFloat(document.getElementById('txtSendAmount').value || '0') || 0;
-  const fee = parseFloat(document.getElementById('txtSendFee').value || '0') || 0;
-  document.getElementById('lblSendTotal').innerText = (amt + fee).toFixed(8) + ' ' + currentTicker;
+  const amt = parseArmxToArmoids(document.getElementById('txtSendAmount').value) || 0n;
+  const fee = parseArmxToArmoids(document.getElementById('txtSendFee').value) || 0n;
+  document.getElementById('lblSendTotal').innerText = armoidsToDecimal(amt + fee) + ' ' + currentTicker;
   const warnEl = document.getElementById('lblFeeWarning');
-  const minArmx = (currentFeeEstimate.min_fee_armoids || 11000) / 1e8;
-  if (fee > 0 && fee + 1e-9 < minArmx) {
+  const minFee = BigInt(Math.trunc(Number(currentFeeEstimate.min_fee_armoids) || 11000));
+  if (fee > 0n && fee < minFee) {
     warnEl.innerText = 'Fee below required minimum relay fee (' + currentFeeEstimate.min_fee_formatted + ' ' + currentTicker + '). Node will reject.';
     warnEl.style.display = 'block';
   } else {
@@ -2076,6 +2120,10 @@ async function submitSendTransaction() {
       ' address (expected ' + ACTIVE_ADDR_PREFIX + '...). Check that you are not sending to another network.';
     return;
   }
+  if (!window.confirm(sendConfirmationText(to, amount, fee))) {
+    box.innerText = 'Cancelled: nothing was signed or broadcast.';
+    return;
+  }
   btn.disabled = true;
   try {
     const res = await fetch('/api/send', {
@@ -2089,7 +2137,8 @@ async function submitSendTransaction() {
       return;
     }
     const out = JSON.parse(text);
-    box.innerText = 'Transaction Broadcasted!\nTXID: ' + out.txid + '\nNonce: #' + out.nonce + '\nFee: ' + formatArmx(out.fee);
+    box.innerText = 'Transaction Broadcasted on ' + ACTIVE_NETWORK_LABEL + '!\nTXID: ' + out.txid +
+      '\nAmount: ' + amount + ' ' + currentTicker + '\nNonce: #' + out.nonce + '\nFee: ' + formatArmx(out.fee);
     document.getElementById('txtSendTo').value = '';
     document.getElementById('txtSendAmount').value = '';
     document.getElementById('txtSendPass').value = '';

@@ -204,10 +204,12 @@ func (s *MultisigSpendFile) descriptor() (*core.MultisigDescriptor, error) {
 	return d, nil
 }
 
-// Summary returns a one-line description cosigners should check before signing.
+// Summary returns a one-line description cosigners should check before signing. Amounts carry the
+// ticker of the spend's own network, so test coins are never read as Mainnet coins.
 func (s *MultisigSpendFile) Summary() string {
-	return fmt.Sprintf("network=%s from=%s to=%s amount=%s fee=%s nonce=%d tx=%s",
-		s.Network, s.Tx.Sender, s.Tx.Recipient, core.FormatArmxDecimal(s.Tx.Amount), core.FormatArmxDecimal(s.Tx.Fee), s.Tx.Nonce, s.TxHash)
+	return fmt.Sprintf("network=%s (%s) from=%s to=%s amount=%s fee=%s nonce=%d tx=%s",
+		s.Network, core.NetworkBadgeForNetworkID(s.Network), s.Tx.Sender, s.Tx.Recipient,
+		core.FormatAmountWithTicker(s.Tx.Amount, s.Network), core.FormatAmountWithTicker(s.Tx.Fee, s.Network), s.Tx.Nonce, s.TxHash)
 }
 
 // Sign adds w's partial signature. w must be one of the descriptor's cosigners.
