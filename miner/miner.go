@@ -1384,18 +1384,39 @@ func parseStratumPoolAddresses(raw string) []string {
 	return pools
 }
 
+// stratumTLSPrefix reports the TLS scheme prefix of a pool endpoint, if it has one.
+func stratumTLSPrefix(poolEndpoint string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(poolEndpoint))
+	for _, pref := range []string{"stratum+ssl://", "stratum+tls://", "ssl://", "tls://"} {
+		if strings.HasPrefix(lower, pref) {
+			return pref, true
+		}
+	}
+	return "", false
+}
+
+// stratumTransportWarning returns the warning printed before mining on a plaintext TCP pool
+// endpoint: the worker name, password, and shares travel unencrypted, so a non-default password
+// is exposed to anyone on the path. It returns "" for TLS endpoints.
+func stratumTransportWarning(poolEndpoint, password string) string {
+	if _, ok := stratumTLSPrefix(poolEndpoint); ok {
+		return ""
+	}
+	if password != "" && password != "x" {
+		return fmt.Sprintf("[!] WARNING: pool %s uses plaintext TCP; the worker password is sent unencrypted. Use a stratum+ssl:// endpoint or a throwaway password.", poolEndpoint)
+	}
+	return fmt.Sprintf("[!] Notice: pool %s uses plaintext TCP; worker name and shares are not encrypted. Prefer stratum+ssl:// when the pool offers it.", poolEndpoint)
+}
+
 // dialStratumEndpoint connects to a Stratum pool over TLS 1.2+ (stratum+ssl:// / stratum+tls://)
 // or plain TCP (host:port).
 func dialStratumEndpoint(poolEndpoint string, timeout time.Duration) (net.Conn, error) {
 	trimmed := strings.TrimSpace(poolEndpoint)
 	lower := strings.ToLower(trimmed)
 	useTLS := false
-	for _, pref := range []string{"stratum+ssl://", "stratum+tls://", "ssl://", "tls://"} {
-		if strings.HasPrefix(lower, pref) {
-			trimmed = trimmed[len(pref):]
-			useTLS = true
-			break
-		}
+	if pref, ok := stratumTLSPrefix(trimmed); ok {
+		trimmed = trimmed[len(pref):]
+		useTLS = true
 	}
 	if !useTLS {
 		for _, pref := range []string{stratumTCPPrefix(), stratumSchemePrefix(), "tcp://"} {
@@ -1449,6 +1470,22 @@ func floatDifficultyToTarget(diff float64) *big.Int {
 }
 
 // parseStratumNotify decodes the params array of a pool work notification message into a StratumJob.
+// parseStratumNTime parses the ntime field of a work notification. The pool contract is Unix
+// seconds in hexadecimal (as armminer also sends it back on submit), with an optional 0x prefix.
+// Decimal is not accepted: every decimal string is also valid hex, so guessing between the two
+// would silently misread a decimal ntime as a time far in the future.
+func parseStratumNTime(ntime string) (int64, bool) {
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ntime)), "0x")
+	if s == "" {
+		return 0, false
+	}
+	ts, err := strconv.ParseInt(s, 16, 64)
+	if err != nil || ts <= 0 {
+		return 0, false
+	}
+	return ts, true
+}
+
 func parseStratumNotify(params []interface{}) (*StratumJob, error) {
 	if len(params) < 6 {
 		return nil, fmt.Errorf("work notification requires at least 6 params, got %d", len(params))
@@ -1469,15 +1506,8 @@ func parseStratumNotify(params []interface{}) (*StratumJob, error) {
 		return nil, fmt.Errorf("work notification has out-of-range target %q", targetHex)
 	}
 
-	var timestamp int64
-	if ntimeStr != "" {
-		if ts, err := strconv.ParseInt(strings.TrimPrefix(strings.ToLower(ntimeStr), "0x"), 16, 64); err == nil && ts > 0 {
-			timestamp = ts
-		} else if ts, err := strconv.ParseInt(ntimeStr, 10, 64); err == nil && ts > 0 {
-			timestamp = ts
-		}
-	}
-	if timestamp <= 0 {
+	timestamp, ok := parseStratumNTime(ntimeStr)
+	if !ok {
 		timestamp = time.Now().Unix()
 	}
 
@@ -1628,20 +1658,64 @@ func calculateStratumBlockHash(b *core.Block, powAlgo string) (string, error) {
 	}
 }
 
-// deriveSessionNonceBase converts extraNonce1 into a disjoint 52-bit starting nonce partition.
-// Clamped to 52 bits (0x000fffff << 32) so all generated nonces stay strictly within
-// IEEE-754 double precision safe integer range (Number.MAX_SAFE_INTEGER = 2^53 - 1).
+// Stratum nonce layout. Nonces stay below 2^52 so they serialize exactly as IEEE-754 doubles
+// (Number.MAX_SAFE_INTEGER = 2^53 - 1), the compatibility contract kept since v1.0.11:
+//
+//	bits 32..51  extraNonce1 partition (one per pool connection)
+//	bits 20..31  per-job sequence offset
+//	bits  0..19  worker search (workers stride through the 2^32 window of the partition)
+//
+// The pool contract is therefore that extraNonce1 is a hex value, unique per connection, and
+// below 2^20. Only the low 20 bits of a larger value are used, so such values can map two miners
+// onto the same partition; stratumExtraNonce1Warning reports that case.
+const (
+	stratumNonceEn1Shift = 32
+	stratumNonceEn1Bits  = 20
+	stratumNonceEn1Mask  = uint64(1)<<stratumNonceEn1Bits - 1
+)
+
+// deriveSessionNonceBase converts extraNonce1 into the starting nonce of its partition (bits
+// 32..51). Any parseable hex value, including zero, selects its partition; a missing or invalid
+// value selects a random partition, which keeps the job sequence and worker bits free so the
+// ranges inside one session never overlap.
 func deriveSessionNonceBase(extraNonce1 string) int64 {
-	if extraNonce1 != "" {
-		if v, err := strconv.ParseUint(extraNonce1, 16, 32); err == nil && v > 0 {
-			return int64(v&0x000fffff) << 32
-		}
+	if v, ok := parseExtraNonce1(extraNonce1); ok {
+		return int64(v&stratumNonceEn1Mask) << stratumNonceEn1Shift
 	}
 	var nonceBytes [4]byte
 	if _, err := io.ReadFull(cryptoRand.Reader, nonceBytes[:]); err == nil {
-		return int64(binary.BigEndian.Uint32(nonceBytes[:]))
+		return int64(uint64(binary.BigEndian.Uint32(nonceBytes[:]))&stratumNonceEn1Mask) << stratumNonceEn1Shift
 	}
 	return 0
+}
+
+// parseExtraNonce1 parses a pool-assigned extraNonce1 (hex, at most 32 bits, optional 0x).
+func parseExtraNonce1(extraNonce1 string) (uint64, bool) {
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(extraNonce1)), "0x")
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// stratumExtraNonce1Warning returns a warning when the pool's extraNonce1 is outside the nonce
+// contract (missing, not hex, or at least 2^20), because miners may then share nonce ranges and
+// waste hashes on duplicate shares. It returns "" for a conforming value.
+func stratumExtraNonce1Warning(extraNonce1 string) string {
+	v, ok := parseExtraNonce1(extraNonce1)
+	switch {
+	case !ok:
+		return fmt.Sprintf("[!] Pool sent no usable extraNonce1 (%q); using a random nonce partition, which may overlap other miners' ranges.", extraNonce1)
+	case v > stratumNonceEn1Mask:
+		return fmt.Sprintf("[!] Pool extraNonce1 0x%x is not below 0x%x; only its low %d bits select the nonce partition, so miners may share ranges. Ask the pool operator to assign unique values below 0x%x.",
+			v, stratumNonceEn1Mask+1, stratumNonceEn1Bits, stratumNonceEn1Mask+1)
+	default:
+		return ""
+	}
 }
 
 // testStratumPoolConnection performs a dry-run TCP/TLS dial, mining.subscribe, and mining.authorize check.
@@ -1725,6 +1799,11 @@ func testStratumPoolConnection(poolHostPort, minerAddress, workerName, password 
 func runStratumMiningLoop(stopChan <-chan os.Signal, pools []string, minerAddress, workerName, password string, numThreads, statsIntervalSec int) {
 	if len(pools) == 0 {
 		return
+	}
+	for _, pool := range pools {
+		if warn := stratumTransportWarning(pool, password); warn != "" {
+			fmt.Fprintln(os.Stderr, warn)
+		}
 	}
 	currentPoolIdx := 0
 	for {
@@ -2090,6 +2169,9 @@ func runStratumMiningSession(stopChan <-chan os.Signal, poolHostPort, minerAddre
 					stateMu.Lock()
 					extraNonce1 = en1
 					stateMu.Unlock()
+					if warn := stratumExtraNonce1Warning(en1); warn != "" {
+						fmt.Fprintln(os.Stderr, warn)
+					}
 				}
 			}
 		case 2: // authorize response
