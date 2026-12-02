@@ -135,7 +135,7 @@ The daemon connects to public seed nodes, initiates chunked IBD, and binds RPC s
 ./armwallet -address -file my_testnet_wallet.json
 ```
 > [!TIP]
-> Record your 24-word recovery phrase on paper. Keystores are encrypted via Argon2id + AES-256-GCM with `0600` permissions. To restore safely without process-table exposure, always use `./armwallet -restore-interactive`.
+> Record your 24-word recovery phrase on paper. Keystores are encrypted via Argon2id + AES-256-GCM with `0600` permissions; the keystore passphrase must be at least 12 characters. To restore safely without process-table exposure, always use `./armwallet -restore-interactive`.
 
 ### 4. Start Mining Testnet Blocks
 
