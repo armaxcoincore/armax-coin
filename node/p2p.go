@@ -2261,7 +2261,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 	if block.Index == latest.Index+1 && block.PrevHash == latest.Hash {
 		// Stage 1 Pre-check: Inexpensive validation without write lock or state clone [T2]
 		if err := p.Blockchain.PreCheckBlock(&block); err != nil {
-			p.handleBlockValidationError(remoteIP, calcHash, err)
+			p.handleIncomingBlockRejection(remoteIP, &block, calcHash, err)
 			debugLogf("[P2P] Pre-check rejected block #%d from %s: %v", block.Index, remoteAddr, err)
 			return false
 		}
@@ -2284,7 +2284,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 			return true
 		} else {
 			// Failed full validation (e.g. invalid tx signature, state double-spend, timestamp)
-			p.handleBlockValidationError(remoteIP, calcHash, addErr)
+			p.handleIncomingBlockRejection(remoteIP, &block, calcHash, addErr)
 			return false
 		}
 	} else if block.Index > latest.Index {
@@ -2963,6 +2963,37 @@ func (p *PeerServer) recordClockSkewViolation(ip string) {
 			p.pruneBanScoresLocked(now)
 		}
 	}
+}
+
+// handleIncomingBlockRejection penalises the sender and caches calcHash as invalid only when the
+// failure belongs to the header hash. A copy whose header is a valid, worked successor of the tip
+// but whose content the header does not commit to (core.ErrMutatedBlock) says nothing about
+// calcHash, since another copy with the same header may be valid; it is dropped without caching
+// the hash or adding ban score, so peers relaying the valid copy are not penalised. Copies whose
+// header is invalid on its own are junk and keep the normal penalty.
+func (p *PeerServer) handleIncomingBlockRejection(remoteIP string, b *core.Block, calcHash string, err error) {
+	if bindErr := core.CheckHeaderBinding(b, calcHash, p.Blockchain.GetNetworkID()); bindErr != nil &&
+		p.Blockchain.HeaderExtendsTipWithWork(b, calcHash) {
+		debugLogf("[P2P] Dropped altered copy of block #%d from %s without penalty: %v (validation: %v)", b.Index, remoteIP, bindErr, err)
+		return
+	}
+	p.handleBlockValidationError(remoteIP, calcHash, err)
+}
+
+// boundBlockHash returns b's header hash when every field validation reads is committed to by
+// it, and "" otherwise, so callers only cache a hash as invalid when the failure belongs to it.
+func (p *PeerServer) boundBlockHash(b *core.Block) string {
+	if p.Blockchain == nil {
+		return ""
+	}
+	calcHash, err := b.CalculateHashWithError()
+	if err != nil {
+		return ""
+	}
+	if core.CheckHeaderBinding(b, calcHash, p.Blockchain.GetNetworkID()) != nil {
+		return ""
+	}
+	return calcHash
 }
 
 // handleBlockValidationError applies the unified 3-tier future-timestamp policy when

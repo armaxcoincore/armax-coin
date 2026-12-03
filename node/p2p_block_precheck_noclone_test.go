@@ -26,6 +26,11 @@ func TestT2_JunkBlocksDoNotTriggerStateCloneAndPenalize(t *testing.T) {
 	target := core.DifficultyToTarget(1)
 	junkBlock := *core.NewBlock([]core.Transaction{}, latest.Hash, latest.Index+1, core.GenesisMiner, target)
 	junkBlock.MerkleRoot = "0000000000000000000000000000000000000000000000000000000000000bad"
+	// Keep the header without valid work: a worked header with an altered body is treated as an
+	// altered copy of a real block and dropped without penalty.
+	for core.HashMeetsTarget(junkBlock.CalculateHash(), target) {
+		junkBlock.Nonce++
+	}
 	junkBlock.Hash = "000000000000000000000000000000000000000000000000000000000000fake"
 
 	cloneBefore := atomic.LoadInt64(&core.CloneCount)
