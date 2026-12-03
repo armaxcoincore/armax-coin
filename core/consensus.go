@@ -417,62 +417,9 @@ func (bc *Blockchain) PreCheckBlock(b *Block) error {
 		return fmt.Errorf("block is nil")
 	}
 
-	// 0. Size constraints [C-04]
-	if effBlkSize := EffectiveBlockSize(b); effBlkSize > MaxBlockSize {
-		return fmt.Errorf("block size %d exceeds MaxBlockSize (%d)", effBlkSize, MaxBlockSize)
-	}
-	for idx := range b.Transactions {
-		if txSize := EffectiveTxSize(&b.Transactions[idx], b.Index); txSize > MaxTxSize {
-			return fmt.Errorf("tx #%d size %d exceeds MaxTxSize (%d)", idx, txSize, MaxTxSize)
-		}
-	}
-
-	// 1. Transaction count constraints
-	if len(b.Transactions) == 0 || len(b.Transactions) > MaxBlockTransactions {
-		return fmt.Errorf("invalid tx count (%d)", len(b.Transactions))
-	}
-
-	// 2. Miner address and coinbase recipient match [C-26]
-	if !ValidateAddress(b.Miner) {
-		return fmt.Errorf("block #%d invalid miner address '%s'", b.Index, b.Miner)
-	}
-	coinbaseRecipient := b.Transactions[0].Recipient
-	if !MatchAddress(b.Miner, coinbaseRecipient) {
-		return fmt.Errorf("block #%d miner mismatch: header miner '%s' does not match coinbase recipient '%s'", b.Index, b.Miner, coinbaseRecipient)
-	}
-	chainNetID := bc.GetNetworkID()
-	if isStrictCoinbaseConsensusActive(chainNetID) {
-		if cb := b.Transactions[0]; (cb.Type != "" && cb.Type != TxTypeStandard) || (cb.SigAlg != 0 && cb.SigAlg != pqsig.SigAlgMLDSA65) || cb.HashLock != "" || cb.TimeLock != 0 || cb.Preimage != "" {
-			return fmt.Errorf("block #%d coinbase must not carry invalid type, sig_alg, or HTLC/extended fields", b.Index)
-		}
-	}
-
-	// 3. Duplicate transactions and unsupported script field checks within the block [C-18]
-	seenTxs := make(map[string]struct{}, len(b.Transactions))
-	for idx, tx := range b.Transactions {
-		if idx > 0 && ((tx.Type != "" && tx.Type != TxTypeStandard) || tx.HashLock != "" || tx.TimeLock != 0 || tx.Preimage != "") {
-			return fmt.Errorf("block #%d tx #%d carries unsupported type or HTLC/extended fields", b.Index, idx)
-		}
-		h := tx.HashHexForNetwork(chainNetID)
-		if _, exists := seenTxs[h]; exists {
-			return fmt.Errorf("duplicate transaction %s at index #%d", h, idx)
-		}
-		seenTxs[h] = struct{}{}
-	}
-
-	// 4. Binary Merkle tree root verification
-	calculatedMerkle := CalculateMerkleRootForNetwork(b.Transactions, chainNetID)
-	if b.MerkleRoot != calculatedMerkle {
-		return fmt.Errorf("merkle root mismatch (got %s, calculated %s)", b.MerkleRoot, calculatedMerkle)
-	}
-
-	// 5. Header hash calculation verification
-	calcHash, err := b.CalculateHashWithError()
+	calcHash, err := bc.PreCheckBlockStructure(b)
 	if err != nil {
-		return fmt.Errorf("block hash computation failed: %w", err)
-	}
-	if b.Hash == "" || b.Hash != calcHash {
-		return fmt.Errorf("calculated hash mismatch")
+		return err
 	}
 
 	// 6. Chain tip linkage and expected target under RLock (no write lock, no state clone)
@@ -509,6 +456,77 @@ func (bc *Blockchain) PreCheckBlock(b *Block) error {
 	}
 
 	return nil
+}
+
+// PreCheckBlockStructure runs the checks of PreCheckBlock that need no chain context: size and
+// transaction count limits, miner address and coinbase recipient, unsupported transaction fields,
+// duplicate transactions, the Merkle root, and the header hash. It returns the recomputed header
+// hash. It lets a node screen blocks it cannot link to its tip yet, such as orphans and competing
+// fork blocks, with the same rules PreCheckBlock applies to tip successors.
+func (bc *Blockchain) PreCheckBlockStructure(b *Block) (string, error) {
+	if b == nil {
+		return "", fmt.Errorf("block is nil")
+	}
+
+	// 0. Size constraints [C-04]
+	if effBlkSize := EffectiveBlockSize(b); effBlkSize > MaxBlockSize {
+		return "", fmt.Errorf("block size %d exceeds MaxBlockSize (%d)", effBlkSize, MaxBlockSize)
+	}
+	for idx := range b.Transactions {
+		if txSize := EffectiveTxSize(&b.Transactions[idx], b.Index); txSize > MaxTxSize {
+			return "", fmt.Errorf("tx #%d size %d exceeds MaxTxSize (%d)", idx, txSize, MaxTxSize)
+		}
+	}
+
+	// 1. Transaction count constraints
+	if len(b.Transactions) == 0 || len(b.Transactions) > MaxBlockTransactions {
+		return "", fmt.Errorf("invalid tx count (%d)", len(b.Transactions))
+	}
+
+	// 2. Miner address and coinbase recipient match [C-26]
+	if !ValidateAddress(b.Miner) {
+		return "", fmt.Errorf("block #%d invalid miner address '%s'", b.Index, b.Miner)
+	}
+	coinbaseRecipient := b.Transactions[0].Recipient
+	if !MatchAddress(b.Miner, coinbaseRecipient) {
+		return "", fmt.Errorf("block #%d miner mismatch: header miner '%s' does not match coinbase recipient '%s'", b.Index, b.Miner, coinbaseRecipient)
+	}
+	chainNetID := bc.GetNetworkID()
+	if isStrictCoinbaseConsensusActive(chainNetID) {
+		if cb := b.Transactions[0]; (cb.Type != "" && cb.Type != TxTypeStandard) || (cb.SigAlg != 0 && cb.SigAlg != pqsig.SigAlgMLDSA65) || cb.HashLock != "" || cb.TimeLock != 0 || cb.Preimage != "" {
+			return "", fmt.Errorf("block #%d coinbase must not carry invalid type, sig_alg, or HTLC/extended fields", b.Index)
+		}
+	}
+
+	// 3. Duplicate transactions and unsupported script field checks within the block [C-18]
+	seenTxs := make(map[string]struct{}, len(b.Transactions))
+	for idx, tx := range b.Transactions {
+		if idx > 0 && ((tx.Type != "" && tx.Type != TxTypeStandard) || tx.HashLock != "" || tx.TimeLock != 0 || tx.Preimage != "") {
+			return "", fmt.Errorf("block #%d tx #%d carries unsupported type or HTLC/extended fields", b.Index, idx)
+		}
+		h := tx.HashHexForNetwork(chainNetID)
+		if _, exists := seenTxs[h]; exists {
+			return "", fmt.Errorf("duplicate transaction %s at index #%d", h, idx)
+		}
+		seenTxs[h] = struct{}{}
+	}
+
+	// 4. Binary Merkle tree root verification
+	calculatedMerkle := CalculateMerkleRootForNetwork(b.Transactions, chainNetID)
+	if b.MerkleRoot != calculatedMerkle {
+		return "", fmt.Errorf("merkle root mismatch (got %s, calculated %s)", b.MerkleRoot, calculatedMerkle)
+	}
+
+	// 5. Header hash calculation verification
+	calcHash, err := b.CalculateHashWithError()
+	if err != nil {
+		return "", fmt.Errorf("block hash computation failed: %w", err)
+	}
+	if b.Hash == "" || b.Hash != calcHash {
+		return "", fmt.Errorf("calculated hash mismatch")
+	}
+
+	return calcHash, nil
 }
 
 // ValidateAndAddBlock validates an incoming block from the P2P network and appends it if valid

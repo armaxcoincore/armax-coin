@@ -64,15 +64,7 @@ func TestPeerServer_ChainLookupsUnderReadLockSurviveQueuedWriter(t *testing.T) {
 		bc := core.NewBlockchain(1)
 		ps := NewPeerServer(getFreePort(t), bc)
 
-		target := core.DifficultyToTarget(1)
-		orphan := *core.NewBlock([]core.Transaction{}, unknownHash, 100, core.GenesisMiner, target)
-		for {
-			orphan.Hash = orphan.CalculateHash()
-			if core.HashMeetsTarget(orphan.Hash, target) {
-				break
-			}
-			orphan.Nonce++
-		}
+		orphan := minedTestOrphan(unknownHash, 100, core.GenesisMiner, 0, core.DifficultyToTarget(1))
 		runWithQueuedChainWriter(t, bc, rounds, func(int) {
 			ps.AddOrphanBlock(orphan, "198.51.100.20")
 		})

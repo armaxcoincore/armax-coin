@@ -116,6 +116,88 @@ func TestBoundBlockHash_OnlyForBoundCopies(t *testing.T) {
 	}
 }
 
+// unboundMutationOrphan returns a structurally valid orphan with a coinbase and two plain
+// transactions, so its body can be altered without changing the Merkle root or header hash.
+func unboundMutationOrphan(t *testing.T) core.Block {
+	t.Helper()
+	miner := core.GenesisMiner
+	target := core.DifficultyToTarget(1)
+	txs := []core.Transaction{{
+		Sender:    "SYSTEM",
+		Recipient: miner,
+		Amount:    core.InitialReward,
+		Nonce:     100,
+		Signature: "REWARD_SIG",
+	}}
+	for i := 1; i <= 2; i++ {
+		txs = append(txs, core.Transaction{
+			Sender:    miner,
+			Recipient: miner,
+			Amount:    int64(i),
+			Nonce:     int64(i),
+			Signature: "SIG_" + strings.Repeat("0", i),
+		})
+	}
+	b := *core.NewBlock(txs, strings.Repeat("ab", 32), 100, miner, target)
+	for {
+		b.Hash = b.CalculateHash()
+		if core.HashMeetsTarget(b.Hash, target) {
+			return b
+		}
+		b.Nonce++
+	}
+}
+
+func TestAddOrphanBlock_RejectsUnboundMutation(t *testing.T) {
+	ps, _ := newMutatedBlockTestServer(t)
+	ps.Port = "" // keep ProcessIncomingBlock from dialing the test sender for a catch-up sync
+
+	honest := unboundMutationOrphan(t)
+	mutations := []struct {
+		name   string
+		mutate func(b *core.Block)
+	}{
+		{"time lock on a plain transaction", func(b *core.Block) { b.Transactions[1].TimeLock = 5 }},
+		{"preimage on a plain transaction", func(b *core.Block) { b.Transactions[2].Preimage = "00" }},
+		{"duplicated tail transaction", func(b *core.Block) { b.Transactions = append(b.Transactions, b.Transactions[2]) }},
+		{"difficulty field", func(b *core.Block) { b.Difficulty++ }},
+	}
+
+	const senderIP = "198.51.100.44"
+	for _, m := range mutations {
+		altered := honest
+		altered.Transactions = append([]core.Transaction(nil), honest.Transactions...)
+		m.mutate(&altered)
+		if h := altered.CalculateHash(); h != honest.Hash {
+			t.Fatalf("%s: test mutation changed the header hash", m.name)
+		}
+
+		if ps.AddOrphanBlock(altered, senderIP) {
+			t.Fatalf("%s: altered orphan was buffered", m.name)
+		}
+		if ps.ProcessIncomingBlock(altered, senderIP, senderIP+":19334") {
+			t.Fatalf("%s: altered orphan was accepted", m.name)
+		}
+		if ps.HasOrphanBlock(honest.Hash) || ps.isBlockSeen(honest.Hash) {
+			t.Fatalf("%s: altered orphan claimed the honest block's hash", m.name)
+		}
+	}
+
+	const relayIP = "198.51.100.45"
+	if !ps.ProcessIncomingBlock(honest, relayIP, relayIP+":19334") {
+		t.Fatalf("honest orphan was rejected after altered copies")
+	}
+	if !ps.HasOrphanBlock(honest.Hash) {
+		t.Fatalf("honest orphan is not buffered under its header hash")
+	}
+	if ps.isBlockSeen(honest.Hash) {
+		t.Fatalf("buffered orphan was marked seen before joining the active chain")
+	}
+	if ps.ProcessIncomingBlock(honest, relayIP, relayIP+":19334") {
+		t.Fatalf("buffered orphan was processed twice")
+	}
+}
+
 func TestProcessIncomingBlock_UnworkedJunkIsStillPenalised(t *testing.T) {
 	ps, bc := newMutatedBlockTestServer(t)
 

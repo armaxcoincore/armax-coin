@@ -2145,8 +2145,19 @@ func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
 		p.Blockchain.Lock.RUnlock()
 	}
 
-	expectedMerkle := core.CalculateMerkleRoot(b.Transactions)
-	if expectedMerkle != b.MerkleRoot {
+	// Screen the body with the context-free checks PreCheckBlock applies to tip successors, so an
+	// orphan cannot carry content its header does not commit to (duplicated transactions, stray
+	// HTLC fields, a Difficulty field that disagrees with Target) into the buffer.
+	if p.Blockchain != nil {
+		if _, err := p.Blockchain.PreCheckBlockStructure(&b); err != nil {
+			p.AddBanScore(peerIP, 20)
+			return false
+		}
+	} else if core.CalculateMerkleRoot(b.Transactions) != b.MerkleRoot {
+		p.AddBanScore(peerIP, 20)
+		return false
+	}
+	if b.Target != "" && b.Difficulty != core.TargetToDifficulty(b.GetTarget()) {
 		p.AddBanScore(peerIP, 20)
 		return false
 	}
@@ -2185,12 +2196,14 @@ func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
 		}
 	}
 
-	p.orphanBlocks[b.Hash] = &orphanBlockEntry{
+	// Keyed by the recomputed header hash. The block is not marked seen here: only a block that
+	// joins the active chain is, so an orphan that later fails validation cannot keep the honest
+	// block with the same header out. HasOrphanBlock deduplicates while it is buffered.
+	p.orphanBlocks[calcHash] = &orphanBlockEntry{
 		Block:   b,
 		PeerIP:  peerIP,
 		AddedAt: time.Now(),
 	}
-	p.markBlockSeen(b.Hash)
 	return true
 }
 
@@ -2246,7 +2259,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 		return false
 	}
 
-	if p.isBlockSeen(calcHash) {
+	if p.isBlockSeen(calcHash) || p.HasOrphanBlock(calcHash) {
 		return false
 	}
 
@@ -2290,7 +2303,6 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 	} else if block.Index > latest.Index {
 		// Orphan block or local chain is behind; save orphan and trigger sync [N-17, T3]
 		if p.AddOrphanBlock(block, remoteIP) {
-			p.markBlockSeen(calcHash)
 			prevPrefix := block.PrevHash
 			if len(prevPrefix) > 16 {
 				prevPrefix = prevPrefix[:16] + "..."
@@ -2327,7 +2339,6 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 		// Competing block on an alternate fork at equal or lower height [N-14]
 		if _, err := p.Blockchain.GetBlockByHash(calcHash); err != nil {
 			if p.AddOrphanBlock(block, remoteIP) {
-				p.markBlockSeen(calcHash)
 				hashPrefix := calcHash
 				if len(hashPrefix) > 16 {
 					hashPrefix = hashPrefix[:16] + "..."

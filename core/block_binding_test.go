@@ -101,6 +101,33 @@ func TestCheckHeaderBinding(t *testing.T) {
 	}
 }
 
+// TestPreCheckBlockStructure checks the context-free part of PreCheckBlock on a block with no
+// known parent: it returns the header hash for a well-formed block and rejects altered bodies.
+func TestPreCheckBlockStructure(t *testing.T) {
+	bc := &Blockchain{}
+	netID := bc.GetNetworkID()
+
+	b, calcHash := bindingTestBlock(t, netID, bindingTestTxs(3))
+	got, err := bc.PreCheckBlockStructure(&b)
+	if err != nil || got != calcHash {
+		t.Fatalf("well-formed block: hash %q err %v, want %q", got, err, calcHash)
+	}
+
+	for name, mutate := range map[string]func(*Block){
+		"no transactions":    func(b *Block) { b.Transactions = nil },
+		"duplicated tail":    func(b *Block) { b.Transactions = append(b.Transactions, b.Transactions[2]) },
+		"time lock on tx #1": func(b *Block) { b.Transactions[1].TimeLock = 5 },
+		"hash field":         func(b *Block) { b.Hash = strings.Repeat("0", 64) },
+	} {
+		altered := b
+		altered.Transactions = append([]Transaction(nil), b.Transactions...)
+		mutate(&altered)
+		if _, err := bc.PreCheckBlockStructure(&altered); err == nil {
+			t.Fatalf("%s: altered block passed the structural checks", name)
+		}
+	}
+}
+
 // TestCheckHeaderBinding_DuplicatedTailKeepsHeader shows why a duplicated tail is treated as an
 // altered copy: it keeps the Merkle root, and with it the header hash, of the original block.
 func TestCheckHeaderBinding_DuplicatedTailKeepsHeader(t *testing.T) {
