@@ -515,12 +515,12 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 
 		bc.Lock.RLock()
 		balance := bc.GetBalance(address)
-		pendingBal := bc.GetPendingBalance(address)
-		immatureBal := bc.GetImmatureBalance(address)
-		spendableBal := bc.GetSpendableBalance(address)
+		pendingBal := bc.GetPendingBalanceLocked(address)
+		immatureBal := bc.GetImmatureBalanceLocked(address)
+		spendableBal := bc.GetSpendableBalanceLocked(address)
 		maturity := bc.GetCoinbaseMaturity()
 		nonce := bc.GetAccountNonce(address)
-		pendingNonce := bc.GetPendingNonce(address)
+		pendingNonce := bc.GetPendingNonceLocked(address)
 		bc.Lock.RUnlock()
 
 		w.Header().Set("Content-Type", "application/json")
