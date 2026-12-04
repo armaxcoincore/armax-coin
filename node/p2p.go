@@ -2126,7 +2126,8 @@ func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
 	// If parent block is already known in our local chain, enforce exact ExpectedTarget [T3]
 	if p.Blockchain != nil {
 		p.Blockchain.Lock.RLock()
-		if parentBlock, err := p.Blockchain.GetBlockByHash(b.PrevHash); err == nil && parentBlock != nil {
+		// Unsafe variant: RLock is already held; a nested RLock deadlocks behind a pending writer.
+		if parentBlock, err := p.Blockchain.GetBlockByHashUnsafe(b.PrevHash); err == nil && parentBlock != nil {
 			if b.Index == parentBlock.Index+1 && b.Index > 0 {
 				chainPrefix := p.Blockchain.Chain
 				if b.Index <= len(chainPrefix) {
@@ -2674,8 +2675,8 @@ func NewPeerServer(port string, bc *core.Blockchain, opts ...string) *PeerServer
 	}
 	ps.netIDVal.Store(&canonicalNetID)
 	ps.loadPeers()
-	ps.loadBans()
 	ps.loadWhitelist()
+	ps.loadBans()
 
 	// Seed DHT routing table with known peers
 	for _, p := range ps.Peers {
@@ -3624,8 +3625,8 @@ func (p *PeerServer) SetDataDir(dir string) error {
 
 	p.closeOutboundSessions(nil)
 	p.loadPeers()
-	p.loadBans()
 	p.loadWhitelist()
+	p.loadBans()
 	return nil
 }
 
@@ -3684,6 +3685,8 @@ func (p *PeerServer) SetNetworkID(netID string) error {
 
 	p.closeOutboundSessions(nil)
 	p.loadPeers()
+	p.loadWhitelist()
+	p.loadBans()
 	return nil
 }
 
@@ -5141,7 +5144,8 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 				if len(cleanLoc) != 64 {
 					continue
 				}
-				if b, err := p.Blockchain.GetBlockByHash(cleanLoc); err == nil && b != nil {
+				// Unsafe variant: RLock is already held for the whole locator scan.
+				if b, err := p.Blockchain.GetBlockByHashUnsafe(cleanLoc); err == nil && b != nil {
 					if b.Index < len(p.Blockchain.Chain) && p.Blockchain.Chain[b.Index].Hash == b.Hash {
 						ancestorHeight = b.Index
 						ancestorHash = b.Hash
@@ -6549,6 +6553,10 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 		return
 	}
 	now := time.Now()
+
+	// 0. whitelist.json hot reload. Runs before step 1 and outside banLock: loadWhitelist takes
+	// whitelistLock and then banLock on its own.
+	p.reloadWhitelistIfChanged()
 
 	// 1. Ban & rate-limiting state (banLock)
 	p.banLock.Lock()

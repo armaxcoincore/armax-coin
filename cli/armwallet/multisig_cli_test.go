@@ -74,8 +74,10 @@ func TestMultisigCLI_AirGappedFlow(t *testing.T) {
 	recipient := wallet.MustNewWallet()
 	defer recipient.Zeroize()
 	spendPath := filepath.Join(dir, "spend.json")
-	if code, _, errOut := runMultisigForTest(t, "", with("propose", "-descriptor", descPath, "-to", recipient.Address, "-amount", "2.5", "-nonce", "1", "-out", spendPath)...); code != 0 {
+	if code, out, errOut := runMultisigForTest(t, "", with("propose", "-descriptor", descPath, "-to", recipient.Address, "-amount", "2.5", "-nonce", "1", "-out", spendPath)...); code != 0 {
 		t.Fatalf("propose exit %d: %s", code, errOut)
+	} else if !strings.Contains(out, "(REGTEST)") || !strings.Contains(out, "amount=2.50000000 tARMX") {
+		t.Fatalf("proposed spend summary lacks the network badge or ticker: %s", out)
 	}
 
 	signed1 := filepath.Join(dir, "spend.s1.json")
@@ -123,10 +125,18 @@ func TestMultisigCLI_AirGappedFlow(t *testing.T) {
 		t.Fatalf("transaction posted to a daemon that did not report its network")
 	}
 
+	// RPC credentials are never sent over cleartext http:// to a non-loopback daemon; the
+	// refusal happens before any connection is attempted.
+	if code, _, errOut := runMultisigForTest(t, "", with("broadcast", "-in", finalPath, "-daemon", "http://203.0.113.9:19333", "-rpcuser", "u", "-rpcpassword", "p")...); code == 0 || !strings.Contains(errOut, "refusing to send RPC credentials") {
+		t.Fatalf("broadcast with credentials to a cleartext remote daemon: exit %d %s", code, errOut)
+	}
+
 	good := daemon(true)
 	defer good.Close()
-	if code, _, errOut := runMultisigForTest(t, "", with("broadcast", "-in", finalPath, "-daemon", good.URL)...); code != 0 {
+	if code, out, errOut := runMultisigForTest(t, "", with("broadcast", "-in", finalPath, "-daemon", good.URL)...); code != 0 {
 		t.Fatalf("broadcast exit %d: %s", code, errOut)
+	} else if !strings.Contains(out, "on REGTEST: 2.50000000 tARMX to "+recipient.Address) {
+		t.Fatalf("broadcast summary lacks the network badge or ticker: %s", out)
 	}
 	if posted.Load() != 1 {
 		t.Fatalf("expected one multisig transaction posted, got %d", posted.Load())

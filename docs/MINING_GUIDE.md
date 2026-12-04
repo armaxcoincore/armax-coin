@@ -159,4 +159,16 @@ Verify that `"miner"` matches your address and `"merkle_root"` reflects the coin
   ./armminer -pool stratum+ssl://pool.example.com:3443 -user <YOUR_ARMX_ADDRESS>.worker1 -pass x -threads 4
   ```
   In v1.0.7 (`HIGH-05`), `set_difficulty` RPC parsing guards against `Inf` and `NaN` float values before integer conversion, preventing thread crashes during remote difficulty updates.
+- **Plaintext TCP Warning:** `armminer` prints a notice for every plaintext `stratum+tcp://` / `host:port` endpoint, and a warning when a non-default `-pass` (anything other than empty or `x`) would be sent unencrypted. Prefer `stratum+ssl://` when the pool offers it.
 - **Operational Boundary:** External Stratum mining pool software is operated independently outside this repository. Operators and miners should confirm TLS certificates and pool difficulty settings before sustained production deployment.
+
+### 7.1 Pool Contract for `armminer` (Stratum v1)
+
+Pool software that serves `armminer` must follow these field rules. All miners of a pool hash the same job header (`PrevHash`, `MerkleRoot`, pool address, target, `ntime`); only the nonce tells them apart, so the `extraNonce1` rule is what keeps their work from overlapping.
+
+| Field | Direction | Contract |
+|---|---|---|
+| `extraNonce1` (`mining.subscribe` result `[1]`) | pool → miner | Hex string, **unique per connection**, value **below `0x100000` (2^20)**. It selects the miner's nonce partition (bits 32–51). Larger values are reduced to their low 20 bits and can map two miners onto the same partition; `armminer` warns when it receives one. A missing or non-hex value makes `armminer` pick a random partition, which may overlap other miners. |
+| `ntime` (`mining.notify` param `[5]`) | both | Unix seconds in **hexadecimal**, optional `0x` prefix. Decimal is not accepted, because every decimal string is also valid hex; an unparseable value falls back to the miner's clock. `armminer` returns the same hex value on submit. |
+| `nonce` (`mining.submit` param `[4]`) | miner → pool | `0x`-prefixed hex, always **below 2^52**, so it stays exact when a pool or explorer handles it as an IEEE-754 double (the `< 2^53` serialization contract kept since `v1.0.11`). Layout: bits 32–51 `extraNonce1` partition, bits 20–31 per-job sequence, bits 0–19 worker search. |
+| `extraNonce2` (`mining.submit` param `[2]`) | miner → pool | 8-hex-digit share counter. It is **not** part of the block header and does not widen the search space. |

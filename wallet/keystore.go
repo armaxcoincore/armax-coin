@@ -20,7 +20,16 @@ import (
 )
 
 const (
-	KeystoreVersion = 1
+	// KeystoreVersionV1 is the original keystore format: the seed is sealed with AES-256-GCM and
+	// no associated data, so the metadata next to it is checked only after decryption. It is still
+	// read but never written.
+	KeystoreVersionV1 = 1
+	// KeystoreVersionV2 seals the seed with the keystore metadata (version, network, address,
+	// public key, cipher and KDF parameters) as AES-GCM associated data, so editing any of those
+	// fields makes decryption fail.
+	KeystoreVersionV2 = 2
+	// KeystoreVersion is the format written for every new or re-encrypted keystore.
+	KeystoreVersion = KeystoreVersionV2
 
 	// --- Keystore Generation Policy [Follow-up Point 1, Point 3] ---
 	// Parameters used when creating NEW keystore files.
@@ -242,18 +251,15 @@ func EncryptAndSaveKeystore(w *Wallet, passphrase, filePath string) error {
 		return fmt.Errorf("failed to generate random nonce: %w", err)
 	}
 
-	ciphertext := gcm.Seal(nil, nonce, w.Seed32[:], nil)
-
 	ks := KeystoreFile{
 		Version:   KeystoreVersion,
 		Address:   w.Address,
 		PublicKey: w.PublicKey,
 		Network:   core.NetworkID(),
 		Crypto: CryptoJSON{
-			Cipher:     "aes-256-gcm",
-			Ciphertext: hex.EncodeToString(ciphertext),
-			Nonce:      hex.EncodeToString(nonce),
-			KDF:        "argon2id",
+			Cipher: "aes-256-gcm",
+			Nonce:  hex.EncodeToString(nonce),
+			KDF:    "argon2id",
 			KDFParams: KDFParams{
 				Memory:      GenArgonMemory,
 				Iterations:  GenArgonIterations,
@@ -262,6 +268,8 @@ func EncryptAndSaveKeystore(w *Wallet, passphrase, filePath string) error {
 			},
 		},
 	}
+	ciphertext := gcm.Seal(nil, nonce, w.Seed32[:], keystoreAAD(&ks))
+	ks.Crypto.Ciphertext = hex.EncodeToString(ciphertext)
 
 	data, err := json.MarshalIndent(ks, "", "  ")
 	if err != nil {
@@ -336,12 +344,25 @@ func DecryptAndLoadKeystore(passphrase, filePath string) (*Wallet, error) {
 		return nil, fmt.Errorf("invalid keystore JSON format: %w", err)
 	}
 
-	// 1. Version & suite validation
-	if ks.Version != KeystoreVersion {
-		return nil, fmt.Errorf("unsupported keystore version %d (expected %d)", ks.Version, KeystoreVersion)
+	// 1. Version & suite validation (the version 2 network requirement is checked below, after the
+	// address and public key, so a keystore missing those reports the more basic defect first).
+	if ks.Version != KeystoreVersionV1 && ks.Version != KeystoreVersionV2 {
+		return nil, checkKeystoreVersion(&ks)
 	}
 	if ks.Crypto.Cipher != "aes-256-gcm" || ks.Crypto.KDF != "argon2id" {
 		return nil, fmt.Errorf("unsupported crypto suite: %s/%s", ks.Crypto.KDF, ks.Crypto.Cipher)
+	}
+	// Every keystore this software writes stores the address and public key. Without them the
+	// network binding below cannot be determined and the post-decryption binding checks have
+	// nothing to compare, so a keystore missing either field is refused outright.
+	if strings.TrimSpace(ks.Address) == "" {
+		return nil, errors.New("keystore integrity failure: missing stored address")
+	}
+	if strings.TrimSpace(ks.PublicKey) == "" {
+		return nil, errors.New("keystore integrity failure: missing stored public key")
+	}
+	if err := checkKeystoreVersion(&ks); err != nil {
+		return nil, err
 	}
 
 	// 1b. Network binding: refuse a keystore of another network before the passphrase is used,
@@ -405,7 +426,12 @@ func DecryptAndLoadKeystore(passphrase, filePath string) (*Wallet, error) {
 		return nil, fmt.Errorf("failed to create GCM: %w", err)
 	}
 
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+	// Version 1 keystores were sealed without associated data; version 2 binds the metadata.
+	var aad []byte
+	if ks.Version == KeystoreVersionV2 {
+		aad = keystoreAAD(&ks)
+	}
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return nil, errors.New("decryption failed: invalid passphrase or corrupted keystore")
 	}
@@ -426,25 +452,23 @@ func DecryptAndLoadKeystore(passphrase, filePath string) (*Wallet, error) {
 
 	// Verify cryptographic binding between decrypted seed and unencrypted keystore metadata.
 	// w.Address is always derived for the active network.
-	if ks.Address != "" {
-		bound := core.MatchAddress(ks.Address, w.Address)
-		if !bound && foreignNetwork {
-			// Deliberate foreign-network unlock: the stored address carries the other network's
-			// prefix, so compare the network-independent payloads instead.
-			storedHex, errStored := core.AddressToHexForNetwork(ks.Address, ksNetID)
-			derivedHex, errDerived := core.AddressToHex(w.Address)
-			bound = errStored == nil && errDerived == nil && storedHex == derivedHex
-		}
-		if !bound {
-			w.Zeroize()
-			return nil, errors.New("keystore integrity failure: stored address does not match decrypted private key")
-		}
+	bound := core.MatchAddress(ks.Address, w.Address)
+	if !bound && foreignNetwork {
+		// Deliberate foreign-network unlock: the stored address carries the other network's
+		// prefix, so compare the network-independent payloads instead.
+		storedHex, errStored := core.AddressToHexForNetwork(ks.Address, ksNetID)
+		derivedHex, errDerived := core.AddressToHex(w.Address)
+		bound = errStored == nil && errDerived == nil && storedHex == derivedHex
+	}
+	if !bound {
+		w.Zeroize()
+		return nil, errors.New("keystore integrity failure: stored address does not match decrypted private key")
 	}
 	if foreignNetwork {
 		core.LogWarn(core.LogCategoryValidation, "keystore created for %s unlocked on %s via %s=1; reusing keys across networks is discouraged",
 			ksNetID, activeNetID, AllowForeignNetworkKeystoreEnv)
 	}
-	if ks.PublicKey != "" && !strings.EqualFold(strings.TrimSpace(ks.PublicKey), w.PublicKey) {
+	if !strings.EqualFold(strings.TrimSpace(ks.PublicKey), w.PublicKey) {
 		w.Zeroize()
 		return nil, errors.New("keystore integrity failure: stored public key does not match decrypted private key")
 	}

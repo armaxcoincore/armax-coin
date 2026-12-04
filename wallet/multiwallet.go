@@ -365,11 +365,8 @@ func (wm *WalletManager) Select(id string) (ManagedWalletEntry, error) {
 
 // Create generates a new encrypted wallet keystore, registers it, and selects it as active.
 func (wm *WalletManager) Create(label, passphrase string) (ManagedWalletEntry, *Wallet, string, error) {
-	if len(passphrase) < 12 {
-		return ManagedWalletEntry{}, nil, "", errors.New("passphrase must be at least 12 characters")
-	}
-	if IsLegacyPassphrase(passphrase) {
-		return ManagedWalletEntry{}, nil, "", errors.New("cannot use insecure legacy default passphrase")
+	if err := ValidateNewKeystorePassphrase(passphrase); err != nil {
+		return ManagedWalletEntry{}, nil, "", err
 	}
 
 	w, err := NewWallet()
@@ -423,11 +420,8 @@ func (wm *WalletManager) Restore(label, mnemonic, passphrase string) (ManagedWal
 	if strings.TrimSpace(mnemonic) == "" {
 		return ManagedWalletEntry{}, nil, errors.New("mnemonic cannot be empty")
 	}
-	if len(passphrase) < 12 {
-		return ManagedWalletEntry{}, nil, errors.New("passphrase must be at least 12 characters")
-	}
-	if IsLegacyPassphrase(passphrase) {
-		return ManagedWalletEntry{}, nil, errors.New("cannot use insecure legacy default passphrase")
+	if err := ValidateNewKeystorePassphrase(passphrase); err != nil {
+		return ManagedWalletEntry{}, nil, err
 	}
 
 	restored, err := WalletFromMnemonic(strings.TrimSpace(mnemonic), "", 0)
@@ -483,8 +477,8 @@ func (wm *WalletManager) ImportKeystoreJSON(label string, rawJSON []byte) (Manag
 	if err := json.Unmarshal(rawJSON, &ks); err != nil {
 		return ManagedWalletEntry{}, fmt.Errorf("invalid keystore JSON: %w", err)
 	}
-	if ks.Version != KeystoreVersion {
-		return ManagedWalletEntry{}, fmt.Errorf("unsupported keystore version %d (expected %d)", ks.Version, KeystoreVersion)
+	if err := checkKeystoreVersion(&ks); err != nil {
+		return ManagedWalletEntry{}, err
 	}
 	if !core.ValidateAddress(ks.Address) {
 		return ManagedWalletEntry{}, errors.New("keystore contains invalid Armaxcoin address")

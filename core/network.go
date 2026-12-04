@@ -307,10 +307,11 @@ func SetNetworkIDOverrideForTesting(fn func() string) func() {
 
 // GetArmaxHashActivationHeight returns the block height where ArmaxHash PoW activates.
 // An activation height < 0 indicates ArmaxHash is disabled (using legacy SHA-256d).
+// A runtime override never applies on Mainnet: its PoW schedule is fixed by the profile.
 func GetArmaxHashActivationHeight() int64 {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	if armaxHashActivationHeightOverride != nil {
+	if armaxHashActivationHeightOverride != nil && !ActiveNetwork.IsMainnet {
 		return *armaxHashActivationHeightOverride
 	}
 	// Rehearsal hook: strictly regtest only to protect production consensus [HIGH-02]

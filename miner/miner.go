@@ -31,6 +31,7 @@ import (
 
 	"github.com/armaxcoincore/armax-coin/armaxhash"
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/node"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
@@ -225,12 +226,7 @@ func main() {
 	stopPtr := flag.Bool("stop", false, "Display instructions to safely stop active mining process")
 	infoPtr := flag.Bool("info", false, "Display active network profile configuration and exit [L3-8]")
 	versionPtr := flag.Bool("version", false, "Display software release version and exit [L4-4]")
-	armaxHashHeightPtr := flag.Int64("armaxhash-height", -2, "Block height where PoW transitions to ArmaxHash (-1 = disabled)")
 	flag.Parse()
-
-	if *armaxHashHeightPtr >= -1 {
-		core.SetArmaxHashActivationHeight(*armaxHashHeightPtr)
-	}
 
 	if *rpcUserPtr != "" {
 		*userPtr = *rpcUserPtr
@@ -383,6 +379,7 @@ func main() {
 	}
 
 	// Auto-detect RPC cookie if no explicit user/pass/key provided
+	cookieAutoLoaded := false
 	if *keyPtr == "" && (*userPtr == "" || *passPtr == "") {
 		cookieCandidates := []string{
 			node.GetRPCAuthCookiePath(),
@@ -404,6 +401,7 @@ func main() {
 				if len(parts) == 2 {
 					*userPtr = parts[0]
 					*passPtr = parts[1]
+					cookieAutoLoaded = true
 					fmt.Printf("[+] Loaded RPC authentication from %s\n", cand)
 					break
 				}
@@ -429,6 +427,10 @@ func main() {
 	if len(parsedDaemons) == 0 {
 		parsedDaemons = []string{"http://127.0.0.1:" + activeNet.RPCPort}
 	}
+	if err := guardDaemonCredentials(parsedDaemons, &cookieAutoLoaded, keyPtr, userPtr, passPtr); err != nil {
+		fmt.Printf("[-] %v\n", err)
+		os.Exit(1)
+	}
 
 	numThreads, usingPhysicalDefault := GetOptimalCPUWorkerThreads(*threadsPtr)
 	if numThreads < 1 {
@@ -443,8 +445,9 @@ func main() {
 	if *getMiningInfoPtr {
 		activeDaemon := parsedDaemons[0]
 		req, _ := http.NewRequest("GET", activeDaemon+"/getmininginfo", nil)
-		if *userPtr != "" || *passPtr != "" {
-			req.SetBasicAuth(*userPtr, *passPtr)
+		if err := rpcauth.SetBasicAuth(req, *userPtr, *passPtr); err != nil {
+			fmt.Printf("[-] %v\n", err)
+			os.Exit(1)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -526,8 +529,9 @@ func main() {
 	if *mempoolPtr || *getMempoolInfoPtr {
 		activeDaemon := parsedDaemons[0]
 		req, _ := http.NewRequest("GET", activeDaemon+"/mempool", nil)
-		if *userPtr != "" || *passPtr != "" {
-			req.SetBasicAuth(*userPtr, *passPtr)
+		if err := rpcauth.SetBasicAuth(req, *userPtr, *passPtr); err != nil {
+			fmt.Printf("[-] %v\n", err)
+			os.Exit(1)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -957,17 +961,49 @@ func main() {
 
 var errNodeSyncing = errors.New("node is still synchronizing blockchain")
 
+// guardDaemonCredentials enforces the credential transport rule before any request is sent.
+// A cookie loaded automatically from the local data directory belongs to the local daemon, so it
+// is dropped when any configured daemon is not loopback. Explicit credentials or a mining key
+// are only allowed toward a non-loopback daemon over https://.
+func guardDaemonCredentials(daemons []string, cookieAutoLoaded *bool, key, user, pass *string) error {
+	var remote []string
+	for _, d := range daemons {
+		if !rpcauth.IsLoopbackURL(d) {
+			remote = append(remote, d)
+		}
+	}
+	if len(remote) == 0 {
+		return nil
+	}
+	if *cookieAutoLoaded {
+		*user, *pass = "", ""
+		*cookieAutoLoaded = false
+		fmt.Println("[!] The local RPC cookie was not sent to non-loopback daemon(s); use -key, or -user/-pass over https://, for a remote node.")
+	}
+	if *key == "" && *user == "" && *pass == "" {
+		return nil
+	}
+	for _, d := range remote {
+		if err := rpcauth.CheckTransport(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // fetchBlockTemplate queries the daemon for a new mining block candidate
 func fetchBlockTemplate(client *http.Client, daemonURL, key, user, pass string) (*BlockTemplate, error) {
 	req, err := http.NewRequest("GET", daemonURL+"/getblocktemplate", nil)
 	if err != nil {
 		return nil, err
 	}
-	if key != "" {
-		req.Header.Set("X-Mine-Key", key)
+	if err := rpcauth.SetMineKey(req, key); err != nil {
+		return nil, err
 	}
 	if user != "" && pass != "" {
-		req.SetBasicAuth(user, pass)
+		if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
+			return nil, err
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1006,11 +1042,13 @@ func submitSolvedBlock(client *http.Client, daemonURL string, block core.Block, 
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if key != "" {
-		req.Header.Set("X-Mine-Key", key)
+	if err := rpcauth.SetMineKey(req, key); err != nil {
+		return nil, err
 	}
 	if user != "" && pass != "" {
-		req.SetBasicAuth(user, pass)
+		if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
+			return nil, err
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1074,11 +1112,20 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if key != "" {
-			req.Header.Set("X-Mine-Key", key)
+		authErr := rpcauth.SetMineKey(req, key)
+		if authErr == nil && user != "" && pass != "" {
+			authErr = rpcauth.SetBasicAuth(req, user, pass)
 		}
-		if user != "" && pass != "" {
-			req.SetBasicAuth(user, pass)
+		if authErr != nil {
+			cancelReq()
+			fmt.Printf("[-] %v\n", authErr)
+			select {
+			case <-loopCtx.Done():
+				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
 		}
 
 		timestamp := time.Now().Format("15:04:05")
@@ -1336,18 +1383,39 @@ func parseStratumPoolAddresses(raw string) []string {
 	return pools
 }
 
+// stratumTLSPrefix reports the TLS scheme prefix of a pool endpoint, if it has one.
+func stratumTLSPrefix(poolEndpoint string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(poolEndpoint))
+	for _, pref := range []string{"stratum+ssl://", "stratum+tls://", "ssl://", "tls://"} {
+		if strings.HasPrefix(lower, pref) {
+			return pref, true
+		}
+	}
+	return "", false
+}
+
+// stratumTransportWarning returns the warning printed before mining on a plaintext TCP pool
+// endpoint: the worker name, password, and shares travel unencrypted, so a non-default password
+// is exposed to anyone on the path. It returns "" for TLS endpoints.
+func stratumTransportWarning(poolEndpoint, password string) string {
+	if _, ok := stratumTLSPrefix(poolEndpoint); ok {
+		return ""
+	}
+	if password != "" && password != "x" {
+		return fmt.Sprintf("[!] WARNING: pool %s uses plaintext TCP; the worker password is sent unencrypted. Use a stratum+ssl:// endpoint or a throwaway password.", poolEndpoint)
+	}
+	return fmt.Sprintf("[!] Notice: pool %s uses plaintext TCP; worker name and shares are not encrypted. Prefer stratum+ssl:// when the pool offers it.", poolEndpoint)
+}
+
 // dialStratumEndpoint connects to a Stratum pool over TLS 1.2+ (stratum+ssl:// / stratum+tls://)
 // or plain TCP (host:port).
 func dialStratumEndpoint(poolEndpoint string, timeout time.Duration) (net.Conn, error) {
 	trimmed := strings.TrimSpace(poolEndpoint)
 	lower := strings.ToLower(trimmed)
 	useTLS := false
-	for _, pref := range []string{"stratum+ssl://", "stratum+tls://", "ssl://", "tls://"} {
-		if strings.HasPrefix(lower, pref) {
-			trimmed = trimmed[len(pref):]
-			useTLS = true
-			break
-		}
+	if pref, ok := stratumTLSPrefix(trimmed); ok {
+		trimmed = trimmed[len(pref):]
+		useTLS = true
 	}
 	if !useTLS {
 		for _, pref := range []string{stratumTCPPrefix(), stratumSchemePrefix(), "tcp://"} {
@@ -1401,6 +1469,22 @@ func floatDifficultyToTarget(diff float64) *big.Int {
 }
 
 // parseStratumNotify decodes the params array of a pool work notification message into a StratumJob.
+// parseStratumNTime parses the ntime field of a work notification. The pool contract is Unix
+// seconds in hexadecimal (as armminer also sends it back on submit), with an optional 0x prefix.
+// Decimal is not accepted: every decimal string is also valid hex, so guessing between the two
+// would silently misread a decimal ntime as a time far in the future.
+func parseStratumNTime(ntime string) (int64, bool) {
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ntime)), "0x")
+	if s == "" {
+		return 0, false
+	}
+	ts, err := strconv.ParseInt(s, 16, 64)
+	if err != nil || ts <= 0 {
+		return 0, false
+	}
+	return ts, true
+}
+
 func parseStratumNotify(params []interface{}) (*StratumJob, error) {
 	if len(params) < 6 {
 		return nil, fmt.Errorf("work notification requires at least 6 params, got %d", len(params))
@@ -1421,15 +1505,8 @@ func parseStratumNotify(params []interface{}) (*StratumJob, error) {
 		return nil, fmt.Errorf("work notification has out-of-range target %q", targetHex)
 	}
 
-	var timestamp int64
-	if ntimeStr != "" {
-		if ts, err := strconv.ParseInt(strings.TrimPrefix(strings.ToLower(ntimeStr), "0x"), 16, 64); err == nil && ts > 0 {
-			timestamp = ts
-		} else if ts, err := strconv.ParseInt(ntimeStr, 10, 64); err == nil && ts > 0 {
-			timestamp = ts
-		}
-	}
-	if timestamp <= 0 {
+	timestamp, ok := parseStratumNTime(ntimeStr)
+	if !ok {
 		timestamp = time.Now().Unix()
 	}
 
@@ -1580,20 +1657,64 @@ func calculateStratumBlockHash(b *core.Block, powAlgo string) (string, error) {
 	}
 }
 
-// deriveSessionNonceBase converts extraNonce1 into a disjoint 52-bit starting nonce partition.
-// Clamped to 52 bits (0x000fffff << 32) so all generated nonces stay strictly within
-// IEEE-754 double precision safe integer range (Number.MAX_SAFE_INTEGER = 2^53 - 1).
+// Stratum nonce layout. Nonces stay below 2^52 so they serialize exactly as IEEE-754 doubles
+// (Number.MAX_SAFE_INTEGER = 2^53 - 1), the compatibility contract kept since v1.0.11:
+//
+//	bits 32..51  extraNonce1 partition (one per pool connection)
+//	bits 20..31  per-job sequence offset
+//	bits  0..19  worker search (workers stride through the 2^32 window of the partition)
+//
+// The pool contract is therefore that extraNonce1 is a hex value, unique per connection, and
+// below 2^20. Only the low 20 bits of a larger value are used, so such values can map two miners
+// onto the same partition; stratumExtraNonce1Warning reports that case.
+const (
+	stratumNonceEn1Shift = 32
+	stratumNonceEn1Bits  = 20
+	stratumNonceEn1Mask  = uint64(1)<<stratumNonceEn1Bits - 1
+)
+
+// deriveSessionNonceBase converts extraNonce1 into the starting nonce of its partition (bits
+// 32..51). Any parseable hex value, including zero, selects its partition; a missing or invalid
+// value selects a random partition, which keeps the job sequence and worker bits free so the
+// ranges inside one session never overlap.
 func deriveSessionNonceBase(extraNonce1 string) int64 {
-	if extraNonce1 != "" {
-		if v, err := strconv.ParseUint(extraNonce1, 16, 32); err == nil && v > 0 {
-			return int64(v&0x000fffff) << 32
-		}
+	if v, ok := parseExtraNonce1(extraNonce1); ok {
+		return int64(v&stratumNonceEn1Mask) << stratumNonceEn1Shift
 	}
 	var nonceBytes [4]byte
 	if _, err := io.ReadFull(cryptoRand.Reader, nonceBytes[:]); err == nil {
-		return int64(binary.BigEndian.Uint32(nonceBytes[:]))
+		return int64(uint64(binary.BigEndian.Uint32(nonceBytes[:]))&stratumNonceEn1Mask) << stratumNonceEn1Shift
 	}
 	return 0
+}
+
+// parseExtraNonce1 parses a pool-assigned extraNonce1 (hex, at most 32 bits, optional 0x).
+func parseExtraNonce1(extraNonce1 string) (uint64, bool) {
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(extraNonce1)), "0x")
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// stratumExtraNonce1Warning returns a warning when the pool's extraNonce1 is outside the nonce
+// contract (missing, not hex, or at least 2^20), because miners may then share nonce ranges and
+// waste hashes on duplicate shares. It returns "" for a conforming value.
+func stratumExtraNonce1Warning(extraNonce1 string) string {
+	v, ok := parseExtraNonce1(extraNonce1)
+	switch {
+	case !ok:
+		return fmt.Sprintf("[!] Pool sent no usable extraNonce1 (%q); using a random nonce partition, which may overlap other miners' ranges.", extraNonce1)
+	case v > stratumNonceEn1Mask:
+		return fmt.Sprintf("[!] Pool extraNonce1 0x%x is not below 0x%x; only its low %d bits select the nonce partition, so miners may share ranges. Ask the pool operator to assign unique values below 0x%x.",
+			v, stratumNonceEn1Mask+1, stratumNonceEn1Bits, stratumNonceEn1Mask+1)
+	default:
+		return ""
+	}
 }
 
 // testStratumPoolConnection performs a dry-run TCP/TLS dial, mining.subscribe, and mining.authorize check.
@@ -1677,6 +1798,11 @@ func testStratumPoolConnection(poolHostPort, minerAddress, workerName, password 
 func runStratumMiningLoop(stopChan <-chan os.Signal, pools []string, minerAddress, workerName, password string, numThreads, statsIntervalSec int) {
 	if len(pools) == 0 {
 		return
+	}
+	for _, pool := range pools {
+		if warn := stratumTransportWarning(pool, password); warn != "" {
+			fmt.Fprintln(os.Stderr, warn)
+		}
 	}
 	currentPoolIdx := 0
 	for {
@@ -2042,6 +2168,9 @@ func runStratumMiningSession(stopChan <-chan os.Signal, poolHostPort, minerAddre
 					stateMu.Lock()
 					extraNonce1 = en1
 					stateMu.Unlock()
+					if warn := stratumExtraNonce1Warning(en1); warn != "" {
+						fmt.Fprintln(os.Stderr, warn)
+					}
 				}
 			}
 		case 2: // authorize response

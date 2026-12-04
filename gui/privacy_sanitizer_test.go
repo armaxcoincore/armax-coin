@@ -198,3 +198,89 @@ func TestGUIWalletInfo_RedactsUsernameInWalletPath(t *testing.T) {
 		t.Fatalf("wallet_path leaked unredacted Unix username: %s", wp)
 	}
 }
+
+// TestRedactIPs_TokenBoundariesAndPathForms covers address and path forms that used to pass
+// through RedactIPs unchanged or only partly redacted.
+func TestRedactIPs_TokenBoundariesAndPathForms(t *testing.T) {
+	// Fixture paths are split at the root separator, as in TestRedactIPs_AllFormats, so
+	// TestNoPersonalDataInTree does not mistake the synthetic usernames for real ones.
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "IPv4-mapped IPv6", input: "::ffff:203.0.113.7", want: "[hidden-ip]"},
+		{name: "IPv4-mapped IPv6 with port", input: "peer ::ffff:203.0.113.7:19335 ok", want: "peer [hidden-ip]:19335 ok"},
+		{name: "IPv6 after a label and colon", input: "addr:2001:db8::1", want: "addr:[hidden-ip]"},
+		{name: "IPv6 after a hex-ending label", input: "peerid:2001:db8::1 up", want: "peerid:[hidden-ip] up"},
+		{name: "IPv4 followed by a hyphen", input: "dial 203.0.113.7-retry", want: "dial [hidden-ip]-retry"},
+		{name: "IPv4 after a hyphen", input: "ip-203.0.113.7", want: "ip-[hidden-ip]"},
+		{name: "IPv4 with port after a hyphen", input: "src-198.51.100.4:19335", want: "src-[hidden-ip]:19335"},
+		{name: "C++ scope operator is not an address", input: "std::vector", want: "std::vector"},
+		{name: "Clock time is not an address", input: "at 13:13:03-04:00", want: "at 13:13:03-04:00"},
+		{name: "Linux home in file URL", input: "open file:///" + "home/alice/.armaxcoin/wallet.json", want: "open file:///home/[redacted-user]/.armaxcoin/wallet.json"},
+		{name: "macOS home in file URL", input: "file:///" + "Users/carol/Library/wallet.json", want: "file:///Users/[redacted-user]/Library/wallet.json"},
+		{name: "UNC Users share", input: `\\fileserver\` + `Users\alice\AppData\wallet.json`, want: `\\fileserver\Users\[redacted-user]\AppData\wallet.json`},
+		{name: "UNC admin share", input: `copy \\nas\c$\` + `Users\dave\wallet.json`, want: `copy \\nas\c$\Users\[redacted-user]\wallet.json`},
+		{name: "JSON-escaped UNC", input: `{"path":"\\\\nas\\` + `Users\\erin\\wallet.json"}`, want: `{"path":"\\\\nas\\Users\\[redacted-user]\\wallet.json"}`},
+		{name: "root home directory", input: "datadir=/" + "root/.armaxcoin", want: "datadir=/[redacted-user]/.armaxcoin"},
+		{name: "root home at end of text", input: "cd /root", want: "cd /[redacted-user]"},
+		{name: "root home in file URL", input: "file:///" + "root/wallet.json", want: "file:///[redacted-user]/wallet.json"},
+		{name: "rootfs is not the root home", input: "mount /rootfs and /srv/rooted", want: "mount /rootfs and /srv/rooted"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RedactIPs(tc.input); got != tc.want {
+				t.Errorf("RedactIPs mismatch:\ngot:  %s\nwant: %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestBuildGUIPeerEntries_SeedLabelOnlyForDefaultSeeds checks that only the network's
+// DefaultSeeds are labelled "DNS Seed", that an arbitrary hostname learned from peers is an
+// ordinary hidden peer, and that seed IPs are redacted the same way in both response forms.
+func TestBuildGUIPeerEntries_SeedLabelOnlyForDefaultSeeds(t *testing.T) {
+	netProfile := core.NetworkProfile{
+		P2PPort:      "19335",
+		DefaultSeeds: []string{"testnet-seed1.armax-coin.cloud:19335", "203.0.113.9:19335"},
+	}
+
+	t.Run("string form", func(t *testing.T) {
+		raw := []byte(`["evil.example.net:19335", "testnet-seed1.armax-coin.cloud:19335", "203.0.113.9:19335"]`)
+		rows := buildGUIPeerEntries(raw, netProfile)
+		if len(rows) != 3 {
+			t.Fatalf("expected 3 rows, got %d: %+v", len(rows), rows)
+		}
+		if rows[0].Role != "P2P Peer" || rows[0].IsSeed || rows[0].DisplayAddress != "Public Node" {
+			t.Fatalf("arbitrary hostname must be a hidden P2P peer: %+v", rows[0])
+		}
+		if rows[1].Role != "DNS Seed" || !rows[1].IsSeed || rows[1].DisplayAddress != "testnet-seed1.armax-coin.cloud:19335" {
+			t.Fatalf("default seed hostname row: %+v", rows[1])
+		}
+		if rows[2].Role != "DNS Seed" || rows[2].DisplayAddress != "[hidden-ip]:19335" || rows[2].Endpoint != "[hidden-ip]:19335" {
+			t.Fatalf("default seed IP must be redacted in the string form: %+v", rows[2])
+		}
+	})
+
+	t.Run("object form", func(t *testing.T) {
+		raw := []byte(`[
+			{"endpoint":"evil.example.net:19335", "is_active":true},
+			{"endpoint":"203.0.113.9:19335", "is_active":true},
+			{"endpoint":"198.51.100.7:19335", "is_seed":true, "is_active":false}
+		]`)
+		rows := buildGUIPeerEntries(raw, netProfile)
+		if len(rows) != 3 {
+			t.Fatalf("expected 3 rows, got %d: %+v", len(rows), rows)
+		}
+		if rows[0].Role != "P2P Peer" || rows[0].IsSeed || rows[0].DisplayAddress != "Public Node" {
+			t.Fatalf("arbitrary hostname must be a hidden P2P peer: %+v", rows[0])
+		}
+		if rows[1].Role != "DNS Seed" || rows[1].DisplayAddress != "[hidden-ip]:19335" {
+			t.Fatalf("default seed IP row: %+v", rows[1])
+		}
+		if rows[2].Role != "Seed Peer" || !rows[2].IsSeed || rows[2].DisplayAddress != "[hidden-ip]:19335" || rows[2].Status != "Known" {
+			t.Fatalf("daemon-flagged seed outside DefaultSeeds must be a redacted Seed Peer: %+v", rows[2])
+		}
+	})
+}

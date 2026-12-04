@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/node"
 	"github.com/armaxcoincore/armax-coin/wallet"
 	"github.com/skip2/go-qrcode"
@@ -1323,6 +1324,19 @@ func handleWalletInfo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// newPassphraseErrorMessage maps a wallet.ValidateNewKeystorePassphrase error to the message the
+// GUI has always shown, so the shared policy does not change user-facing text.
+func newPassphraseErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, wallet.ErrPassphraseTooShort):
+		return fmt.Sprintf("Passphrase must be at least %d characters", wallet.MinKeystorePassphraseLength)
+	case errors.Is(err, wallet.ErrLegacyPassphrase):
+		return "Cannot use insecure legacy default passphrase"
+	default:
+		return "Invalid passphrase"
+	}
+}
+
 func handleWalletCreate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1337,12 +1351,8 @@ func handleWalletCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		return
 	}
-	if len(req.Passphrase) < 12 {
-		http.Error(w, "Passphrase must be at least 12 characters", http.StatusBadRequest)
-		return
-	}
-	if wallet.IsLegacyPassphrase(req.Passphrase) {
-		http.Error(w, "Cannot use insecure legacy default passphrase", http.StatusBadRequest)
+	if err := wallet.ValidateNewKeystorePassphrase(req.Passphrase); err != nil {
+		http.Error(w, newPassphraseErrorMessage(err), http.StatusBadRequest)
 		return
 	}
 
@@ -1394,12 +1404,8 @@ func handleWalletRestore(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Mnemonic cannot be empty", http.StatusBadRequest)
 		return
 	}
-	if len(req.Passphrase) < 12 {
-		http.Error(w, "Passphrase must be at least 12 characters", http.StatusBadRequest)
-		return
-	}
-	if wallet.IsLegacyPassphrase(req.Passphrase) {
-		http.Error(w, "Cannot use insecure legacy default passphrase", http.StatusBadRequest)
+	if err := wallet.ValidateNewKeystorePassphrase(req.Passphrase); err != nil {
+		http.Error(w, newPassphraseErrorMessage(err), http.StatusBadRequest)
 		return
 	}
 
@@ -2570,6 +2576,21 @@ func guiMinerStatusLabel(active bool) string {
 	return "CPU Mining"
 }
 
+// setLocalCookieAuth attaches the local RPC cookie to req only when the request targets the
+// local machine. The cookie belongs to the daemon in this data directory, so it is never sent
+// to another host (the -rpc flag may point the GUI at a remote daemon), and rpcauth.SetBasicAuth
+// additionally refuses cleartext transport to a non-loopback host. Without credentials the
+// request is left unauthenticated.
+func setLocalCookieAuth(req *http.Request, user, pass string) {
+	if user == "" || pass == "" {
+		return
+	}
+	if !rpcauth.IsLoopbackURL(req.URL.String()) {
+		return
+	}
+	_ = rpcauth.SetBasicAuth(req, user, pass)
+}
+
 func readLocalRPCCookie() (string, string) {
 	data, err := os.ReadFile(node.GetRPCAuthCookiePath())
 	if err != nil {
@@ -2724,9 +2745,7 @@ func startCPUMiningWorker(minerAddr string, threads int, delay int, mineCtx cont
 				}
 			}
 			req.Header.Set("Content-Type", "application/json")
-			if authUser != "" && authPass != "" {
-				req.SetBasicAuth(authUser, authPass)
-			}
+			setLocalCookieAuth(req, authUser, authPass)
 
 			resp, err := client.Do(req)
 			cancel()
@@ -2857,9 +2876,7 @@ func stopMiningInternal() bool {
 			if err != nil {
 				return
 			}
-			if u != "" && p != "" {
-				req.SetBasicAuth(u, p)
-			}
+			setLocalCookieAuth(req, u, p)
 			tr := &http.Transport{}
 			defer tr.CloseIdleConnections()
 			c := &http.Client{Transport: tr, Timeout: 250 * time.Millisecond}

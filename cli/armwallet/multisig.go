@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
 
@@ -334,8 +335,8 @@ func multisigBroadcast(env multisigEnv, inputs []string, daemonURL, user, pass s
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		if user != "" || pass != "" {
-			req.SetBasicAuth(user, pass)
+		if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
+			return nil, err
 		}
 		return client.Do(req)
 	}
@@ -364,6 +365,8 @@ func multisigBroadcast(env multisigEnv, inputs []string, daemonURL, user, pass s
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("transaction rejected by node (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	fmt.Fprintf(env.stdout, "[+] Broadcast %s\n", tx.HashHex())
+	netID := core.NetworkID()
+	fmt.Fprintf(env.stdout, "[+] Broadcast %s on %s: %s to %s (fee %s)\n", tx.HashHex(), core.NetworkBadgeForNetworkID(netID),
+		core.FormatAmountWithTicker(tx.Amount, netID), tx.Recipient, core.FormatAmountWithTicker(tx.Fee, netID))
 	return nil
 }

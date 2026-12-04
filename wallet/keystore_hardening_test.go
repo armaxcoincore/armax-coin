@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/armaxcoincore/armax-coin/core"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -288,17 +289,16 @@ func TestKeystore_HighParameters_ExecutionBudget(t *testing.T) {
 		t.Fatalf("NewGCM failed: %v", err)
 	}
 	nonce := make([]byte, gcm.NonceSize())
-	ciphertext := gcm.Seal(nil, nonce, w.Seed32[:], nil)
 
 	ks := KeystoreFile{
 		Version:   KeystoreVersion,
 		Address:   w.Address,
 		PublicKey: w.PublicKey,
+		Network:   core.NetworkID(),
 		Crypto: CryptoJSON{
-			Cipher:     "aes-256-gcm",
-			Ciphertext: hex.EncodeToString(ciphertext),
-			Nonce:      hex.EncodeToString(nonce),
-			KDF:        "argon2id",
+			Cipher: "aes-256-gcm",
+			Nonce:  hex.EncodeToString(nonce),
+			KDF:    "argon2id",
 			KDFParams: KDFParams{
 				Memory:      testMem,
 				Iterations:  testIter,
@@ -307,6 +307,7 @@ func TestKeystore_HighParameters_ExecutionBudget(t *testing.T) {
 			},
 		},
 	}
+	ks.Crypto.Ciphertext = hex.EncodeToString(gcm.Seal(nil, nonce, w.Seed32[:], keystoreAAD(&ks)))
 
 	data, err := json.MarshalIndent(ks, "", "  ")
 	if err != nil {
@@ -480,8 +481,11 @@ func TestKeystore_TamperedAddressOrPublicKeyRejected(t *testing.T) {
 	dataAddr, _ := json.MarshalIndent(ksTamperedAddr, "", "  ")
 	_ = os.WriteFile(tamperedAddrPath, dataAddr, 0600)
 
-	if _, err := DecryptAndLoadKeystore(passphrase, tamperedAddrPath); err == nil || !strings.Contains(err.Error(), "keystore integrity failure") {
-		t.Fatalf("Expected keystore integrity failure when stored address is tampered, got: %v", err)
+	// A version 2 keystore binds the metadata as associated data, so the edit is refused at
+	// decryption; version 1 reaches the post-decryption binding check instead (covered in
+	// TestKeystoreV1_StillUnlocksAndIsNotRewritten).
+	if _, err := DecryptAndLoadKeystore(passphrase, tamperedAddrPath); !isKeystoreTamperRefusal(err) {
+		t.Fatalf("Expected tampered stored address to be refused, got: %v", err)
 	}
 
 	// 2. Tamper with stored PublicKey
@@ -494,9 +498,16 @@ func TestKeystore_TamperedAddressOrPublicKeyRejected(t *testing.T) {
 	dataPub, _ := json.MarshalIndent(ksTamperedPub, "", "  ")
 	_ = os.WriteFile(tamperedPubPath, dataPub, 0600)
 
-	if _, err := DecryptAndLoadKeystore(passphrase, tamperedPubPath); err == nil || !strings.Contains(err.Error(), "keystore integrity failure") {
-		t.Fatalf("Expected keystore integrity failure when stored public key is tampered, got: %v", err)
+	if _, err := DecryptAndLoadKeystore(passphrase, tamperedPubPath); !isKeystoreTamperRefusal(err) {
+		t.Fatalf("Expected tampered stored public key to be refused, got: %v", err)
 	}
+}
+
+// isKeystoreTamperRefusal reports whether err is one of the two ways an edited keystore is
+// refused: an associated-data mismatch at decryption or a post-decryption binding failure.
+func isKeystoreTamperRefusal(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "keystore integrity failure") ||
+		strings.Contains(err.Error(), "decryption failed"))
 }
 
 // TestAF08_EstimateMinMempoolFeeFallbackAndBestEffortZeroization verifies:

@@ -47,13 +47,12 @@ func TestSoak_FiveNodesChaos(t *testing.T) {
 	const targetBlocks = 2005
 
 	type soakNode struct {
-		id       int
-		dir      string
-		dbPath   string
-		bc       *core.Blockchain
-		port     string
-		server   *PeerServer
-		reorgCnt int
+		id     int
+		dir    string
+		dbPath string
+		bc     *core.Blockchain
+		port   string
+		server *PeerServer
 	}
 
 	nodes := make([]*soakNode, numInitialNodes)
@@ -435,7 +434,8 @@ func TestSoak_NoTargetOverride_LWMA300Blocks(t *testing.T) {
 		_ = core.SetNetwork("testnet")
 	}()
 
-	minerAddr := core.GenesisMiner
+	// Blocks must pay an address of the chain's own network, so use the Soak burn address.
+	minerAddr := core.GenesisMinerForNetwork(core.NetworkID())
 
 	// Initialize soak blockchain (16-bit target, Difficulty 4 via SoakProfile) [L3-5]
 	dbPath := filepath.Join(tempDataDir, "blockchain_lwma300.db")

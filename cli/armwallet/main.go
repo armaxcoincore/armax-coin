@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/wallet"
 	"golang.org/x/term"
 )
@@ -204,8 +205,8 @@ func main() {
 		if err != nil {
 			return nil, err
 		}
-		if *rpcUserPtr != "" || *rpcPasswordPtr != "" {
-			req.SetBasicAuth(*rpcUserPtr, *rpcPasswordPtr)
+		if err := rpcauth.SetBasicAuth(req, *rpcUserPtr, *rpcPasswordPtr); err != nil {
+			return nil, err
 		}
 		return client.Do(req)
 	}
@@ -314,8 +315,21 @@ func getPassphrase(confirm bool) (string, error) {
 	return pass, nil
 }
 
+// getNewKeystorePassphrase reads the passphrase for a keystore about to be written and applies
+// the same policy as the GUI wallet manager, before any key material is generated or restored.
+func getNewKeystorePassphrase() (string, error) {
+	pass, err := getPassphrase(true)
+	if err != nil {
+		return "", err
+	}
+	if err := wallet.ValidateNewKeystorePassphrase(pass); err != nil {
+		return "", err
+	}
+	return pass, nil
+}
+
 func createWallet(filePath string, force bool) {
-	passphrase, err := getPassphrase(true)
+	passphrase, err := getNewKeystorePassphrase()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[-] Error:", err)
 		os.Exit(1)
@@ -349,7 +363,7 @@ func createWallet(filePath string, force bool) {
 }
 
 func restoreWallet(mnemonic, filePath string, force bool) {
-	passphrase, err := getPassphrase(true)
+	passphrase, err := getNewKeystorePassphrase()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[-] Error:", err)
 		os.Exit(1)

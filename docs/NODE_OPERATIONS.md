@@ -202,7 +202,7 @@ Back up the database first (Section 7). Measured on synthetic blocks, a block wi
 
 ## 8. Isolated Local Testnet Runs
 
-For local operational checks, use an explicit Testnet network ID, a fresh data directory, loopback-only RPC and P2P binds, and a separate log directory. `-noseeds` disables both configured and default seed peers:
+For local operational checks, use an explicit Testnet network ID, a fresh data directory, loopback-only RPC and P2P binds, and a separate log directory. `-noseeds` disables both configured and default seed peers, but keeps any peers passed explicitly with `-peers` (for example `-noseeds -peers 127.0.0.1:29435` for a two-node loopback setup):
 
 ```powershell
 $isolatedRoot = Join-Path $env:TEMP 'armx-isolated-testnet'
