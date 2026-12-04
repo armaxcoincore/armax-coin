@@ -332,7 +332,7 @@ type PeerServer struct {
 	subnetConns             map[string]int
 	DHT                     *RoutingTable // Kademlia DHT routing table for decentralized peer discovery
 	seenLock                sync.Mutex
-	seenTxs                 map[string]time.Time
+	seenTxs                 map[string]time.Time // keyed by WitnessHashHex, so a re-encoded copy cannot shadow the original
 	seenBlks                map[string]time.Time
 	negativeBlks            map[string]time.Time // [T2] Bounded negative cache of invalid block digests
 	syncCooldowns           map[string]time.Time // [T3] Peer IP -> last sync trigger time
@@ -2374,13 +2374,35 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 	return false
 }
 
-// ProcessIncomingTx validates and adds tx to mempool, or holds out-of-order nonces in orphan pool [N-17]
+// checkOrphanTxPolicy applies the mempool size and relay-fee limits to a transaction before it is
+// held as an orphan or marked seen. The orphan path must not rely on AddTransaction having checked
+// them first: an orphan that could never be promoted would otherwise occupy the seen set and the
+// orphan pool under the same transaction hash as a promotable copy.
+func (p *PeerServer) checkOrphanTxPolicy(tx *core.Transaction) error {
+	nextHeight := 1
+	if h := p.Blockchain.GetHeight(); h >= 0 {
+		nextHeight = h + 1
+	}
+	if size := core.EffectiveTxSize(tx, nextHeight); size <= 0 || size > core.MaxTxSize {
+		return fmt.Errorf("effective size %d bytes outside (0, %d]", size, core.MaxTxSize)
+	}
+	feeSize := core.FeeEffectiveTxSize(tx, nextHeight)
+	if minFee := core.CalculateMinMempoolFee(feeSize); tx.Fee < minFee {
+		return fmt.Errorf("fee %d below required relay fee %d for %d bytes", tx.Fee, minFee, feeSize)
+	}
+	return nil
+}
+
+// ProcessIncomingTx validates and adds tx to mempool, or holds out-of-order nonces in orphan pool [N-17].
+// The seen set is keyed by WitnessHashHex: copies that share HashHex but differ in encoding are each
+// evaluated on their own instead of the first arrival hiding the others.
 func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool {
 	if p.Blockchain == nil {
 		return false
 	}
 	txHash := tx.HashHex()
-	if p.isTxSeen(txHash) {
+	seenKey := tx.WitnessHashHex()
+	if p.isTxSeen(seenKey) {
 		return false
 	}
 
@@ -2389,7 +2411,7 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 		core.LogInfo(core.LogCategoryMempool, "Accepted transaction %s from peer %s",
 			txHash, peerIP)
 
-		p.markTxSeen(txHash)
+		p.markTxSeen(seenKey)
 		go p.RelayTransaction(tx, peerIP)
 		p.processOrphanTxs()
 		return true
@@ -2397,6 +2419,10 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 
 	// Hold out-of-order nonces in orphan pool bounded by global MaxOrphanTxs and per-peer MaxOrphanTxsPerPeer [N-17]
 	if strings.Contains(strings.ToLower(msg), "nonce") {
+		if err := p.checkOrphanTxPolicy(&tx); err != nil {
+			core.LogWarn(core.LogCategoryMempool, "Rejected orphan transaction %s from peer %s: %v", txHash, peerIP, err)
+			return false
+		}
 		p.orphanLock.Lock()
 		if p.orphanTxInFlight == nil {
 			p.orphanTxInFlight = make(map[string]int)
@@ -2449,7 +2475,7 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 			}
 			if _, already := p.orphanTxs[txHash]; already {
 				p.orphanLock.Unlock()
-				p.markTxSeen(txHash)
+				p.markTxSeen(seenKey)
 				return true
 			}
 
@@ -2497,7 +2523,7 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 				AddedAt: now,
 			}
 			p.orphanLock.Unlock()
-			p.markTxSeen(txHash)
+			p.markTxSeen(seenKey)
 			return true
 		}
 	}
@@ -2557,7 +2583,7 @@ func (p *PeerServer) processOrphanTxsWithDepth(depth int) {
 			p.orphanLock.Lock()
 			delete(p.orphanTxs, tx.HashHex())
 			p.orphanLock.Unlock()
-			p.markTxSeen(tx.HashHex())
+			p.markTxSeen(tx.WitnessHashHex())
 			go p.RelayTransaction(tx, "")
 			core.LogInfo(core.LogCategoryMempool, "Orphan transaction promoted: %s", tx.HashHex())
 			promotedAny = true
