@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -138,5 +139,80 @@ func TestBinaryCodec_RejectsNonCanonicalFlagsAndSizeInflation(t *testing.T) {
 		if err := got.UnmarshalBinary(data); err == nil {
 			t.Errorf("block %s: accepted (%d bytes against canonical %d)", name, len(data), len(blkBin))
 		}
+	}
+}
+
+// TestBinaryCodec_CrossNetworkRoundTripWithExplicitNetwork encodes a block of each built-in
+// network while that network is active, then decodes it while Testnet is active. The compact
+// payload carries no prefix, so only decoding with the chain's own network ID restores the
+// sender, recipient and miner addresses; an unknown network ID must be refused.
+func TestBinaryCodec_CrossNetworkRoundTripWithExplicitNetwork(t *testing.T) {
+	LockNetworkForTesting(t)
+	SetNetworkForTesting(true)
+	t.Cleanup(func() { SetNetworkForTesting(false) })
+
+	for _, tc := range perNetworkHRPCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := SetNetwork(tc.name); err != nil {
+				t.Fatalf("SetNetwork(%s): %v", tc.name, err)
+			}
+			sender := newTestAccount(t, "xnet_sender")
+			coinbase := Transaction{Sender: "SYSTEM", Recipient: tc.burner, Amount: InitialReward, Nonce: 1, Signature: "REWARD_SIG"}
+			spend := Transaction{Sender: sender.Address, Recipient: tc.burner, Amount: CoinUnit, Fee: CoinUnit / 100, Nonce: 1}
+			if err := spend.Sign(sender.PrivKey); err != nil {
+				t.Fatalf("sign: %v", err)
+			}
+			blk := Block{
+				Index:        1,
+				Timestamp:    1_700_000_000,
+				PrevHash:     strings.Repeat("ab", 32),
+				Hash:         strings.Repeat("cd", 32),
+				Nonce:        42,
+				Miner:        tc.burner,
+				Difficulty:   1,
+				Target:       strings.Repeat("0f", 32),
+				Transactions: []Transaction{coinbase, spend},
+			}
+			blk.MerkleRoot = CalculateMerkleRoot(blk.Transactions)
+			raw, err := blk.MarshalBinary()
+			if err != nil {
+				t.Fatalf("MarshalBinary: %v", err)
+			}
+			spendBin, err := spend.MarshalBinary()
+			if err != nil || !bytes.HasSuffix(raw, spendBin) {
+				t.Fatalf("spend encoding is not the block's last tx: err %v", err)
+			}
+
+			if err := SetNetwork("testnet"); err != nil {
+				t.Fatalf("SetNetwork(testnet): %v", err)
+			}
+			var got Block
+			if err := got.UnmarshalBinaryForNetwork(raw, tc.netID); err != nil {
+				t.Fatalf("UnmarshalBinaryForNetwork(%s): %v", tc.netID, err)
+			}
+			if got.Miner != tc.burner || len(got.Transactions) != 2 {
+				t.Fatalf("miner %s with %d txs, want %s with 2", got.Miner, len(got.Transactions), tc.burner)
+			}
+			if r := got.Transactions[0].Recipient; r != tc.burner {
+				t.Fatalf("coinbase recipient %s, want %s", r, tc.burner)
+			}
+			if s, r := got.Transactions[1].Sender, got.Transactions[1].Recipient; s != sender.Address || r != tc.burner {
+				t.Fatalf("spend %s -> %s, want %s -> %s", s, r, sender.Address, tc.burner)
+			}
+			if got.Transactions[1].HashHex() != spend.HashHex() {
+				t.Fatalf("spend hash changed across the round trip")
+			}
+
+			var tx Transaction
+			if err := tx.UnmarshalBinaryForNetwork(spendBin, tc.netID); err != nil || tx.Sender != sender.Address {
+				t.Fatalf("tx UnmarshalBinaryForNetwork: sender %s, err %v", tx.Sender, err)
+			}
+			if err := got.UnmarshalBinaryForNetwork(raw, "ARMX-UNKNOWN-1"); err == nil {
+				t.Fatal("block decoded with an unknown network id")
+			}
+			if err := tx.UnmarshalBinaryForNetwork(spendBin, "ARMX-UNKNOWN-1"); err == nil {
+				t.Fatal("tx decoded with an unknown network id")
+			}
+		})
 	}
 }

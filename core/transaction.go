@@ -253,6 +253,12 @@ func readU16Bytes(data []byte, off *int) ([]byte, error) {
 // Regular ML-DSA-65 transactions serialize in ~5,320 bytes; Coinbase transactions omit
 // ML-DSA-65 keys/signatures and serialize in ~60 bytes.
 func (tx *Transaction) MarshalBinary() ([]byte, error) {
+	return tx.marshalBinaryWithHRP(ActiveAddressHRP())
+}
+
+// marshalBinaryWithHRP encodes with hrp as the prefix of the derived sender address, so the
+// canonical re-encode in unmarshalBinaryWithHRP matches a transaction of another network.
+func (tx *Transaction) marshalBinaryWithHRP(hrp string) ([]byte, error) {
 	if tx == nil {
 		return nil, errors.New("cannot marshal nil transaction")
 	}
@@ -279,7 +285,7 @@ func (tx *Transaction) MarshalBinary() ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		derivedSender, err := PubToAddress(tx.SigAlg, pubBytes)
+		derivedSender, err := pubToAddressWithHRP(tx.SigAlg, pubBytes, hrp)
 		if err != nil || tx.Sender != derivedSender {
 			flags |= txFlagCustomSender
 		}
@@ -295,7 +301,7 @@ func (tx *Transaction) MarshalBinary() ([]byte, error) {
 		if tx.SigAlg == 0 {
 			return nil, errors.New("missing sig_alg for non-coinbase transaction")
 		}
-		derivedSender, err := PubToAddress(tx.SigAlg, pubBytes)
+		derivedSender, err := pubToAddressWithHRP(tx.SigAlg, pubBytes, hrp)
 		if err != nil || tx.Sender != derivedSender {
 			flags |= txFlagCustomSender
 		}
@@ -435,8 +441,25 @@ func (tx *Transaction) MarshalBinary() ([]byte, error) {
 	return buf, nil
 }
 
-// UnmarshalBinary decodes a TxBinaryV1 byte buffer back into the Transaction struct.
+// UnmarshalBinary decodes a TxBinaryV1 byte buffer back into the Transaction struct, rendering
+// compact addresses with the active network's prefix.
 func (tx *Transaction) UnmarshalBinary(data []byte) error {
+	return tx.UnmarshalBinaryForNetwork(data, "")
+}
+
+// UnmarshalBinaryForNetwork is UnmarshalBinary with an explicit network ID (empty means the active
+// network). The encoder compacts every built-in prefix to the same 32-byte payload, so only the
+// caller knows which prefix the payload belongs to; decoding with the chain's own network makes a
+// cross-network transaction round-trip exactly. Unknown network IDs are rejected.
+func (tx *Transaction) UnmarshalBinaryForNetwork(data []byte, netID string) error {
+	hrp, ok := AddressHRPForNetwork(netID)
+	if !ok {
+		return fmt.Errorf("tx binary: unknown network id %q", netID)
+	}
+	return tx.unmarshalBinaryWithHRP(data, hrp)
+}
+
+func (tx *Transaction) unmarshalBinaryWithHRP(data []byte, hrp string) error {
 	if tx == nil {
 		return errors.New("cannot unmarshal into nil transaction")
 	}
@@ -490,7 +513,7 @@ func (tx *Transaction) UnmarshalBinary(data []byte) error {
 	} else if isCoinbase {
 		decoded.Sender = "SYSTEM"
 	} else {
-		addr, err := PubToAddress(sigAlg, pubBytes)
+		addr, err := pubToAddressWithHRP(sigAlg, pubBytes, hrp)
 		if err != nil {
 			return fmt.Errorf("failed deriving sender address: %w", err)
 		}
@@ -501,7 +524,7 @@ func (tx *Transaction) UnmarshalBinary(data []byte) error {
 		if off+AddressPayloadLen > len(data) {
 			return errors.New("unexpected EOF reading recipient payload")
 		}
-		addr, err := Bech32Encode(ActiveAddressHRP(), data[off:off+AddressPayloadLen])
+		addr, err := Bech32Encode(hrp, data[off:off+AddressPayloadLen])
 		if err != nil {
 			return fmt.Errorf("failed encoding recipient address: %w", err)
 		}
@@ -644,7 +667,7 @@ func (tx *Transaction) UnmarshalBinary(data []byte) error {
 	// every redundant form (a custom sender equal to the derived one, a raw recipient that has a
 	// compact form, an explicit REWARD_SIG string), so the cached size is the canonical size and
 	// cannot be inflated to change fee or block size accounting.
-	canonical, err := decoded.MarshalBinary()
+	canonical, err := decoded.marshalBinaryWithHRP(hrp)
 	if err != nil {
 		return fmt.Errorf("tx binary: decoded transaction has no canonical encoding: %w", err)
 	}

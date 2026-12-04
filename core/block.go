@@ -327,8 +327,24 @@ func (b *Block) MarshalBinary() ([]byte, error) {
 	return buf, nil
 }
 
-// UnmarshalBinary decodes a compact binary block buffer back into Block.
+// UnmarshalBinary decodes a compact binary block buffer back into Block, rendering compact
+// addresses with the active network's prefix.
 func (b *Block) UnmarshalBinary(data []byte) error {
+	return b.UnmarshalBinaryForNetwork(data, "")
+}
+
+// UnmarshalBinaryForNetwork is UnmarshalBinary with an explicit network ID (empty means the active
+// network), applied to the miner and to every transaction. See
+// Transaction.UnmarshalBinaryForNetwork for why the prefix must come from the caller.
+func (b *Block) UnmarshalBinaryForNetwork(data []byte, netID string) error {
+	hrp, ok := AddressHRPForNetwork(netID)
+	if !ok {
+		return fmt.Errorf("block binary: unknown network id %q", netID)
+	}
+	return b.unmarshalBinaryWithHRP(data, hrp)
+}
+
+func (b *Block) unmarshalBinaryWithHRP(data []byte, hrp string) error {
 	if b == nil {
 		return errors.New("cannot unmarshal into nil block")
 	}
@@ -374,7 +390,7 @@ func (b *Block) UnmarshalBinary(data []byte) error {
 		}
 		decoded.Nonce = int64(binary.LittleEndian.Uint64(data[off : off+8]))
 		off += 8
-		minerAddr, err := Bech32Encode(ActiveAddressHRP(), data[off:off+AddressPayloadLen])
+		minerAddr, err := Bech32Encode(hrp, data[off:off+AddressPayloadLen])
 		if err != nil {
 			return fmt.Errorf("failed encoding block miner address: %w", err)
 		}
@@ -457,7 +473,7 @@ func (b *Block) UnmarshalBinary(data []byte) error {
 		if txLen <= 0 || off+txLen > len(data) {
 			return fmt.Errorf("invalid tx #%d length %d at offset %d", i, txLen, off)
 		}
-		if err := decoded.Transactions[i].UnmarshalBinary(data[off : off+txLen]); err != nil {
+		if err := decoded.Transactions[i].unmarshalBinaryWithHRP(data[off:off+txLen], hrp); err != nil {
 			return fmt.Errorf("tx #%d UnmarshalBinary failed: %w", i, err)
 		}
 		off += txLen
