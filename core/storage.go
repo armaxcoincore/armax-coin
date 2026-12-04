@@ -127,10 +127,63 @@ func BackupAndResetDatabase() (string, error) {
 	return backupPath, nil
 }
 
-// SaveToFile safely persists the blockchain to bbolt store [C-25]. It re-verifies every height
-// and is used where a full consistency pass is wanted (startup, shutdown).
+// SaveToFile safely persists the blockchain to bbolt store [C-25]. Blocks are already written one
+// by one through SaveBlockToStore, so when the store's tip matches bc.Chain (see storeMatchesTip)
+// there is nothing to write and the O(N) re-read of the whole chain is skipped; otherwise it runs
+// the full pass that re-verifies every height. The caller holds bc.Lock or has stopped all writers.
 func (bc *Blockchain) SaveToFile() error {
+	if bc.storeMatchesTip() {
+		return nil
+	}
 	return bc.saveToFileFrom(0)
+}
+
+// storeMatchesTip reports whether the store already holds the in-memory tip: tip height and
+// schema version in the metadata, the tip hash in the hash index and the blocks bucket, the tip's
+// chainwork, and, at a snapshot height, the tip's state snapshot.
+func (bc *Blockchain) storeMatchesTip() bool {
+	if len(bc.Chain) == 0 {
+		return false
+	}
+	tip := &bc.Chain[len(bc.Chain)-1]
+	if tip.Index != len(bc.Chain)-1 || tip.Hash == "" {
+		return false
+	}
+	db, release, err := bc.acquireStoreDB()
+	if err != nil {
+		return false
+	}
+	defer release()
+
+	match := false
+	_ = db.View(func(tx *bolt.Tx) error {
+		bktB, bktH, bktW, bktM := tx.Bucket(bktBlocks), tx.Bucket(bktHashIndex), tx.Bucket(bktChainwork), tx.Bucket(bktMeta)
+		if bktB == nil || bktH == nil || bktW == nil || bktM == nil {
+			return nil
+		}
+		hBytes := uint64ToBytes(uint64(tip.Index))
+		if !bytes.Equal(bktM.Get(keyTipHeight), hBytes) {
+			return nil
+		}
+		if v := bktM.Get(keySchemaVersion); v == nil || bytesToUint64(v) != CurrentSchemaVersion {
+			return nil
+		}
+		if !bytes.Equal(bktH.Get([]byte(tip.Hash)), hBytes) || len(bktW.Get(hBytes)) == 0 {
+			return nil
+		}
+		var stored Block
+		if data := bktB.Get(hBytes); data == nil || unmarshalRecord(data, &stored) != nil || stored.Hash != tip.Hash {
+			return nil
+		}
+		if tip.Index%SnapshotInterval == 0 && bc.State != nil {
+			if bktS := tx.Bucket(bktSnapshots); bktS == nil || bktS.Get(hBytes) == nil {
+				return nil
+			}
+		}
+		match = true
+		return nil
+	})
+	return match
 }
 
 // saveToFileFrom persists heights >= startHeight. Heights below it must be unchanged since the last
