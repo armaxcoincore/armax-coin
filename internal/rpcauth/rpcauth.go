@@ -11,8 +11,31 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 )
+
+// CookiePath returns the network-scoped armax.cookie path shared by the daemon and local clients:
+// <ARMX_DATA_DIR>/<network>/armax.cookie (or <network>/armax.cookie relative to the working
+// directory when ARMX_DATA_DIR is unset). A data directory already named after the network is used
+// as is. An empty netName means "mainnet". The directory is created with 0700 so the daemon can
+// write the cookie there.
+func CookiePath(netName string) string {
+	subDir := netName
+	if subDir == "" {
+		subDir = "mainnet"
+	}
+	targetDir := subDir
+	if envDir := os.Getenv("ARMX_DATA_DIR"); envDir != "" {
+		targetDir = envDir
+		if filepath.Base(envDir) != subDir {
+			targetDir = filepath.Join(envDir, subDir)
+		}
+	}
+	_ = os.MkdirAll(targetDir, 0700)
+	return filepath.Join(targetDir, "armax.cookie")
+}
 
 // MineKeyHeader is the HTTP header that carries the mining secret.
 const MineKeyHeader = "X-Mine-Key"
