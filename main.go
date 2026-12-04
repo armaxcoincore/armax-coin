@@ -63,7 +63,9 @@ func main() {
 	debugCategoriesFlag := flag.String("debug", "", "Enable debug logging for categories (comma-separated: net, sync, mempool, validation, rpc, discovery, miner, or 'all')")
 	printToConsoleFlag := flag.Bool("printtoconsole", true, "Send log output to console/terminal (standard daemon behavior)")
 	shutdownFlag := flag.Bool("shutdown", false, "Safely request shutdown of a running daemon via authenticated RPC")
-	storeRewriteFlag := flag.String("store-rewrite", "", "Offline: rewrite stored block records as 'plain' (v1.0.6-compatible downgrade) or 'compressed'; stop the node first")
+	storeRewriteFlag := flag.String("store-rewrite", "", "Offline: rewrite stored block records as 'plain' (v1.0.6-compatible downgrade) or 'compressed', then compact the file; stop the node first")
+	storeCompactFlag := flag.Bool("store-compact", false, "Offline: copy the block store into a new, fully packed file to reclaim free pages; stop the node first")
+	storeCompactBackupFlag := flag.Bool("store-compact-backup", true, "Keep the original block store as blockchain.db.bak after -store-compact or -store-rewrite")
 	storeCompressionFlag := flag.Bool("store-compression", false, "Compress newly written block/undo/snapshot records (v1.0.6 cannot read them; use -store-rewrite plain to downgrade)")
 	whitelistFlag := flag.String("whitelist", "", "Comma-separated list of IP addresses immune to P2P ban scores and rate limits")
 	flag.Parse()
@@ -252,6 +254,13 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("[OK] Rewrote %d records as %s\n", n, *storeRewriteFlag)
+		// An in-place rewrite never shrinks the file; compact it so the space is returned.
+		runStoreCompaction(dbPath, *storeCompactBackupFlag)
+		return
+	}
+
+	if *storeCompactFlag {
+		runStoreCompaction(core.GetDBPath(), *storeCompactBackupFlag)
 		return
 	}
 
@@ -774,6 +783,20 @@ func main() {
 // brackets, e.g. [::1]:19333) and otherwise falls back to http://127.0.0.1:<defaultPort>.
 // Arguments with embedded credentials are ignored so a password typed into a URL is never
 // printed or sent.
+// runStoreCompaction compacts the stopped node's block store at dbPath and exits on failure.
+func runStoreCompaction(dbPath string, keepBackup bool) {
+	fmt.Printf("[*] Compacting block store at %s (node must be stopped)...\n", dbPath)
+	res, err := core.CompactStore(dbPath, keepBackup)
+	if err != nil {
+		fmt.Printf("[-] Store compaction failed, original left in place: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("[OK] Store compacted: %.1f MB -> %.1f MB\n", float64(res.SizeBefore)/(1<<20), float64(res.SizeAfter)/(1<<20))
+	if res.BackupPath != "" {
+		fmt.Printf("[*] Original kept at %s; delete it once the node starts cleanly\n", res.BackupPath)
+	}
+}
+
 func resolveDaemonURL(args []string, defaultPort string) string {
 	for _, arg := range args {
 		arg = strings.TrimSpace(arg)

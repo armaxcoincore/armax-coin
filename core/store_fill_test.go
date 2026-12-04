@@ -11,24 +11,10 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-func leafFill(st bolt.BucketStats) float64 {
-	if st.LeafAlloc == 0 {
-		return 0
-	}
-	return float64(st.LeafInuse) / float64(st.LeafAlloc)
-}
-
-// TestStoreAppendBuckets_PageFill appends blocks through SaveBlockToStore, one transaction per
-// block as a running node does, and checks the height-keyed buckets against bbolt's default split
-// point. Small records (chainwork) must fill leaf pages to at least 80 %. Block records of about
-// 1.7 KB fit only two per 4 KiB page, so they cannot reach that; they must instead clearly beat the
-// same records written with the default fill.
-func TestStoreAppendBuckets_PageFill(t *testing.T) {
-	dir := t.TempDir()
-	bc := &Blockchain{StoragePath: filepath.Join(dir, "blockchain.db"), cachedWork: big.NewInt(1)}
-	defer bc.Close()
-
-	const n = 600
+// appendSyntheticBlocks writes n linked coinbase-only blocks at heights 1..n through
+// SaveBlockToStore, one transaction per block. bc needs only StoragePath and cachedWork.
+func appendSyntheticBlocks(t *testing.T, bc *Blockchain, n int) []Block {
+	t.Helper()
 	blocks := make([]Block, 0, n)
 	prev := strings.Repeat("0", 64)
 	for h := 1; h <= n; h++ {
@@ -50,6 +36,27 @@ func TestStoreAppendBuckets_PageFill(t *testing.T) {
 		blocks = append(blocks, b)
 		prev = b.Hash
 	}
+	return blocks
+}
+
+func leafFill(st bolt.BucketStats) float64 {
+	if st.LeafAlloc == 0 {
+		return 0
+	}
+	return float64(st.LeafInuse) / float64(st.LeafAlloc)
+}
+
+// TestStoreAppendBuckets_PageFill appends blocks through SaveBlockToStore, one transaction per
+// block as a running node does, and checks the height-keyed buckets against bbolt's default split
+// point. Small records (chainwork) must fill leaf pages to at least 80 %. Block records of about
+// 1.7 KB fit only two per 4 KiB page, so they cannot reach that; they must instead clearly beat the
+// same records written with the default fill.
+func TestStoreAppendBuckets_PageFill(t *testing.T) {
+	dir := t.TempDir()
+	bc := &Blockchain{StoragePath: filepath.Join(dir, "blockchain.db"), cachedWork: big.NewInt(1)}
+	defer bc.Close()
+
+	blocks := appendSyntheticBlocks(t, bc, 600)
 
 	var blocksFill, chainworkFill float64
 	db, err := bc.getStoreDB()

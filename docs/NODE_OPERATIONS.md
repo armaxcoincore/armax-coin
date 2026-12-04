@@ -200,6 +200,20 @@ armcoind -network testnet -datadir /var/armax -store-rewrite compressed
 
 Back up the database first (Section 7). Measured on synthetic blocks, a block with one ML-DSA-65 transaction shrinks to about half; coinbase-only blocks are too small to compress.
 
+### Compacting the Block Store (v1.0.14)
+
+BoltDB never returns freed pages to the file system, so `blockchain.db` does not shrink after undo records are pruned or records are rewritten. `-store-compact` copies the store into a new, fully packed file. It writes `blockchain.db.compact.tmp`, syncs it, and checks that every bucket has the same number of records and that the tip height matches. Only then does it replace `blockchain.db` with an atomic rename. The original is kept as `blockchain.db.bak` unless `-store-compact-backup=false` is given. The command refuses to run while a node holds the database open. On any failure the original file is left in place.
+
+```bash
+sudo systemctl stop armcoind-testnet
+armcoind -network testnet -datadir /var/armax -store-compact
+sudo systemctl start armcoind-testnet
+# after the node has started cleanly and reached the expected tip:
+rm /var/armax/testnet/blockchain.db.bak
+```
+
+The compaction needs free disk space for a second copy of the store. `-store-rewrite plain|compressed` compacts the file automatically after rewriting the records.
+
 ## 8. Isolated Local Testnet Runs
 
 For local operational checks, use an explicit Testnet network ID, a fresh data directory, loopback-only RPC and P2P binds, and a separate log directory. `-noseeds` disables both configured and default seed peers, but keeps any peers passed explicitly with `-peers` (for example `-noseeds -peers 127.0.0.1:29435` for a two-node loopback setup):
