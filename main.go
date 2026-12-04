@@ -66,12 +66,18 @@ func main() {
 	storeRewriteFlag := flag.String("store-rewrite", "", "Offline: rewrite stored block records as 'plain' (v1.0.6-compatible downgrade) or 'compressed', then compact the file; stop the node first")
 	storeCompactFlag := flag.Bool("store-compact", false, "Offline: copy the block store into a new, fully packed file to reclaim free pages; stop the node first")
 	storeCompactBackupFlag := flag.Bool("store-compact-backup", true, "Keep the original block store as blockchain.db.bak after -store-compact or -store-rewrite")
-	storeCompressionFlag := flag.Bool("store-compression", false, "Compress newly written block/undo/snapshot records (v1.0.6 cannot read them; use -store-rewrite plain to downgrade)")
+	storeCompressionFlag := flag.Bool("store-compression", true, "Compress newly written block/undo/snapshot records; =false keeps them readable by v1.0.6 (use -store-rewrite plain to convert existing records)")
 	whitelistFlag := flag.String("whitelist", "", "Comma-separated list of IP addresses immune to P2P ban scores and rate limits")
 	flag.Parse()
 
-	if *storeCompressionFlag {
-		core.SetStoreCompression(true)
+	storeCompressionSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "store-compression" {
+			storeCompressionSet = true
+		}
+	})
+	if storeCompressionSet {
+		core.SetStoreCompression(*storeCompressionFlag)
 	}
 
 	// Resolve mining CLI flag aliases
@@ -524,8 +530,11 @@ func main() {
 		if cfg.NetworkID == "" {
 			cfg.NetworkID = activeNet.NetworkID
 		}
-		if cfg.StoreCompression {
-			core.SetStoreCompression(true)
+		// Precedence: an explicit -store-compression flag, then the config file, then the
+		// environment default applied by core at start-up.
+		cfg.ApplyStoreCompression()
+		if storeCompressionSet {
+			core.SetStoreCompression(*storeCompressionFlag)
 		}
 		if *dataDirFlag != "" {
 			cfg.DataDir = *dataDirFlag

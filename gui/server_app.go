@@ -484,9 +484,7 @@ func startEmbeddedNodeAsync(activeNet core.NetworkProfile, rpcPort, p2pPort, dat
 		if cfg.NetworkID == "" {
 			cfg.NetworkID = activeNet.NetworkID
 		}
-		if cfg.StoreCompression {
-			core.SetStoreCompression(true)
-		}
+		cfg.ApplyStoreCompression()
 		if dataDir != "" {
 			cfg.DataDir = dataDir
 		}

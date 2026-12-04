@@ -178,17 +178,17 @@ sudo systemctl start armcoind-testnet
 ```
 The node will automatically connect to seed nodes and rebuild the chain through initial block download (IBD).
 
-### Optional Store Compression and Downgrade (v1.0.7)
+### Store Compression and Downgrade (v1.0.7, on by default since v1.0.14)
 
 > [!CAUTION]
 > **STORAGE COMPATIBILITY & DOWNGRADE WARNING:**
-> BoltDB record compression is **disabled by default**. Compressed records created by v1.0.7 are **completely unreadable by v1.0.6**.
-> - Operators enabling record compression must understand that rolling back to v1.0.6 without converting records will cause database load failures.
+> Since v1.0.14, BoltDB record compression is **enabled by default**. Compressed records are **completely unreadable by v1.0.6 and earlier**.
+> - Rolling back to v1.0.6 or earlier without converting records will cause database load failures. v1.0.7 and later read both forms.
 > - **Always create a full database backup before running store conversion.**
 > - To safely downgrade a compressed database, stop the daemon completely and run:
 >   `./armcoind -network testnet -datadir <datadir> -store-rewrite plain`
 
-BoltDB block, undo and snapshot records can be stored compressed. It is **off by default**; enable it with `"store_compression": true` in the config file, `-store-compression`, or `ARMX_STORE_COMPRESSION=1`. Readers always accept both plain and compressed records, so toggling the setting is safe within v1.0.7. To convert a data directory, stop the node and run:
+BoltDB block, undo and snapshot records are stored compressed. Undo records and state snapshots use a stronger DEFLATE level than block records. A record is kept compressed only when that saves at least 10 %. Turn compression off for newly written records with `"store_compression": false` in the config file, `-store-compression=false`, or `ARMX_STORE_COMPRESSION=0`. An explicit flag overrides the config file, which overrides the environment. Readers always accept both plain and compressed records, so toggling the setting is safe on v1.0.7 and later. Existing records keep their form until they are rewritten. To convert a data directory, stop the node and run:
 
 ```bash
 # Convert to uncompressed format (v1.0.6-compatible)
@@ -198,7 +198,9 @@ armcoind -network testnet -datadir /var/armax -store-rewrite plain
 armcoind -network testnet -datadir /var/armax -store-rewrite compressed
 ```
 
-Back up the database first (Section 7). Measured on synthetic blocks, a block with one ML-DSA-65 transaction shrinks to about half; coinbase-only blocks are too small to compress.
+Back up the database first (Section 7). Measured on synthetic blocks, a block with one ML-DSA-65 transaction shrinks to about half; coinbase-only blocks are too small to compress. `-store-rewrite` compacts the file afterwards (see below).
+
+**Upgrading a node to v1.0.14:** take a backup, stop the node, run `-store-compact` (or `-store-rewrite compressed` to also compress the records written by older versions), start the node, and check that it reports the expected tip height. On first start v1.0.14 also removes undo records left outside the 1,440-block retention window and logs how many it removed. Run `-store-compact` afterwards to return that space to the file system.
 
 ### Compacting the Block Store (v1.0.14)
 

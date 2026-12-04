@@ -37,6 +37,9 @@ func fileSize(t *testing.T, path string) int64 {
 // TestCompactStore_PreservesRecordsAndTip checks that compaction keeps every record byte for byte,
 // keeps the tip height, shrinks a store with freed pages, and keeps the original as a backup.
 func TestCompactStore_PreservesRecordsAndTip(t *testing.T) {
+	// Plain records make a store large enough that half-empty pages are worth reclaiming.
+	defer SetStoreCompression(StoreCompressionEnabled())
+	SetStoreCompression(false)
 	path := writeSyntheticStore(t, t.TempDir(), 400)
 	before := dumpStoreFile(t, path)
 

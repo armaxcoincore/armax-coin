@@ -532,6 +532,10 @@ func TestAdversarialScenario6_BoltDBCorruptionAndTamperedBlockSnapshotFailClosed
 	}
 
 	// Part B: Tampered pre-snapshot block + matching tampered snapshot -> caught by REV-T2-01.
+	// The tamper below edits the raw JSON records, so this store is written uncompressed.
+	prevCompression := core.StoreCompressionEnabled()
+	core.SetStoreCompression(false)
+	t.Cleanup(func() { core.SetStoreCompression(prevCompression) })
 	dirB := t.TempDir()
 	t.Setenv("ARMX_DATA_DIR", dirB)
 	dbPathB := filepath.Join(dirB, "blockchain.db")

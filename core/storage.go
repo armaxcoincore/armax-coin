@@ -325,7 +325,7 @@ func (bc *Blockchain) saveToFileFrom(startHeight int) error {
 					if bc.undoHistory != nil {
 						if u, ok := bc.undoHistory[b.Index]; ok && u != nil {
 							if uData, err := json.Marshal(u); err == nil {
-								_ = bktU.Put(hBytes, encodeRecord(uData))
+								_ = bktU.Put(hBytes, encodeStateRecord(uData))
 							}
 						}
 					}
@@ -339,7 +339,7 @@ func (bc *Blockchain) saveToFileFrom(startHeight int) error {
 				if err != nil {
 					return fmt.Errorf("failed to marshal state snapshot: %w", err)
 				}
-				if err := bktS.Put(hBytes, encodeRecord(sData)); err != nil {
+				if err := bktS.Put(hBytes, encodeStateRecord(sData)); err != nil {
 					return err
 				}
 			} else if reorgStartHeight != -1 && b.Index >= reorgStartHeight && i != len(bc.Chain)-1 && bktS != nil {

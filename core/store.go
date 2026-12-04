@@ -403,7 +403,7 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 			if err != nil {
 				return fmt.Errorf("marshal undo record for block #%d: %w", b.Index, err)
 			}
-			if err := writeBucket(tx, bktUndo).Put(hBytes, encodeRecord(undoData)); err != nil {
+			if err := writeBucket(tx, bktUndo).Put(hBytes, encodeStateRecord(undoData)); err != nil {
 				return fmt.Errorf("persist undo record for block #%d: %w", b.Index, err)
 			}
 		}
@@ -414,7 +414,7 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 			if err != nil {
 				return fmt.Errorf("marshal state snapshot for block #%d: %w", b.Index, err)
 			}
-			if err := tx.Bucket(bktSnapshots).Put(hBytes, encodeRecord(sData)); err != nil {
+			if err := tx.Bucket(bktSnapshots).Put(hBytes, encodeStateRecord(sData)); err != nil {
 				return fmt.Errorf("persist state snapshot for block #%d: %w", b.Index, err)
 			}
 		}

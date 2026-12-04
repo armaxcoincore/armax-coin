@@ -37,8 +37,10 @@ func RewriteStoreRecords(path string, compress bool) (int, error) {
 					return fmt.Errorf("bucket %s key %x: %w", name, k, err)
 				}
 				enc := raw
-				if compress {
+				if compress && string(name) == string(bktBlocks) {
 					enc = encodeRecord(raw)
+				} else if compress {
+					enc = encodeStateRecord(raw)
 				}
 				if string(enc) != string(v) {
 					updates = append(updates, kv{append([]byte(nil), k...), append([]byte(nil), enc...)})
