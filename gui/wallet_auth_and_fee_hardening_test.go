@@ -141,10 +141,10 @@ func TestGUI_HandleSendRejectsImmatureOnlyBalance(t *testing.T) {
 	var txSubmitCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Network-ID", core.ActiveNetwork.NetworkID)
+		w.Header().Set("X-Network-ID", core.GetActiveNetwork().NetworkID)
 		switch r.URL.Path {
 		case "/stats":
-			_, _ = w.Write([]byte(`{"height":10,"blocks":11,"network_id":"` + core.ActiveNetwork.NetworkID + `"}`))
+			_, _ = w.Write([]byte(`{"height":10,"blocks":11,"network_id":"` + core.GetActiveNetwork().NetworkID + `"}`))
 		case "/balance":
 			_, _ = w.Write([]byte(`{"balance":6000000000,"confirmed_balance":0,"pending_balance":0,"immature_balance":6000000000,"spendable_balance":0,"next_nonce":1}`))
 		case "/tx/new":

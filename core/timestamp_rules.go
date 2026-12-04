@@ -32,14 +32,14 @@ func GetFutureTimestampLimitActivationHeight() int64 {
 		return *futureLimitHeightOverride
 	}
 	// Rehearsal hook: regtest only, so it can never alter testnet or mainnet consensus.
-	if ActiveNetwork.Name == "regtest" {
+	if activeNetwork.Name == "regtest" {
 		if v := os.Getenv("ARMX_FUTURE_LIMIT_HEIGHT"); v != "" {
 			if h, err := strconv.ParseInt(v, 10, 64); err == nil && h >= -1 && h <= math.MaxInt32 {
 				return h
 			}
 		}
 	}
-	return ActiveNetwork.FutureTimestampLimitActivationHeight
+	return activeNetwork.FutureTimestampLimitActivationHeight
 }
 
 // SetFutureTimestampLimitActivationHeight overrides the activation height (intended for tests).
@@ -60,7 +60,7 @@ func ResetFutureTimestampLimitActivationHeightOverride() {
 // ARMX_MINER_CLOCK_OFFSET_SECONDS skews it so rehearsals can produce forward-stamped blocks.
 func minerNowUnix() int64 {
 	now := time.Now().Unix()
-	if ActiveNetwork.Name == "regtest" {
+	if activeNetwork.Name == "regtest" {
 		if v := os.Getenv("ARMX_MINER_CLOCK_OFFSET_SECONDS"); v != "" {
 			if off, err := strconv.ParseInt(v, 10, 64); err == nil {
 				now += off
@@ -136,7 +136,7 @@ func GetTimestampRulesActivationHeight() int64 {
 	if timestampRulesHeightOverride != nil {
 		return *timestampRulesHeightOverride
 	}
-	return ActiveNetwork.TimestampRulesActivationHeight
+	return activeNetwork.TimestampRulesActivationHeight
 }
 
 // SetTimestampRulesActivationHeight overrides the activation height (intended for tests).

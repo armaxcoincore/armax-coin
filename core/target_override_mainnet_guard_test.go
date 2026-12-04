@@ -14,7 +14,7 @@ func TestF3_TargetOverrideHardGuard(t *testing.T) {
 	origNet := GetActiveNetwork()
 	defer func() {
 		netMu.Lock()
-		ActiveNetwork = origNet
+		activeNetwork = origNet
 		netMu.Unlock()
 	}()
 
@@ -28,9 +28,9 @@ func TestF3_TargetOverrideHardGuard(t *testing.T) {
 		t.Fatalf("Failed to set mainnet: %v", err)
 	}
 
-	// Deliberately mutate ActiveNetwork.Name to "ARMX-MAINNET-1" to simulate non-"mainnet" string
+	// Deliberately mutate activeNetwork.Name to "ARMX-MAINNET-1" to simulate non-"mainnet" string
 	netMu.Lock()
-	ActiveNetwork.Name = "ARMX-MAINNET-1"
+	activeNetwork.Name = "ARMX-MAINNET-1"
 	netMu.Unlock()
 
 	fakeOverride := big.NewInt(123456789)

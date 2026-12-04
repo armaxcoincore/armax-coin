@@ -16,7 +16,7 @@ func BenchmarkCleanMempoolLocked_5000Tx(b *testing.B) {
 	origNet := GetActiveNetwork()
 	defer func() {
 		netMu.Lock()
-		ActiveNetwork = origNet
+		activeNetwork = origNet
 		netMu.Unlock()
 	}()
 
@@ -89,7 +89,7 @@ func TestF6_BenchmarkReport(t *testing.T) {
 	origNet := GetActiveNetwork()
 	defer func() {
 		netMu.Lock()
-		ActiveNetwork = origNet
+		activeNetwork = origNet
 		netMu.Unlock()
 	}()
 

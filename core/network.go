@@ -220,7 +220,7 @@ const MainnetLaunched = false
 
 var (
 	netMu                                    sync.RWMutex
-	ActiveNetwork                            = TestnetProfile // [L4-1] Testnet is default network profile
+	activeNetwork                            = TestnetProfile // [L4-1] Testnet is default network profile; read it with GetActiveNetwork, change it with SetNetwork
 	networkInitialized                       bool
 	allowNetworkResetHook                    func() bool
 	allowMainnetInTestsHook                  func() bool
@@ -272,7 +272,7 @@ func IsLocalMainnet() bool {
 func NetworkID() string {
 	netMu.RLock()
 	hook := networkIDOverrideHook
-	defaultNetID := ActiveNetwork.NetworkID
+	defaultNetID := activeNetwork.NetworkID
 	netMu.RUnlock()
 
 	if hook != nil {
@@ -311,18 +311,18 @@ func SetNetworkIDOverrideForTesting(fn func() string) func() {
 func GetArmaxHashActivationHeight() int64 {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	if armaxHashActivationHeightOverride != nil && !ActiveNetwork.IsMainnet {
+	if armaxHashActivationHeightOverride != nil && !activeNetwork.IsMainnet {
 		return *armaxHashActivationHeightOverride
 	}
 	// Rehearsal hook: strictly regtest only to protect production consensus [HIGH-02]
-	if ActiveNetwork.Name == "regtest" {
+	if activeNetwork.Name == "regtest" {
 		if val := os.Getenv("ARMX_ARMAXHASH_HEIGHT"); val != "" {
 			if h, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil && h >= -1 && h <= math.MaxInt32 {
 				return h
 			}
 		}
 	}
-	return ActiveNetwork.ArmaxHashActivationHeight
+	return activeNetwork.ArmaxHashActivationHeight
 }
 
 // SetArmaxHashActivationHeight dynamically sets or overrides the ArmaxHash activation height.
@@ -363,14 +363,14 @@ func GetArmaxHashV2ActivationHeight() int64 {
 		return *armaxHashV2ActivationHeightOverride
 	}
 	// Rehearsal hook: strictly regtest only to protect production consensus [HIGH-02]
-	if ActiveNetwork.Name == "regtest" {
+	if activeNetwork.Name == "regtest" {
 		if val := os.Getenv("ARMX_ARMAXHASH_V2_HEIGHT"); val != "" {
 			if h, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil && h >= -1 && h <= math.MaxInt32 {
 				return h
 			}
 		}
 	}
-	return ActiveNetwork.ArmaxHashV2ActivationHeight
+	return activeNetwork.ArmaxHashV2ActivationHeight
 }
 
 // SetArmaxHashV2ActivationHeight dynamically sets or overrides the ArmaxHash v2 activation height.
@@ -451,14 +451,14 @@ func GetAntiStallActivationHeight() int64 {
 		return *antiStallActivationHeightOverride
 	}
 	// Rehearsal hook: strictly regtest only to protect production consensus
-	if ActiveNetwork.Name == "regtest" {
+	if activeNetwork.Name == "regtest" {
 		if val := os.Getenv("ARMX_ANTI_STALL_HEIGHT"); val != "" {
 			if h, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil && h >= -1 && h <= math.MaxInt32 {
 				return h
 			}
 		}
 	}
-	return ActiveNetwork.AntiStallActivationHeight
+	return activeNetwork.AntiStallActivationHeight
 }
 
 // SetAntiStallActivationHeight dynamically overrides the anti-stall activation height (intended for tests).
@@ -479,7 +479,7 @@ func ResetAntiStallActivationHeightOverride() {
 // the anti-stall emergency rules. Mainnet is strictly guarded and permanently returns false.
 func IsAntiStallActive(blockIndex int) bool {
 	netMu.RLock()
-	isMain := ActiveNetwork.IsMainnet
+	isMain := activeNetwork.IsMainnet
 	netMu.RUnlock()
 	if isMain {
 		return false
@@ -503,14 +503,14 @@ func GetASERTActivationHeight() int64 {
 		return *asertActivationHeightOverride
 	}
 	// Rehearsal hook: strictly regtest only to protect production consensus
-	if ActiveNetwork.Name == "regtest" {
+	if activeNetwork.Name == "regtest" {
 		if val := os.Getenv("ARMX_ASERT_HEIGHT"); val != "" {
 			if h, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil && h >= -1 && h <= math.MaxInt32 {
 				return h
 			}
 		}
 	}
-	return ActiveNetwork.ASERTActivationHeight
+	return activeNetwork.ASERTActivationHeight
 }
 
 // SetASERTActivationHeight dynamically overrides the ASERT activation height (intended for tests).
@@ -531,8 +531,8 @@ func ResetASERTActivationHeightOverride() {
 // Mainnet is strictly guarded until official consensus activation (ASERTActivationHeight >= 0).
 func IsASERTActive(blockIndex int) bool {
 	netMu.RLock()
-	isMain := ActiveNetwork.IsMainnet
-	mainAct := ActiveNetwork.ASERTActivationHeight
+	isMain := activeNetwork.IsMainnet
+	mainAct := activeNetwork.ASERTActivationHeight
 	over := asertActivationHeightOverride
 	netMu.RUnlock()
 	if isMain && mainAct < 0 && over == nil {
@@ -553,14 +553,14 @@ func GetBlockBinarySizeActivationHeight() int64 {
 	if blockBinarySizeActivationHeightOverride != nil {
 		return *blockBinarySizeActivationHeightOverride
 	}
-	if ActiveNetwork.Name == "regtest" {
+	if activeNetwork.Name == "regtest" {
 		if val := os.Getenv("ARMX_BINARY_SIZE_HEIGHT"); val != "" {
 			if h, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil && h >= -1 && h <= math.MaxInt32 {
 				return h
 			}
 		}
 	}
-	return ActiveNetwork.BlockBinarySizeActivationHeight
+	return activeNetwork.BlockBinarySizeActivationHeight
 }
 
 // SetBlockBinarySizeActivationHeight dynamically overrides the binary block size activation height (for tests).
@@ -595,14 +595,14 @@ func GetMempoolBinaryFeeActivationHeight() int64 {
 	if mempoolBinaryFeeActivationHeightOverride != nil {
 		return *mempoolBinaryFeeActivationHeightOverride
 	}
-	if ActiveNetwork.Name == "regtest" {
+	if activeNetwork.Name == "regtest" {
 		if val := os.Getenv("ARMX_MEMPOOL_BINARY_FEE_HEIGHT"); val != "" {
 			if h, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil && h >= -1 && h <= math.MaxInt32 {
 				return h
 			}
 		}
 	}
-	return ActiveNetwork.MempoolBinaryFeeActivationHeight
+	return activeNetwork.MempoolBinaryFeeActivationHeight
 }
 
 // SetMempoolBinaryFeeActivationHeight dynamically overrides the binary mempool fee activation height (for tests).
@@ -645,7 +645,7 @@ func SetNetwork(name string) error {
 
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "testnet", "armx-testnet-1", "":
-		ActiveNetwork = TestnetProfile
+		activeNetwork = TestnetProfile
 	case "mainnet", "armx-mainnet-1":
 		if !MainnetLaunched {
 			allowTest := false
@@ -661,11 +661,11 @@ func SetNetwork(name string) error {
 		if IsLocalMainnet() {
 			prof.DefaultSeeds = []string{}
 		}
-		ActiveNetwork = prof
+		activeNetwork = prof
 	case "soak", "armx-soak-1", "test":
-		ActiveNetwork = SoakProfile
+		activeNetwork = SoakProfile
 	case "regtest", "armx-regtest-1":
-		ActiveNetwork = RegtestProfile
+		activeNetwork = RegtestProfile
 	default:
 		return fmt.Errorf("unknown network profile: %s (supported: testnet, mainnet, regtest, soak)", name)
 	}
@@ -677,16 +677,16 @@ func SetNetwork(name string) error {
 func GetActiveNetwork() NetworkProfile {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	prof := ActiveNetwork
+	prof := activeNetwork
 	if prof.Name == "mainnet" && IsLocalMainnet() {
 		prof.DefaultSeeds = []string{}
-	} else if len(ActiveNetwork.DefaultSeeds) > 0 {
-		prof.DefaultSeeds = make([]string, len(ActiveNetwork.DefaultSeeds))
-		copy(prof.DefaultSeeds, ActiveNetwork.DefaultSeeds)
+	} else if len(activeNetwork.DefaultSeeds) > 0 {
+		prof.DefaultSeeds = make([]string, len(activeNetwork.DefaultSeeds))
+		copy(prof.DefaultSeeds, activeNetwork.DefaultSeeds)
 	}
-	if len(ActiveNetwork.Checkpoints) > 0 {
-		prof.Checkpoints = make(map[int]string, len(ActiveNetwork.Checkpoints))
-		for k, v := range ActiveNetwork.Checkpoints {
+	if len(activeNetwork.Checkpoints) > 0 {
+		prof.Checkpoints = make(map[int]string, len(activeNetwork.Checkpoints))
+		for k, v := range activeNetwork.Checkpoints {
 			prof.Checkpoints[k] = v
 		}
 	}
