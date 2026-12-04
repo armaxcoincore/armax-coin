@@ -420,6 +420,12 @@ func dialEncryptedWithFallbackForNetwork(netID string, addr string, timeout time
 		isMainnet = true
 	}
 
+	// Mainnet inbound sessions require a client certificate, so dial paths that run without a
+	// PeerServer (QueryP2P, SendP2PMessage fallbacks) present the node identity when one exists.
+	if clientIdentity == nil && isMainnet {
+		clientIdentity = nodeClientIdentity()
+	}
+
 	var targets []string
 	var tlsConf *tls.Config
 	if clientTLSConf != nil {
