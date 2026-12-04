@@ -39,14 +39,17 @@ var (
 
 // GetTreasurySplitEndHeight returns the last height of the treasury split on the active network.
 // On Regtest, ARMX_TREASURY_SPLIT_END_HEIGHT enables a short local window.
-func GetTreasurySplitEndHeight() int64 {
+func GetTreasurySplitEndHeight() int64 { return treasurySplitEndHeightFor(GetActiveNetwork()) }
+
+// treasurySplitEndHeightFor is GetTreasurySplitEndHeight for an explicit profile. Test overrides
+// apply to every profile.
+func treasurySplitEndHeightFor(prof NetworkProfile) int64 {
 	treasuryOverrideMu.RLock()
 	override := treasurySplitEndHeightOverride
 	treasuryOverrideMu.RUnlock()
 	if override != nil {
 		return *override
 	}
-	prof := GetActiveNetwork()
 	if prof.Name == "regtest" {
 		if val := os.Getenv("ARMX_TREASURY_SPLIT_END_HEIGHT"); val != "" {
 			if h, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil && h >= -1 && h <= math.MaxInt32 {
@@ -58,14 +61,18 @@ func GetTreasurySplitEndHeight() int64 {
 }
 
 // GetTreasuryAddress returns the treasury coinbase recipient on the active network.
-func GetTreasuryAddress() string {
+func GetTreasuryAddress() string { return treasuryAddressFor(GetActiveNetwork()) }
+
+// treasuryAddressFor is GetTreasuryAddress for an explicit profile. Test overrides apply to every
+// profile.
+func treasuryAddressFor(prof NetworkProfile) string {
 	treasuryOverrideMu.RLock()
 	override := treasuryAddressOverride
 	treasuryOverrideMu.RUnlock()
 	if override != nil {
 		return *override
 	}
-	return GetActiveNetwork().TreasuryAddress
+	return prof.TreasuryAddress
 }
 
 // SetTreasurySplitEndHeight overrides the treasury split end height (for tests).
@@ -130,8 +137,9 @@ func isTreasuryCoinbaseShape(tx *Transaction) bool {
 	return tx != nil && tx.Sender == "SYSTEM" && tx.Signature == TreasuryRewardSignature
 }
 
-// validateTreasuryCoinbase checks tx[1] of a block at height against the split rules.
-func validateTreasuryCoinbase(tx *Transaction, height int, allowedBlockReward int64, validAddress func(string) bool) error {
+// validateTreasuryCoinbase checks tx[1] of a block at height against the split rules, with the
+// chain's address validator and treasury address.
+func validateTreasuryCoinbase(tx *Transaction, height int, allowedBlockReward int64, validAddress func(string) bool, treasuryAddress string) error {
 	switch {
 	case tx.Sender != "SYSTEM":
 		return fmt.Errorf("block #%d tx #1 treasury coinbase sender must be exact 'SYSTEM', got '%s'", height, tx.Sender)
@@ -151,7 +159,7 @@ func validateTreasuryCoinbase(tx *Transaction, height int, allowedBlockReward in
 		return fmt.Errorf("block #%d tx #1 treasury coinbase must not carry HTLC/extended fields", height)
 	case tx.Amount != TreasuryShare(allowedBlockReward):
 		return fmt.Errorf("block #%d tx #1 treasury coinbase amount must be exactly %d, got %d", height, TreasuryShare(allowedBlockReward), tx.Amount)
-	case !validAddress(tx.Recipient) || !MatchAddress(tx.Recipient, GetTreasuryAddress()):
+	case !validAddress(tx.Recipient) || !MatchAddress(tx.Recipient, treasuryAddress):
 		return fmt.Errorf("block #%d tx #1 treasury coinbase recipient must be the treasury address", height)
 	}
 	return nil

@@ -720,24 +720,41 @@ func (tx *Transaction) Verify() bool {
 
 // ValidateBasic performs structural and consensus bounds validation on the transaction [Phase 6]
 func (tx *Transaction) ValidateBasic() error {
-	return tx.validateBasic()
+	return tx.validateBasic(rulesForNetwork(""))
 }
 
 // VerifyWithError validates the transaction and returns a descriptive error upon failure [L1-2, T5]
 func (tx *Transaction) VerifyWithError() error {
-	if err := tx.validateBasic(); err != nil {
+	return tx.verifyWithRules(rulesForNetwork(""))
+}
+
+// VerifyForNetwork is VerifyWithError for a transaction of the chain of network netID, which may
+// differ from the active network (for example when IsChainValid replays another network's chain).
+func (tx *Transaction) VerifyForNetwork(netID string) error {
+	return tx.verifyWithRules(rulesForNetwork(netID))
+}
+
+// verifyWithRules validates tx under r. The cached signature result is only used and recorded for
+// the active network, because it does not say which network the signature was checked for.
+func (tx *Transaction) verifyWithRules(r chainRules) error {
+	if err := tx.validateBasic(r); err != nil {
 		return err
 	}
 
-	if tx.IsSignatureVerified() {
+	if r.isActive() && tx.IsSignatureVerified() {
 		return nil
+	}
+	markVerified := func() {
+		if r.isActive() {
+			tx.MarkSignatureVerified()
+		}
 	}
 
 	if tx.SigAlg == SigAlgMultisigMLDSA65 {
-		if err := tx.verifyMultisigSignatures(); err != nil {
+		if err := tx.verifyMultisigSignatures(r); err != nil {
 			return err
 		}
-		tx.MarkSignatureVerified()
+		markVerified()
 		return nil
 	}
 
@@ -750,14 +767,14 @@ func (tx *Transaction) VerifyWithError() error {
 		return errors.New("failed to decode signature hex bytes")
 	}
 
-	if !pqsig.Verify(pubKeyBytes, tx.Hash(), sigBytes) {
+	if !pqsig.Verify(pubKeyBytes, tx.HashForNetwork(r.hashNetworkID()), sigBytes) {
 		return errors.New("signature verification failed (invalid signature for network/message)")
 	}
-	tx.MarkSignatureVerified()
+	markVerified()
 	return nil
 }
 
-func (tx *Transaction) validateBasic() error {
+func (tx *Transaction) validateBasic(r chainRules) error {
 	// [C-29] Whitelist only standard transaction types for consensus
 	if tx.Type != "" && tx.Type != TxTypeStandard {
 		return fmt.Errorf("invalid transaction type: %s", tx.Type)
@@ -820,29 +837,29 @@ func (tx *Transaction) validateBasic() error {
 	}
 
 	// Recipient address must be valid: Bech32, Base58Check, or legacy 40 hex characters
-	if !ValidateAddress(tx.Recipient) {
+	if !r.validAddress(tx.Recipient) {
 		return fmt.Errorf("invalid recipient address: %s", tx.Recipient)
 	}
-	if !ValidateAddress(tx.Sender) {
+	if !r.validAddress(tx.Sender) {
 		return fmt.Errorf("invalid sender address: %s", tx.Sender)
 	}
 
 	// [C-19] Disallow self-transfer (Sender == Recipient canonical hex)
-	senderHex, errSender := AddressToHex(tx.Sender)
-	recipHex, errRecip := AddressToHex(tx.Recipient)
+	senderHex, errSender := r.addressToHex(tx.Sender)
+	recipHex, errRecip := r.addressToHex(tx.Recipient)
 	if errSender != nil || errRecip != nil || strings.EqualFold(senderHex, recipHex) {
 		return errors.New("self-transfers are disallowed (sender equals recipient)")
 	}
 
 	// [P2-2] SigAlg validation: ML-DSA-65 (0x01), or ML-DSA-65 multisig (0x02) where enabled
 	if tx.SigAlg == SigAlgMultisigMLDSA65 {
-		return tx.validateMultisigBasic()
+		return tx.validateMultisigBasic(r)
 	}
 	if tx.SigAlg != pqsig.SigAlgMLDSA65 {
 		return fmt.Errorf("unsupported signature algorithm: 0x%02x (expected ML-DSA-65 0x01)", tx.SigAlg)
 	}
 
-	strictLower := GetActiveNetwork().IsMainnet
+	strictLower := r.prof.IsMainnet
 
 	// 1. Verify SenderPub is exactly 2 * PublicKeySize hex chars (1,952 bytes = 3,904 hex chars)
 	if len(tx.SenderPub) != 2*pqsig.PublicKeySize || !isHex(tx.SenderPub) || (strictLower && !isLowerHex(tx.SenderPub)) {
@@ -853,7 +870,7 @@ func (tx *Transaction) validateBasic() error {
 		return errors.New("failed to decode sender public key hex bytes")
 	}
 
-	derivedBech32Address, err := PubToAddress(tx.SigAlg, pubKeyBytes)
+	derivedBech32Address, err := r.pubToAddress(tx.SigAlg, pubKeyBytes)
 	if err != nil || !MatchAddress(tx.Sender, derivedBech32Address) {
 		return fmt.Errorf("sender address %s does not match derived public key address %s", tx.Sender, derivedBech32Address)
 	}
