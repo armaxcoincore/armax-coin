@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	cryptoRand "crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"flag"
@@ -20,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/armaxcoincore/armax-coin/armaxhash"
+	"github.com/armaxcoincore/armax-coin/internal/powjob"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -1030,7 +1029,7 @@ func (bc *Blockchain) MineBlockContext(ctx context.Context, minerAddress string,
 	const (
 		mineBatchFast   int64 = 8192
 		mineBatchArgon2 int64 = 16
-		workerNonceSpan int64 = 1 << 36
+		workerNonceSpan       = powjob.WorkerNonceSpan
 	)
 
 	type miningWorkerSlot struct {
@@ -1134,8 +1133,8 @@ func (bc *Blockchain) MineBlockContext(ctx context.Context, minerAddress string,
 			}
 		}
 
-		pfx := []byte(fmt.Sprintf("%d:%d:%s:%s:%s:", newBlock.Index, ts, newBlock.PrevHash, newBlock.MerkleRoot, newBlock.Miner))
-		sfx := []byte(":" + tgtHex)
+		pfx := powjob.HeaderPrefix(newBlock.Index, ts, newBlock.PrevHash, newBlock.MerkleRoot, newBlock.Miner)
+		sfx := powjob.HeaderSuffix(tgtHex)
 
 		return &MiningJob{
 			JobVersion:     ver,
@@ -1171,59 +1170,32 @@ func (bc *Blockchain) MineBlockContext(ctx context.Context, minerAddress string,
 			b.Target = localJob.TargetHex
 			b.Difficulty = TargetToDifficulty(localJob.ExpectedTarget)
 
-			prefixBytes := make([]byte, len(localJob.PrefixBytes))
-			copy(prefixBytes, localJob.PrefixBytes)
-			suffixBytes := localJob.SuffixBytes
 			targetBytes := localJob.TargetBytes
 
-			useArmaxHashV2 := IsArmaxHashV2Active(b.Index)
-			useArmaxHash := IsArmaxHashActive(b.Index)
+			powMode := powjob.ModeForActivation(IsArmaxHashV2Active(b.Index), IsArmaxHashActive(b.Index))
 			netID := NetworkID()
 			batchLimit := mineBatchFast
-			if !useArmaxHashV2 && useArmaxHash {
+			if powMode == powjob.ArmaxHashV1 {
 				batchLimit = mineBatchArgon2
 			}
 
-			var v2Hasher armaxhash.V2JobHasher
-			var buf []byte
-			if useArmaxHashV2 {
-				var err error
-				v2Hasher, err = armaxhash.NewV2JobHasher(netID, prefixBytes, suffixBytes)
-				if err != nil {
-					recordError(fmt.Errorf("mining hash computation failed: %w", err))
-					return
-				}
-			} else {
-				buf = make([]byte, 0, len(prefixBytes)+32+len(suffixBytes))
+			hasher, err := powjob.NewHasher(netID, powMode, localJob.PrefixBytes, localJob.SuffixBytes)
+			if err != nil {
+				recordError(fmt.Errorf("mining hash computation failed: %w", err))
+				return
 			}
 
 			var localBatch int64
 
 			for {
-				if !useArmaxHashV2 && useArmaxHash && stopState.stopped.Load() {
+				if powMode == powjob.ArmaxHashV1 && stopState.stopped.Load() {
 					return
 				}
 
-				var hashBytes [32]byte
-				if useArmaxHashV2 {
-					hashBytes = v2Hasher.HashNonce(b.Nonce)
-				} else {
-					buf = buf[:0]
-					buf = append(buf, prefixBytes...)
-					buf = strconv.AppendInt(buf, b.Nonce, 10)
-					buf = append(buf, suffixBytes...)
-
-					if useArmaxHash {
-						digest, err := armaxhash.Hash(buf, netID)
-						if err != nil {
-							recordError(fmt.Errorf("mining hash computation failed: %w", err))
-							return
-						}
-						hashBytes = digest
-					} else {
-						h1 := sha256.Sum256(buf)
-						hashBytes = sha256.Sum256(h1[:])
-					}
+				hashBytes, err := hasher.HashNonce(b.Nonce)
+				if err != nil {
+					recordError(fmt.Errorf("mining hash computation failed: %w", err))
+					return
 				}
 				localBatch++
 
@@ -1255,7 +1227,7 @@ func (bc *Blockchain) MineBlockContext(ctx context.Context, minerAddress string,
 
 				b.Nonce++
 
-				if (useArmaxHashV2 || !useArmaxHash) && localBatch&255 == 0 && stopState.stopped.Load() {
+				if powMode != powjob.ArmaxHashV1 && localBatch&255 == 0 && stopState.stopped.Load() {
 					return
 				}
 
@@ -1291,26 +1263,17 @@ func (bc *Blockchain) MineBlockContext(ctx context.Context, minerAddress string,
 						b.Timestamp = localJob.MinTimestamp
 						b.Target = localJob.TargetHex
 						b.Difficulty = TargetToDifficulty(localJob.ExpectedTarget)
-						prefixBytes = make([]byte, len(localJob.PrefixBytes))
-						copy(prefixBytes, localJob.PrefixBytes)
-						suffixBytes = localJob.SuffixBytes
 						targetBytes = localJob.TargetBytes
-						if useArmaxHashV2 {
-							var err error
-							v2Hasher, err = armaxhash.NewV2JobHasher(netID, prefixBytes, suffixBytes)
-							if err != nil {
-								recordError(fmt.Errorf("mining hash computation failed: %w", err))
-								return
-							}
+						hasher, err = powjob.NewHasher(netID, powMode, localJob.PrefixBytes, localJob.SuffixBytes)
+						if err != nil {
+							recordError(fmt.Errorf("mining hash computation failed: %w", err))
+							return
 						}
 					} else if !IsASERTActive(prevBlock.Index+1) && curTime > b.Timestamp {
 						b.Timestamp = curTime
-						prefixBytes = []byte(fmt.Sprintf("%d:%d:%s:%s:%s:", b.Index, b.Timestamp, b.PrevHash, b.MerkleRoot, b.Miner))
-						if useArmaxHashV2 {
-							if err := v2Hasher.UpdatePrefix(prefixBytes); err != nil {
-								recordError(fmt.Errorf("mining hash computation failed: %w", err))
-								return
-							}
+						if err := hasher.UpdatePrefix(powjob.HeaderPrefix(b.Index, b.Timestamp, b.PrevHash, b.MerkleRoot, b.Miner)); err != nil {
+							recordError(fmt.Errorf("mining hash computation failed: %w", err))
+							return
 						}
 					}
 				}

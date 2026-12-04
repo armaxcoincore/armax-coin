@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	cryptoRand "crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
@@ -31,6 +30,7 @@ import (
 
 	"github.com/armaxcoincore/armax-coin/armaxhash"
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/powjob"
 	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/node"
 	"github.com/armaxcoincore/armax-coin/wallet"
@@ -770,23 +770,14 @@ func main() {
 					batchLimit = 1
 				}
 
-				prefixBytes := buildHeaderPrefixBytes(&b)
-				suffixBytes := buildHeaderSuffixBytes(&b)
-				var v2Hasher armaxhash.V2JobHasher
-				var buf []byte
-				if powMode == powModeArmaxHashV2 {
-					var hErr error
-					v2Hasher, hErr = armaxhash.NewV2JobHasher(netID, prefixBytes, suffixBytes)
-					if hErr != nil {
-						logErrOnce.Do(func() {
-							fmt.Printf("[%s] [!] Hash init error on block #%d: %v\n",
-								time.Now().Format("15:04:05"), b.Index, hErr)
-						})
-						cancelRound()
-						return
-					}
-				} else {
-					buf = make([]byte, 0, len(prefixBytes)+32+len(suffixBytes))
+				hasher, hErr := powjob.NewHasher(netID, powMode, buildHeaderPrefixBytes(&b), buildHeaderSuffixBytes(&b))
+				if hErr != nil {
+					logErrOnce.Do(func() {
+						fmt.Printf("[%s] [!] Hash init error on block #%d: %v\n",
+							time.Now().Format("15:04:05"), b.Index, hErr)
+					})
+					cancelRound()
+					return
 				}
 
 				for {
@@ -809,29 +800,19 @@ func main() {
 							}
 							if !core.IsASERTActive(b.Index) {
 								b.Timestamp = curTime
-								prefixBytes = buildHeaderPrefixBytes(&b)
-								if powMode == powModeArmaxHashV2 {
-									_ = v2Hasher.UpdatePrefix(prefixBytes)
-								}
+								_ = hasher.UpdatePrefix(buildHeaderPrefixBytes(&b))
 							}
 						}
 					}
 
-					var hashBytes [32]byte
-					if powMode == powModeArmaxHashV2 {
-						hashBytes = v2Hasher.HashNonce(b.Nonce)
-					} else {
-						buf = appendCanonicalHeaderBytes(buf, prefixBytes, b.Nonce, suffixBytes)
-						var err error
-						hashBytes, err = computeHeaderDigestBytes(buf, netID, powMode)
-						if err != nil {
-							logErrOnce.Do(func() {
-								fmt.Printf("[%s] [!] Hash computation error on block #%d: %v (aborting round to prevent spinning)\n",
-									time.Now().Format("15:04:05"), b.Index, err)
-							})
-							cancelRound()
-							return
-						}
+					hashBytes, err := hasher.HashNonce(b.Nonce)
+					if err != nil {
+						logErrOnce.Do(func() {
+							fmt.Printf("[%s] [!] Hash computation error on block #%d: %v (aborting round to prevent spinning)\n",
+								time.Now().Format("15:04:05"), b.Index, err)
+						})
+						cancelRound()
+						return
 					}
 					localBatch++
 					if targetValid && hashBytesMeetTarget32(&hashBytes, &targetBytes) {
@@ -1553,72 +1534,49 @@ func parseStratumNotify(params []interface{}) (*StratumJob, error) {
 	}, nil
 }
 
-type minerPoWMode uint8
+// minerPoWMode is the shared proof-of-work mode; the aliases keep the miner's existing names.
+type minerPoWMode = powjob.Mode
 
 const (
-	powModeSha256d minerPoWMode = iota
-	powModeArmaxHashV1
-	powModeArmaxHashV2
+	powModeSha256d     = powjob.SHA256d
+	powModeArmaxHashV1 = powjob.ArmaxHashV1
+	powModeArmaxHashV2 = powjob.ArmaxHashV2
 )
 
 // resolveMinerPoWMode determines the active PoW hash mode from an explicit Stratum/template
 // algorithm identifier or, when empty/default, from consensus block height rules.
 func resolveMinerPoWMode(blockIndex int, powAlgo string) minerPoWMode {
-	switch strings.ToLower(strings.TrimSpace(powAlgo)) {
-	case "armaxhash-v2":
-		return powModeArmaxHashV2
-	case "armaxhash":
-		return powModeArmaxHashV1
-	case "sha256d":
-		return powModeSha256d
-	default:
-		if core.IsArmaxHashV2Active(blockIndex) {
-			return powModeArmaxHashV2
-		}
-		if core.IsArmaxHashActive(blockIndex) {
-			return powModeArmaxHashV1
-		}
-		return powModeSha256d
+	if mode, ok := powjob.ParseAlgo(powAlgo); ok {
+		return mode
 	}
+	return powjob.ModeForActivation(core.IsArmaxHashV2Active(blockIndex), core.IsArmaxHashActive(blockIndex))
 }
 
 // buildHeaderPrefixBytes constructs the immutable pre-nonce slice ("Index:Timestamp:PrevHash:MerkleRoot:Miner:")
-// matching core.Block.HeaderBytes() and core/blockchain.go MineWithContext.
+// matching core.Block.HeaderBytes() and core.MineBlockContext.
 func buildHeaderPrefixBytes(b *core.Block) []byte {
-	return []byte(fmt.Sprintf("%d:%d:%s:%s:%s:", b.Index, b.Timestamp, b.PrevHash, b.MerkleRoot, b.Miner))
+	return powjob.HeaderPrefix(b.Index, b.Timestamp, b.PrevHash, b.MerkleRoot, b.Miner)
 }
 
 // buildHeaderSuffixBytes constructs the immutable post-nonce slice (":Target")
-// matching core.Block.HeaderBytes() and core/blockchain.go MineWithContext.
+// matching core.Block.HeaderBytes() and core.MineBlockContext.
 func buildHeaderSuffixBytes(b *core.Block) []byte {
 	targetStr := b.Target
 	if targetStr == "" {
 		targetStr = fmt.Sprintf("%064x", core.DifficultyToTarget(b.Difficulty))
 	}
-	return []byte(":" + targetStr)
+	return powjob.HeaderSuffix(targetStr)
 }
 
 // appendCanonicalHeaderBytes assembles the exact canonical serialized block header into dst[:0]
 // without heap allocations or fmt.Sprintf overhead.
 func appendCanonicalHeaderBytes(dst, prefixBytes []byte, nonce int64, suffixBytes []byte) []byte {
-	dst = dst[:0]
-	dst = append(dst, prefixBytes...)
-	dst = strconv.AppendInt(dst, nonce, 10)
-	dst = append(dst, suffixBytes...)
-	return dst
+	return powjob.AppendHeader(dst, prefixBytes, nonce, suffixBytes)
 }
 
 // computeHeaderDigestBytes evaluates the raw 32-byte PoW digest without hex-encoding overhead.
 func computeHeaderDigestBytes(header []byte, netID string, mode minerPoWMode) ([32]byte, error) {
-	switch mode {
-	case powModeArmaxHashV2:
-		return armaxhash.HashV2(header, netID)
-	case powModeArmaxHashV1:
-		return armaxhash.Hash(header, netID)
-	default:
-		h1 := sha256.Sum256(header)
-		return sha256.Sum256(h1[:]), nil
-	}
+	return powjob.Digest(header, netID, mode)
 }
 
 // bigIntToTargetBytes32 converts a *big.Int target ceiling into a big-endian [32]byte array
@@ -2013,18 +1971,9 @@ func runStratumMiningSession(stopChan <-chan os.Signal, poolHostPort, minerAddre
 				var localBatch int64
 				var lastSubmit time.Time
 
-				prefixBytes := buildHeaderPrefixBytes(&b)
-				suffixBytes := buildHeaderSuffixBytes(&b)
-				var v2Hasher armaxhash.V2JobHasher
-				var buf []byte
-				if powMode == powModeArmaxHashV2 {
-					var hErr error
-					v2Hasher, hErr = armaxhash.NewV2JobHasher(netID, prefixBytes, suffixBytes)
-					if hErr != nil {
-						return
-					}
-				} else {
-					buf = make([]byte, 0, len(prefixBytes)+32+len(suffixBytes))
+				hasher, hErr := powjob.NewHasher(netID, powMode, buildHeaderPrefixBytes(&b), buildHeaderSuffixBytes(&b))
+				if hErr != nil {
+					return
 				}
 
 				snap := targetSnapshot.Load()
@@ -2043,16 +1992,9 @@ func runStratumMiningSession(stopChan <-chan os.Signal, poolHostPort, minerAddre
 						localTargetValid = snap.valid
 					}
 
-					var hashBytes [32]byte
-					if powMode == powModeArmaxHashV2 {
-						hashBytes = v2Hasher.HashNonce(b.Nonce)
-					} else {
-						buf = appendCanonicalHeaderBytes(buf, prefixBytes, b.Nonce, suffixBytes)
-						var err error
-						hashBytes, err = computeHeaderDigestBytes(buf, netID, powMode)
-						if err != nil {
-							return
-						}
+					hashBytes, err := hasher.HashNonce(b.Nonce)
+					if err != nil {
+						return
 					}
 					localBatch++
 
