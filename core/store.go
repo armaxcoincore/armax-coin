@@ -205,7 +205,7 @@ func pruneUndoBelow(tx *bolt.Tx, tip int, limit int) (int, error) {
 	removed := 0
 	// Keys are big-endian heights, so the cursor walks them in height order. Restart from First
 	// after each delete: a bbolt cursor may skip the next key once the current one is deleted.
-	for k, _ := c.First(); k != nil && len(k) == 8 && bytesToUint64(k) <= cutoff; k, _ = c.First() {
+	for k, _ := c.First(); len(k) == 8 && bytesToUint64(k) <= cutoff; k, _ = c.First() {
 		if limit > 0 && removed >= limit {
 			break
 		}

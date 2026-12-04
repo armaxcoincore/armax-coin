@@ -8,6 +8,7 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+	bboltErrors "go.etcd.io/bbolt/errors"
 )
 
 // compactTxMaxSize bounds the bytes copied per write transaction during compaction so a large
@@ -39,7 +40,7 @@ func CompactStore(path string, keepBackup bool) (CompactResult, error) {
 
 	src, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second, ReadOnly: true})
 	if err != nil {
-		if errors.Is(err, bolt.ErrTimeout) {
+		if errors.Is(err, bboltErrors.ErrTimeout) {
 			return res, fmt.Errorf("store %s is locked; stop the node before compacting", path)
 		}
 		return res, fmt.Errorf("open store: %w", err)
