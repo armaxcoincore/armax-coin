@@ -197,12 +197,12 @@ func (bc *Blockchain) saveToFileFrom(startHeight int) error {
 	defer release()
 
 	return db.Update(func(tx *bolt.Tx) error {
-		bktB := tx.Bucket(bktBlocks)
+		bktB := writeBucket(tx, bktBlocks)
 		bktH := tx.Bucket(bktHashIndex)
 		bktT := tx.Bucket(bktTxIndex)
-		bktW := tx.Bucket(bktChainwork)
+		bktW := writeBucket(tx, bktChainwork)
 		bktS := tx.Bucket(bktSnapshots)
-		bktU := tx.Bucket(bktUndo)
+		bktU := writeBucket(tx, bktUndo)
 		bktM := tx.Bucket(bktMeta)
 
 		runningWork := big.NewInt(0)

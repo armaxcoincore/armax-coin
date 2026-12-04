@@ -165,6 +165,26 @@ func MarkDBInvalid(dbPath string) error {
 	return nil
 }
 
+// appendBucketFillPercent is the page fill used for buckets keyed by big-endian height (blocks,
+// undo records, chainwork). Their keys only grow, so bbolt's default split at 50 % would leave
+// every page half empty; 90 % keeps room for the occasional in-place rewrite of the tip.
+const appendBucketFillPercent = 0.9
+
+// writeBucket returns the named bucket of a write transaction, with appendBucketFillPercent set on
+// the height-keyed buckets. FillPercent belongs to the bucket handle, so it is set on every write
+// transaction; hash-keyed buckets keep the default because their inserts are random.
+func writeBucket(tx *bolt.Tx, name []byte) *bolt.Bucket {
+	bkt := tx.Bucket(name)
+	if bkt == nil {
+		return nil
+	}
+	switch string(name) {
+	case string(bktBlocks), string(bktUndo), string(bktChainwork):
+		bkt.FillPercent = appendBucketFillPercent
+	}
+	return bkt
+}
+
 // undoPruneBatch bounds how many backlog undo records one write transaction deletes when a store
 // written by an older version is opened, so the cleanup never builds one huge transaction.
 const undoPruneBatch = 1000
@@ -176,7 +196,7 @@ func pruneUndoBelow(tx *bolt.Tx, tip int, limit int) (int, error) {
 	if tip <= UndoRecordRetention {
 		return 0, nil
 	}
-	bkt := tx.Bucket(bktUndo)
+	bkt := writeBucket(tx, bktUndo)
 	if bkt == nil {
 		return 0, nil
 	}
@@ -343,7 +363,7 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 		if err != nil {
 			return err
 		}
-		if err := tx.Bucket(bktBlocks).Put(hBytes, encodeRecord(bData)); err != nil {
+		if err := writeBucket(tx, bktBlocks).Put(hBytes, encodeRecord(bData)); err != nil {
 			return err
 		}
 
@@ -371,7 +391,7 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 		}
 
 		workBytes := append([]byte(nil), work.Bytes()...)
-		if err := tx.Bucket(bktChainwork).Put(hBytes, workBytes); err != nil {
+		if err := writeBucket(tx, bktChainwork).Put(hBytes, workBytes); err != nil {
 			return err
 		}
 
@@ -383,7 +403,7 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 			if err != nil {
 				return fmt.Errorf("marshal undo record for block #%d: %w", b.Index, err)
 			}
-			if err := tx.Bucket(bktUndo).Put(hBytes, encodeRecord(undoData)); err != nil {
+			if err := writeBucket(tx, bktUndo).Put(hBytes, encodeRecord(undoData)); err != nil {
 				return fmt.Errorf("persist undo record for block #%d: %w", b.Index, err)
 			}
 		}

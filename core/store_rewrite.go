@@ -25,7 +25,7 @@ func RewriteStoreRecords(path string, compress bool) (int, error) {
 	changed := 0
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{bktBlocks, bktUndo, bktSnapshots} {
-			bkt := tx.Bucket(name)
+			bkt := writeBucket(tx, name)
 			if bkt == nil {
 				continue
 			}
