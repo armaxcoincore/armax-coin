@@ -1,12 +1,14 @@
 package core
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"sync/atomic"
 	"time"
@@ -20,6 +22,8 @@ const (
 
 	blkFlagCanonicalFixed byte = 1 << 0
 	blkFlagHasHash        byte = 1 << 1
+	// blkFlagsKnown is every defined BlockBinaryV1 flag; any other bit is reserved and rejected.
+	blkFlagsKnown = blkFlagCanonicalFixed | blkFlagHasHash
 )
 
 type Block struct {
@@ -335,12 +339,19 @@ func (b *Block) UnmarshalBinary(data []byte) error {
 		return fmt.Errorf("unsupported block binary version: 0x%02x", data[0])
 	}
 	flags := data[1]
+	if flags&^blkFlagsKnown != 0 {
+		return fmt.Errorf("block binary: reserved flag bits set: 0x%02x", flags&^blkFlagsKnown)
+	}
 	canonical := (flags & blkFlagCanonicalFixed) != 0
 	hasHash := (flags & blkFlagHasHash) != 0
 	off := 2
 
 	var decoded Block
-	decoded.Index = int(binary.LittleEndian.Uint64(data[off : off+8]))
+	rawIndex := binary.LittleEndian.Uint64(data[off : off+8])
+	if rawIndex > math.MaxInt32 {
+		return fmt.Errorf("block binary: index %d out of range", rawIndex)
+	}
+	decoded.Index = int(rawIndex)
 	off += 8
 	decoded.Timestamp = int64(binary.LittleEndian.Uint64(data[off : off+8]))
 	off += 8
@@ -429,6 +440,14 @@ func (b *Block) UnmarshalBinary(data []byte) error {
 		return fmt.Errorf("invalid tx count in binary block: %d", txCount)
 	}
 	decoded.Transactions = make([]Transaction, txCount)
+	if decoded.Difficulty > math.MaxInt32 {
+		return fmt.Errorf("block binary: difficulty %d out of range", decoded.Difficulty)
+	}
+	// The header must be exactly what MarshalBinary writes for the decoded fields: the string form
+	// is only valid when some field has no fixed-width form, so the size cannot be inflated.
+	if hdr, err := appendBlockBinaryHeader(make([]byte, 0, off), &decoded); err != nil || !bytes.Equal(hdr, data[:off]) {
+		return errors.New("block binary: non-canonical header encoding")
+	}
 	for i := 0; i < txCount; i++ {
 		if off+4 > len(data) {
 			return fmt.Errorf("unexpected EOF reading tx #%d length", i)

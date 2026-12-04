@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -26,6 +27,8 @@ const (
 	txFlagExplicitStandardType byte = 1 << 2
 	txFlagCustomSender         byte = 1 << 3
 	txFlagRawRecipient         byte = 1 << 4
+	// txFlagsKnown is every defined TxBinaryV1 flag; any other bit is reserved and rejected.
+	txFlagsKnown = txFlagIsCoinbase | txFlagHasExtended | txFlagExplicitStandardType | txFlagCustomSender | txFlagRawRecipient
 )
 
 type Transaction struct {
@@ -445,6 +448,9 @@ func (tx *Transaction) UnmarshalBinary(data []byte) error {
 		return fmt.Errorf("unsupported tx binary version: 0x%02x", ver)
 	}
 	flags := data[1]
+	if flags&^txFlagsKnown != 0 {
+		return fmt.Errorf("tx binary: reserved flag bits set: 0x%02x", flags&^txFlagsKnown)
+	}
 	if (flags&txFlagHasExtended) != 0 && (flags&txFlagExplicitStandardType) != 0 {
 		return errors.New("tx binary: mutually exclusive extended and explicit-standard flags set")
 	}
@@ -632,6 +638,18 @@ func (tx *Transaction) UnmarshalBinary(data []byte) error {
 
 	if off != len(data) {
 		return fmt.Errorf("trailing bytes in tx binary payload: consumed %d of %d", off, len(data))
+	}
+
+	// Accept only the encoding MarshalBinary produces for the decoded transaction. This rejects
+	// every redundant form (a custom sender equal to the derived one, a raw recipient that has a
+	// compact form, an explicit REWARD_SIG string), so the cached size is the canonical size and
+	// cannot be inflated to change fee or block size accounting.
+	canonical, err := decoded.MarshalBinary()
+	if err != nil {
+		return fmt.Errorf("tx binary: decoded transaction has no canonical encoding: %w", err)
+	}
+	if !bytes.Equal(canonical, data) {
+		return errors.New("tx binary: non-canonical encoding")
 	}
 
 	atomic.StoreInt32(&decoded.cachedBinarySize, int32(len(data)))
