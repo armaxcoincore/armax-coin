@@ -281,7 +281,10 @@ func isAuthorizedMiner(r *http.Request, cfg *ServerConfig) bool {
 	if err != nil || clientIP == "" {
 		clientIP = r.RemoteAddr
 	}
-	if globalAuthLockout.isLocked(clientIP) {
+	// A locked-out IP is refused before any check, except for trusted loopback clients, which may
+	// still present a long X-Mine-Key or the cookie (see Authenticate).
+	locked := globalAuthLockout.isLocked(clientIP)
+	if locked && !isTrustedLocalRequest(r) {
 		return false
 	}
 
@@ -292,10 +295,12 @@ func isAuthorizedMiner(r *http.Request, cfg *ServerConfig) bool {
 		configuredKey = os.Getenv("ARMX_MINE_KEY")
 	}
 
-	if configuredKey != "" {
+	if configuredKey != "" && (!locked || len(configuredKey) >= minLockoutBypassMineKeyLen) {
 		clientKey := r.Header.Get("X-Mine-Key")
 		if clientKey != "" && constantTimeCompare(clientKey, configuredKey) {
-			globalAuthLockout.recordSuccess(clientIP)
+			if !locked {
+				globalAuthLockout.recordSuccess(clientIP)
+			}
 			return true
 		}
 	}

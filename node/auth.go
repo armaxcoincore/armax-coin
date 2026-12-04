@@ -261,7 +261,29 @@ func InitRPCAuth(confUser, confPass string) error {
 	return nil
 }
 
-// Authenticate verifies HTTP Basic Auth credentials from incoming RPC requests using constant-time checks
+// isTrustedLocalRequest reports whether r arrived directly over loopback, not through a reverse
+// proxy (X-Forwarded-For, X-Real-IP or Forwarded present).
+func isTrustedLocalRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	isDirectLocal := host == "127.0.0.1" || host == "::1" || host == "localhost"
+	isProxied := r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != ""
+	return isDirectLocal && !isProxied
+}
+
+// minLockoutBypassMineKeyLen is the shortest configured X-Mine-Key that may authenticate a trusted
+// loopback client while its IP is locked out; shorter, possibly guessable keys stay subject to it.
+const minLockoutBypassMineKeyLen = 32
+
+// Authenticate verifies HTTP Basic Auth credentials from incoming RPC requests using constant-time checks.
+//
+// The per-IP lockout is enforced before any credential check, except for trusted loopback clients:
+// local wallets, miners and the GUI share 127.0.0.1, so stale-cookie or header-less probes would
+// otherwise lock all of them out. While their IP is locked, such clients can still authenticate
+// with the random cookie, but not with armax.conf credentials, and a success does not lift the
+// lockout, so password guessing over loopback stays rate limited.
 func Authenticate(r *http.Request) bool {
 	GlobalAuth.lock.RLock()
 	defer GlobalAuth.lock.RUnlock()
@@ -270,20 +292,11 @@ func Authenticate(r *http.Request) bool {
 	if clientIP == "" {
 		clientIP = r.RemoteAddr
 	}
-	if globalAuthLockout.isLocked(clientIP) {
+	isTrustedLocal := isTrustedLocalRequest(r)
+	locked := globalAuthLockout.isLocked(clientIP)
+	if locked && !isTrustedLocal {
 		return false
 	}
-
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	isDirectLocal := host == "127.0.0.1" || host == "::1" || host == "localhost"
-
-	// If request passed through a reverse proxy (X-Forwarded-For or X-Real-IP present),
-	// it cannot be treated as a direct trusted localhost request.
-	isProxied := r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != ""
-	isTrustedLocal := isDirectLocal && !isProxied
 
 	// [N-19] Insecure localhost bypass mode is allowed ONLY if explicitly opted in via AllowInsecureLocalhost
 	authHeader := r.Header.Get("Authorization")
@@ -314,8 +327,9 @@ func Authenticate(r *http.Request) bool {
 	}
 	user, pass := cred[0], cred[1]
 
-	// 1. Check against explicit armax.conf credentials with constant-time comparison
-	if GlobalAuth.User != "" && GlobalAuth.Password != "" {
+	// 1. Check against explicit armax.conf credentials with constant-time comparison. Skipped while
+	// the IP is locked: these may be low-entropy and must stay behind the lockout.
+	if !locked && GlobalAuth.User != "" && GlobalAuth.Password != "" {
 		if constantTimeCompare(user, GlobalAuth.User) && constantTimeCompare(pass, GlobalAuth.Password) {
 			globalAuthLockout.recordSuccess(clientIP)
 			return true
@@ -325,7 +339,9 @@ func Authenticate(r *http.Request) bool {
 	// 2. Check against .cookie token with constant-time comparison (only when non-empty)
 	if GlobalAuth.Cookie != "" {
 		if constantTimeCompare(user, "__cookie__") && constantTimeCompare(pass, GlobalAuth.Cookie) {
-			globalAuthLockout.recordSuccess(clientIP)
+			if !locked {
+				globalAuthLockout.recordSuccess(clientIP)
+			}
 			return true
 		}
 	}
