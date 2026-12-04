@@ -1,0 +1,165 @@
+//go:build testhooks
+
+package node
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/armaxcoincore/armax-coin/core"
+)
+
+// startTestEmbeddedNode starts an embedded testnet node on loopback with the given RPC
+// credentials and shuts it down when the test ends.
+func startTestEmbeddedNode(t *testing.T, rpcUser, rpcPass string) *EmbeddedNodeHandle {
+	t.Helper()
+	core.LockNetworkForTesting(t)
+	core.SetNetworkForTesting(true)
+	if err := core.SetNetwork("testnet"); err != nil {
+		t.Fatalf("SetNetwork(testnet) failed: %v", err)
+	}
+	tmpDir := t.TempDir()
+	t.Setenv("ARMX_DATA_DIR", tmpDir)
+
+	bc, err := core.OpenBlockchain(1)
+	if err != nil {
+		t.Fatalf("OpenBlockchain failed: %v", err)
+	}
+	p2pLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to reserve ephemeral P2P port: %v", err)
+	}
+	_, p2pPort, _ := net.SplitHostPort(p2pLn.Addr().String())
+	_ = p2pLn.Close()
+
+	cfg := DefaultConfig()
+	cfg.NetworkID = core.TestnetProfile.NetworkID
+	cfg.RPCBind = "127.0.0.1"
+	cfg.RPCPort = "0"
+	cfg.P2PBind = "127.0.0.1"
+	cfg.P2PPort = p2pPort
+	cfg.DataDir = tmpDir
+	cfg.RPCUser = rpcUser
+	cfg.RPCPassword = rpcPass
+
+	handle, err := StartEmbeddedServer(bc, cfg)
+	if err != nil {
+		_ = bc.Close()
+		t.Fatalf("StartEmbeddedServer failed: %v", err)
+	}
+	t.Cleanup(func() {
+		// Let the P2P server enter its lifecycle before shutting down.
+		time.Sleep(50 * time.Millisecond)
+		_, _ = handle.Shutdown(3 * time.Second)
+	})
+	return handle
+}
+
+// TestEmbeddedServer_IsolatedAuthAndMiningCancel verifies that an embedded node keeps its own RPC
+// credentials, lockouts and /mine job: it neither overwrites GlobalAuth nor honours it, a lockout in
+// the package-level tracker does not block it, and cancelling its mining leaves other jobs running,
+// while the package-level CancelActiveMining wrapper still stops every job.
+func TestEmbeddedServer_IsolatedAuthAndMiningCancel(t *testing.T) {
+	ResetRPCAuthForTesting()
+	t.Cleanup(ResetRPCAuthForTesting)
+	const globalCookie = "11111111111111111111111111111111"
+	GlobalAuth.lock.Lock()
+	GlobalAuth.Cookie = globalCookie
+	GlobalAuth.lock.Unlock()
+
+	handle := startTestEmbeddedNode(t, "embuser", "embpass-strong-123")
+
+	GlobalAuth.lock.RLock()
+	gotGlobalCookie := GlobalAuth.Cookie
+	GlobalAuth.lock.RUnlock()
+	if gotGlobalCookie != globalCookie {
+		t.Fatal("starting an embedded node overwrote the package-level RPC cookie")
+	}
+
+	// Lock loopback out in the package-level tracker; the embedded node must not see it.
+	for i := 0; i < 12; i++ {
+		probe, _ := http.NewRequest(http.MethodGet, "/", nil)
+		probe.RemoteAddr = "127.0.0.1:40000"
+		Authenticate(probe)
+	}
+	if !globalAuthLockout.isLocked("127.0.0.1") {
+		t.Fatal("test setup: package-level lockout for 127.0.0.1 not active")
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	postPeers := func(user, pass string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, "http://"+handle.RPCAddr()+"/peers", strings.NewReader(`{"peer":""}`))
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.SetBasicAuth(user, pass)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /peers: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := postPeers("embuser", "embpass-strong-123"); code != http.StatusOK {
+		t.Fatalf("embedded credentials: expected 200, got %d", code)
+	}
+	if code := postPeers("__cookie__", globalCookie); code != http.StatusUnauthorized {
+		t.Fatalf("package-level cookie on embedded node: expected 401, got %d", code)
+	}
+
+	other := &miningJobState{}
+	otherCtx, otherCancel := context.WithCancel(context.Background())
+	defer otherCancel()
+	other.mu.Lock()
+	other.cancel = otherCancel
+	other.mu.Unlock()
+	other.setRunning(true)
+	defer other.setRunning(false)
+
+	if handle.CancelActiveMining() {
+		t.Fatal("embedded CancelActiveMining reported a job although the node runs none")
+	}
+	if otherCtx.Err() != nil {
+		t.Fatal("embedded CancelActiveMining cancelled another instance's mining job")
+	}
+	if !CancelActiveMining() || otherCtx.Err() == nil {
+		t.Fatal("package-level CancelActiveMining no longer stops every running job")
+	}
+}
+
+// TestRPCServer_RejectsOversizedHeaders verifies that the RPC listener caps request headers at
+// rpcMaxHeaderBytes instead of the net/http default of 1 MiB, while ordinary requests still work.
+func TestRPCServer_RejectsOversizedHeaders(t *testing.T) {
+	ResetRPCAuthForTesting()
+	t.Cleanup(ResetRPCAuthForTesting)
+	handle := startTestEmbeddedNode(t, "embuser", "embpass-strong-123")
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	get := func(pad int) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, "http://"+handle.RPCAddr()+"/stats", nil)
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("X-Pad", strings.Repeat("a", pad))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET /stats with %d-byte header: %v", pad, err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := get(4 << 10); code != http.StatusOK {
+		t.Fatalf("4 KiB header: expected 200, got %d", code)
+	}
+	// net/http allows 4 KiB of slack above MaxHeaderBytes, so 32 KiB is clearly over the cap.
+	if code := get(32 << 10); code != http.StatusRequestHeaderFieldsTooLarge {
+		t.Fatalf("32 KiB header: expected 431, got %d", code)
+	}
+}

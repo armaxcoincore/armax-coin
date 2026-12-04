@@ -68,9 +68,9 @@ func TestT10_ConcurrentMineReturns409(t *testing.T) {
 	}
 	handler := NewRPCHandler(bc, nil, nil, cfg)
 
-	// Simulate one request holding activeMiningJob
-	atomic.StoreInt32(&activeMiningJob, 1)
-	defer atomic.StoreInt32(&activeMiningJob, 0)
+	// Simulate one request holding the handler's mining job slot
+	atomic.StoreInt32(&defaultMiningJobs.active, 1)
+	defer atomic.StoreInt32(&defaultMiningJobs.active, 0)
 
 	req := httptest.NewRequest(http.MethodPost, "/mine?miner="+minerAddr, nil)
 	req.Host = "127.0.0.1"

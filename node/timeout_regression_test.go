@@ -231,13 +231,13 @@ func TestMineEndpoint_TimeoutAndCancellation(t *testing.T) {
 		mineDoneCh <- resMine.StatusCode
 	}()
 
-	// Wait briefly until activeMiningJob is held, then trigger POST /mine/stop
+	// Wait briefly until the mining job is held, then trigger POST /mine/stop
 	stopDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(stopDeadline) {
 		if func() bool {
-			activeMiningMu.Lock()
-			defer activeMiningMu.Unlock()
-			return activeMiningCancel != nil
+			defaultMiningJobs.mu.Lock()
+			defer defaultMiningJobs.mu.Unlock()
+			return defaultMiningJobs.cancel != nil
 		}() {
 			break
 		}
