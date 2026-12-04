@@ -626,7 +626,7 @@ func (bc *Blockchain) ValidateAndAddBlockWithError(newBlock Block) (bool, error)
 
 	// Persist the block before cleaning the mempool or reporting success.
 	// SaveBlockToStore must persist cachedWork without incrementing it again.
-	if !bc.storeFailed && bc.StoragePath != "IN_MEMORY" && bc.StoragePath != ":memory:" {
+	if !bc.isStoreFailed() && bc.StoragePath != "IN_MEMORY" && bc.StoragePath != ":memory:" {
 		if err := bc.SaveBlockToStore(&newBlock, undo); err != nil {
 			bc.State = oldState
 			bc.Chain = bc.Chain[:oldChainLen]
@@ -977,7 +977,7 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 		bc.Mempool = bc.Mempool[:MaxMempoolSize]
 		bc.CleanMempoolLocked()
 	}
-	if !bc.storeFailed && bc.StoragePath != "IN_MEMORY" && (bc.db != nil || bc.StoragePath != "") {
+	if !bc.isStoreFailed() && bc.StoragePath != "IN_MEMORY" && (bc.hasOpenStoreDB() || bc.StoragePath != "") {
 		if err := bc.saveToFileFrom(ancestorIndex + 1); err != nil {
 			bc.Chain = prevChain
 			bc.State = prevState

@@ -137,10 +137,11 @@ func (bc *Blockchain) SaveToFile() error {
 // save (ResolveFork guarantees this for everything at or below the fork ancestor). If the store does
 // not already hold a matching block and chainwork at startHeight-1, it falls back to a full pass.
 func (bc *Blockchain) saveToFileFrom(startHeight int) error {
-	db, err := bc.getStoreDB()
+	db, release, err := bc.acquireStoreDB()
 	if err != nil {
 		return fmt.Errorf("failed to get bbolt store: %w", err)
 	}
+	defer release()
 
 	return db.Update(func(tx *bolt.Tx) error {
 		bktB := tx.Bucket(bktBlocks)

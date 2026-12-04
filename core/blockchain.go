@@ -48,11 +48,13 @@ type Blockchain struct {
 	cachedSupply     int64                    `json:"-"`
 	cachedTotalTx    int64                    `json:"-"` // [N-21] O(1) cached cumulative transaction count
 	cachedWork       *big.Int                 `json:"-"`
-	db               *bolt.DB                 `json:"-"`
+	db               *bolt.DB                 `json:"-"` // guarded by dbMu
+	dbMu             sync.RWMutex             `json:"-"` // guards db, storeFailed and dbClosed; held (read) for a whole View/Update; acquired after Lock
+	dbClosed         bool                     `json:"-"` // set by Close; the store is never reopened afterwards
 	undoLock         sync.RWMutex             `json:"-"` // protects undoHistory [HIGH-01]
 	undoHistory      map[int]*BlockUndoRecord `json:"-"`
 	reorgMu          sync.Mutex               `json:"-"` // serializes ResolveFork so undo rollbacks never interleave; acquired before Lock
-	storeFailed      bool                     `json:"-"`
+	storeFailed      bool                     `json:"-"` // guarded by dbMu
 	pendingLock      sync.RWMutex             `json:"-"`
 	pendingSpent     map[string]int64         `json:"-"`
 	pendingCount     map[string]int64         `json:"-"`
@@ -74,10 +76,15 @@ func (bc *Blockchain) GetMiningHashrate() float64 {
 	return math.Float64frombits(bits)
 }
 
-// Close closes the underlying persistent bbolt store handle if opened [C-25]
+// Close closes the underlying persistent bbolt store handle if opened [C-25]. It waits for
+// in-flight store queries to finish, and afterwards store lookups fail instead of reopening the
+// database file.
 func (bc *Blockchain) Close() error {
 	bc.Lock.Lock()
 	defer bc.Lock.Unlock()
+	bc.dbMu.Lock()
+	defer bc.dbMu.Unlock()
+	bc.dbClosed = true
 	if bc.db != nil {
 		err := bc.db.Close()
 		bc.db = nil

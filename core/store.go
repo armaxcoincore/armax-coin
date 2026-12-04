@@ -165,18 +165,66 @@ func MarkDBInvalid(dbPath string) error {
 	return nil
 }
 
-// getStoreDB returns the active bbolt database instance, opening and caching it on the blockchain if needed [C-25]
-func (bc *Blockchain) getStoreDB() (*bolt.DB, error) {
+// errStoreClosed is returned by acquireStoreDB after Close: a late query must not reopen the file.
+var errStoreClosed = errors.New("persistent store is closed")
+
+// acquireStoreDB returns the bbolt handle, opening and caching it on first use [C-25], together
+// with a release function the caller must call once its View/Update has returned. Until then
+// bc.dbMu stays read-locked, so Close waits for in-flight queries instead of closing the handle
+// under them. After Close it returns errStoreClosed rather than reopening the database.
+//
+// Lock order is bc.Lock before bc.dbMu. Do not call acquireStoreDB again while holding a handle:
+// a nested read lock deadlocks once Close is waiting for the write lock.
+func (bc *Blockchain) acquireStoreDB() (*bolt.DB, func(), error) {
+	bc.dbMu.RLock()
 	if bc.db != nil {
-		return bc.db, nil
+		return bc.db, bc.dbMu.RUnlock, nil
+	}
+	bc.dbMu.RUnlock()
+
+	bc.dbMu.Lock()
+	if bc.db == nil {
+		if err := bc.openStoreDBLocked(); err != nil {
+			bc.dbMu.Unlock()
+			return nil, nil, err
+		}
+	}
+	bc.dbMu.Unlock()
+
+	bc.dbMu.RLock()
+	if bc.db == nil { // closed between the two locks
+		bc.dbMu.RUnlock()
+		return nil, nil, errStoreClosed
+	}
+	return bc.db, bc.dbMu.RUnlock, nil
+}
+
+// isStoreFailed reports whether persistence was disabled (in-memory mode or a failed open).
+func (bc *Blockchain) isStoreFailed() bool {
+	bc.dbMu.RLock()
+	defer bc.dbMu.RUnlock()
+	return bc.storeFailed
+}
+
+// hasOpenStoreDB reports whether the bbolt handle is currently open.
+func (bc *Blockchain) hasOpenStoreDB() bool {
+	bc.dbMu.RLock()
+	defer bc.dbMu.RUnlock()
+	return bc.db != nil
+}
+
+// openStoreDBLocked opens the store into bc.db; the caller holds bc.dbMu for writing.
+func (bc *Blockchain) openStoreDBLocked() error {
+	if bc.dbClosed {
+		return errStoreClosed
 	}
 	if bc.storeFailed {
-		return nil, fmt.Errorf("persistent store is disabled or unavailable")
+		return fmt.Errorf("persistent store is disabled or unavailable")
 	}
 	path := bc.StoragePath
 	if path == ":memory:" || path == "IN_MEMORY" {
 		bc.storeFailed = true
-		return nil, fmt.Errorf("in-memory mode")
+		return fmt.Errorf("in-memory mode")
 	}
 	if path == "" {
 		path = GetDBPath()
@@ -185,7 +233,7 @@ func (bc *Blockchain) getStoreDB() (*bolt.DB, error) {
 	if err != nil {
 		if errors.Is(err, bboltErrors.ErrInvalid) {
 			if quarantineErr := MarkDBInvalid(path); quarantineErr != nil {
-				return nil, fmt.Errorf(
+				return fmt.Errorf(
 					"open database %q: %w; quarantine failed: %v",
 					path,
 					err,
@@ -194,14 +242,14 @@ func (bc *Blockchain) getStoreDB() (*bolt.DB, error) {
 			}
 		}
 
-		return nil, fmt.Errorf(
+		return fmt.Errorf(
 			"open database %q: %w",
 			path,
 			err,
 		)
 	}
 	bc.db = db
-	return bc.db, nil
+	return nil
 }
 
 // SaveBlockToStore appends a single new block and its index metadata to the store atomically [C-25]
@@ -217,10 +265,11 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 		return fmt.Errorf("cannot store block #%d: hash mismatch (got %s, calculated %s)", b.Index, b.Hash, calcHash)
 	}
 
-	db, err := bc.getStoreDB()
+	db, release, err := bc.acquireStoreDB()
 	if err != nil {
 		return fmt.Errorf("failed to get store: %w", err)
 	}
+	defer release()
 
 	err = db.Update(func(tx *bolt.Tx) error {
 		hBytes := uint64ToBytes(uint64(b.Index))
@@ -330,6 +379,9 @@ func (bc *Blockchain) GetBlockUndoRecord(height int) (*BlockUndoRecord, error) {
 		}
 	}
 	bc.undoLock.RUnlock()
+	// Only an already open store is consulted here; this lookup never opens the database.
+	bc.dbMu.RLock()
+	defer bc.dbMu.RUnlock()
 	if bc.db != nil {
 		var undo *BlockUndoRecord
 		err := bc.db.View(func(tx *bolt.Tx) error {
@@ -412,10 +464,11 @@ func normalizeBlockHash(hash string) (string, error) {
 
 // lookupStoredBlockByHash queries the persistent bktHashIndex in O(1); nil when absent or unavailable.
 func (bc *Blockchain) lookupStoredBlockByHash(cleanHash string) *Block {
-	db, err := bc.getStoreDB()
+	db, release, err := bc.acquireStoreDB()
 	if err != nil {
 		return nil
 	}
+	defer release()
 	var found *Block
 	_ = db.View(func(tx *bolt.Tx) error {
 		bktH := tx.Bucket(bktHashIndex)
@@ -478,7 +531,7 @@ func (bc *Blockchain) GetTransactionByHash(txHash string) (*Transaction, int, in
 	bc.Lock.RUnlock()
 
 	// 2. Query persistent store bktTxIndex in O(1)
-	db, err := bc.getStoreDB()
+	db, release, err := bc.acquireStoreDB()
 	if err == nil {
 		var foundTx *Transaction
 		var blockIdx int = -1
@@ -521,6 +574,8 @@ func (bc *Blockchain) GetTransactionByHash(txHash string) (*Transaction, int, in
 			blockHash = b.Hash
 			return nil
 		})
+		// Release before the in-memory fallback takes bc.Lock (lock order is bc.Lock, then dbMu).
+		release()
 
 		if viewErr == nil && foundTx != nil {
 			return foundTx, blockIdx, blockTimestamp, blockHash, nil
