@@ -6,12 +6,39 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
 )
+
+// MaxForkSyncBatchBytes bounds a sync batch that replaces local blocks. Such a batch is adopted by
+// ResolveFork only once it outweighs the local blocks above the fork point, which with full blocks
+// can take more than MaxSyncBatchBytes; it may grow up to this ceiling for that reason only.
+const MaxForkSyncBatchBytes = 64 * 1024 * 1024
+
+// syncBatchFull reports whether a sync batch should stop fetching and be committed. Extension
+// batches stop at MaxSyncBatchBytes. A fork batch (one that replaces local blocks) keeps fetching
+// past it while its chainwork does not yet exceed localSuffixWork, the work of the local blocks
+// above the fork point, up to MaxForkSyncBatchBytes. A partial fork batch committed earlier would
+// be rejected for insufficient chainwork and stall the sync.
+func syncBatchFull(blocks, maxBlocks, batchBytes int, isFork bool, batchWork, localSuffixWork *big.Int) bool {
+	if blocks == 0 {
+		return false
+	}
+	if blocks >= maxBlocks || batchBytes >= MaxForkSyncBatchBytes {
+		return true
+	}
+	if batchBytes < MaxSyncBatchBytes {
+		return false
+	}
+	if !isFork || batchWork == nil || localSuffixWork == nil {
+		return true
+	}
+	return batchWork.Cmp(localSuffixWork) > 0
+}
 
 // NetworkID returns the active network profile's NetworkID dynamically [L1-2]
 func NetworkID() string {
