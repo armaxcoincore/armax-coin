@@ -781,6 +781,8 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		circulatingSupply := bc.GetCirculatingSupply()
 		maturity := bc.GetCoinbaseMaturity()
 		latest := bc.GetLatestBlockUnsafe()
+		// GetASERTScheduleDrift indexes bc.Chain, so it must run before the read lock is released.
+		driftSec, hasDrift := core.GetASERTScheduleDrift(bc.Chain, height)
 		bc.Lock.RUnlock()
 
 		chainwork := bc.GetTotalChainwork().String()
@@ -876,7 +878,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			"sync_progress":                 syncProgress,
 			"sync_reason":                   syncReason,
 		}
-		if driftSec, hasDrift := core.GetASERTScheduleDrift(bc.Chain, height); hasDrift {
+		if hasDrift {
 			statsPayload["asert_drift_seconds"] = driftSec
 			var driftFmt string
 			if driftSec == 0 {
@@ -1213,6 +1215,8 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		pooledTx := len(bc.Mempool)
 		chainName := strings.ToLower(core.GetActiveNetwork().Name)
 		isGenerating := bc.GetMiningHashrate() > 0
+		// GetASERTScheduleDrift indexes bc.Chain, so it must run before the read lock is released.
+		driftSec, hasDrift := core.GetASERTScheduleDrift(bc.Chain, latest.Index)
 		bc.Lock.RUnlock()
 
 		powAlgo := "sha256d"
@@ -1254,7 +1258,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			"generate":                isGenerating,
 			"warnings":                "",
 		}
-		if driftSec, hasDrift := core.GetASERTScheduleDrift(bc.Chain, latest.Index); hasDrift {
+		if hasDrift {
 			miningInfoPayload["asert_drift_seconds"] = driftSec
 		}
 
