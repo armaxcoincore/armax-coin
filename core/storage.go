@@ -347,6 +347,10 @@ func (bc *Blockchain) saveToFileFrom(startHeight int) error {
 			}
 		}
 
+		if len(bc.Chain) > 0 {
+			_, _ = pruneUndoBelow(tx, bc.Chain[len(bc.Chain)-1].Index, 0)
+		}
+
 		if bktM != nil {
 			if len(bc.Chain) > 0 {
 				newTip := uint64(bc.Chain[len(bc.Chain)-1].Index)
