@@ -16,10 +16,6 @@ const (
 
 	// TrancheVersion is the only tranche plan version.
 	TrancheVersion = 1
-
-	// treasuryRewardSignature is the signature sentinel of the treasury coinbase (block tx[1])
-	// defined by the Mainnet treasury subsidy split. Only those outputs fund tranches.
-	treasuryRewardSignature = "TREASURY_REWARD_SIG"
 )
 
 // TranchePayout is one planned treasury payment to a bound target address.
@@ -100,7 +96,7 @@ func buildTranche(in trancheInputs) (*TranchePlan, error) {
 			tx := &b.Transactions[i]
 			var err error
 			switch {
-			case i == 1 && tx.Sender == "SYSTEM" && tx.Signature == treasuryRewardSignature && tx.Recipient == in.TreasuryAddress:
+			case i == 1 && tx.Sender == "SYSTEM" && tx.Signature == core.TreasuryRewardSignature && tx.Recipient == in.TreasuryAddress:
 				if tx.Amount <= 0 {
 					return fmt.Errorf("block %d treasury coinbase amount is not positive", b.Index)
 				}
