@@ -91,7 +91,7 @@ func TestPushBlocks_MultiChunkStagingReorg(t *testing.T) {
 	}
 
 	ps.pushSessionsMu.Lock()
-	sess, ok := ps.pushSessions[remoteAddr]
+	sess, ok := ps.pushSessions[remoteIP]
 	stagedLen := 0
 	if ok && sess != nil {
 		stagedLen = len(sess.blocks)
@@ -112,7 +112,7 @@ func TestPushBlocks_MultiChunkStagingReorg(t *testing.T) {
 
 	// Verify push session was cleared
 	ps.pushSessionsMu.Lock()
-	_, stillExists := ps.pushSessions[remoteAddr]
+	_, stillExists := ps.pushSessions[remoteIP]
 	ps.pushSessionsMu.Unlock()
 	if stillExists {
 		t.Fatalf("expected pushSession to be cleaned up after successful reorganization")

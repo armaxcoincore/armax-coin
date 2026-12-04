@@ -410,7 +410,7 @@ func TestP2P_ForkPushPerServerRaceFreeAndByteBounded(t *testing.T) {
 
 	ps1.pushSessionsMu.Lock()
 	sessCount := len(ps1.pushSessions)
-	_, oldestStillPresent := ps1.pushSessions[oldestAddr]
+	_, oldestStillPresent := ps1.pushSessions["198.51.101.0"]
 	ps1.pushSessionsMu.Unlock()
 
 	if sessCount != maxPushSessions {
@@ -438,7 +438,7 @@ func TestP2P_ForkPushPerServerRaceFreeAndByteBounded(t *testing.T) {
 	ps1.handlePushedBlocks(chunkA, cumIP, cumAddr)
 
 	ps1.pushSessionsMu.Lock()
-	_, staged := ps1.pushSessions[cumAddr]
+	_, staged := ps1.pushSessions[cumIP]
 	ps1.pushSessionsMu.Unlock()
 	if !staged {
 		t.Fatalf("expected chunkA (~18 MB < 32 MiB) to be staged")
@@ -447,7 +447,7 @@ func TestP2P_ForkPushPerServerRaceFreeAndByteBounded(t *testing.T) {
 	ps1.handlePushedBlocks(chunkB, cumIP, cumAddr)
 
 	ps1.pushSessionsMu.Lock()
-	_, stillStaged := ps1.pushSessions[cumAddr]
+	_, stillStaged := ps1.pushSessions[cumIP]
 	ps1.pushSessionsMu.Unlock()
 	if stillStaged {
 		t.Fatalf("expected oversized cumulative session for %s to be purged", cumAddr)
@@ -465,7 +465,7 @@ func TestP2P_ForkPushPerServerRaceFreeAndByteBounded(t *testing.T) {
 	ps1.handlePushedBlocks(chain20[:19], singleIP, singleAddr)
 
 	ps1.pushSessionsMu.Lock()
-	_, singleStaged := ps1.pushSessions[singleAddr]
+	_, singleStaged := ps1.pushSessions[singleIP]
 	ps1.pushSessionsMu.Unlock()
 	if singleStaged {
 		t.Fatalf("expected oversized single push (>32 MiB) not to be staged")
