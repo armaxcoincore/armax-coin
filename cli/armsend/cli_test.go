@@ -435,25 +435,19 @@ func reencodeAddressForTest(t *testing.T, testnetAddr, hrp string) string {
 	return addr
 }
 
-// retagKeystoreNetworkForTest rewrites a keystore's network tag, so a keystore written by this
-// Testnet test process can stand in for one created on another network.
-func retagKeystoreNetworkForTest(t *testing.T, path, netID string) {
+// saveKeystoreForNetworkForTest writes w's keystore as if it were created on netID, so a keystore
+// written by this Testnet test process can stand in for one created on another network. The
+// network tag is part of the keystore's authenticated metadata, so it must be set at write time
+// rather than edited afterwards.
+func saveKeystoreForNetworkForTest(t *testing.T, w *wallet.Wallet, passphrase, path, netID string) {
 	t.Helper()
-	raw, err := os.ReadFile(path)
+	unlock := core.AcquireNetworkTestLock()
+	restore := core.SetNetworkIDOverrideForTesting(func() string { return netID })
+	err := wallet.EncryptAndSaveKeystore(w, passphrase, path)
+	restore()
+	unlock()
 	if err != nil {
-		t.Fatalf("read keystore: %v", err)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("parse keystore: %v", err)
-	}
-	doc["network"] = netID
-	out, err := json.Marshal(doc)
-	if err != nil {
-		t.Fatalf("marshal keystore: %v", err)
-	}
-	if err := os.WriteFile(path, out, 0o600); err != nil {
-		t.Fatalf("write keystore: %v", err)
+		t.Fatalf("EncryptAndSaveKeystore(%s): %v", netID, err)
 	}
 }
 
@@ -483,10 +477,7 @@ func TestArmsendBinaryFeeHeightPreSignBalanceCheck(t *testing.T) {
 	senderWallet.Address = reencodeAddressForTest(t, senderWallet.Address, core.RegtestAddressHRP)
 	regtestRecipient := reencodeAddressForTest(t, recipientWallet.Address, core.RegtestAddressHRP)
 
-	if err := wallet.EncryptAndSaveKeystore(senderWallet, passphrase, walletPath); err != nil {
-		t.Fatalf("EncryptAndSaveKeystore failed: %v", err)
-	}
-	retagKeystoreNetworkForTest(t, walletPath, "ARMX-REGTEST-1")
+	saveKeystoreForNetworkForTest(t, senderWallet, passphrase, walletPath, "ARMX-REGTEST-1")
 
 	const sendAmount int64 = 1 * core.CoinUnit
 	const exactBinaryBalance int64 = sendAmount + 6000 // < sendAmount + 11000

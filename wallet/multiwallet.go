@@ -477,8 +477,8 @@ func (wm *WalletManager) ImportKeystoreJSON(label string, rawJSON []byte) (Manag
 	if err := json.Unmarshal(rawJSON, &ks); err != nil {
 		return ManagedWalletEntry{}, fmt.Errorf("invalid keystore JSON: %w", err)
 	}
-	if ks.Version != KeystoreVersion {
-		return ManagedWalletEntry{}, fmt.Errorf("unsupported keystore version %d (expected %d)", ks.Version, KeystoreVersion)
+	if err := checkKeystoreVersion(&ks); err != nil {
+		return ManagedWalletEntry{}, err
 	}
 	if !core.ValidateAddress(ks.Address) {
 		return ManagedWalletEntry{}, errors.New("keystore contains invalid Armaxcoin address")
