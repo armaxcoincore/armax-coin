@@ -382,6 +382,9 @@ type PeerServer struct {
 	pushSessions            map[string]*pushBufferSession
 	pushCooldownMu          sync.Mutex
 	pushCooldowns           map[string]time.Time           // peer address -> last chain push
+	activeChainPushes       atomic.Int32                   // running pushChainToPeer sessions (<= MaxConcurrentChainPushes)
+	mempoolSyncRunning      atomic.Bool                    // one SyncMempool/RebroadcastMempool round at a time
+	peerStoreWrites         atomic.Int64                   // completed peers.json writes (fsync + rename)
 	seedPinMu               sync.RWMutex                   // guards seedPins, seedHostPins, seedHostResolvedIPs, seedIPPins
 	seedPins                map[string]string              // normalized endpoint -> pinned SPKI fp (backwards-compatible lookup)
 	seedHostPins            map[string]string              // normalized configured seed host:port -> pinned SPKI fp
@@ -2323,13 +2326,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 						matchingPeers = append(matchingPeers, peer)
 					}
 				}
-				if len(matchingPeers) == 1 {
-					go p.RequestChainSync(matchingPeers[0])
-				} else if len(matchingPeers) > 1 {
-					go p.SyncBestPeer()
-				} else if p.Port != "" {
-					go p.RequestChainSync(net.JoinHostPort(host, p.Port))
-				}
+				p.launchCatchUpSync(host, matchingPeers)
 			}
 			return true
 		}
@@ -2358,13 +2355,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 							matchingPeers = append(matchingPeers, peer)
 						}
 					}
-					if len(matchingPeers) == 1 {
-						go p.RequestChainSync(matchingPeers[0])
-					} else if len(matchingPeers) > 1 {
-						go p.SyncBestPeer()
-					} else if p.Port != "" {
-						go p.RequestChainSync(net.JoinHostPort(host, p.Port))
-					}
+					p.launchCatchUpSync(host, matchingPeers)
 				}
 				return true
 			}
@@ -4103,6 +4094,7 @@ func (p *PeerServer) savePeersLocked() error {
 		return fmt.Errorf("failed to rename temporary peer store file: %w", err)
 	}
 	tmpPath = "" // rename succeeded atomically
+	p.peerStoreWrites.Add(1)
 	return nil
 }
 
@@ -4114,6 +4106,9 @@ func (p *PeerServer) ingestPeerAddresses(peers []string, selfRemoteIP string, qu
 	}
 	addedNew := 0
 	selfAnnounced := false
+	// Peers from one message are saved with a single peer store write.
+	var added []string
+	defer func() { p.persistGossipedPeers(added) }()
 	for _, rawPeer := range peers {
 		if quitCh != nil {
 			select {
@@ -4147,8 +4142,8 @@ func (p *PeerServer) ingestPeerAddresses(peers []string, selfRemoteIP string, qu
 			continue
 		}
 		if !p.isPeerUnreachable(trimmedPeer) && !p.isSelfPeerAddress(trimmedPeer) {
-			existed := p.HasPeer(trimmedPeer)
-			if err := p.AddPeer(trimmedPeer); err == nil && !existed && p.HasPeer(trimmedPeer) {
+			if changed, err := p.addPeer(trimmedPeer, false); err == nil && changed {
+				added = append(added, trimmedPeer)
 				addedNew++
 				if addedNew >= maxNewPeersPerMessage && (selfRemoteIP == "" || selfAnnounced) {
 					return
@@ -4164,6 +4159,8 @@ func (p *PeerServer) ingestDHTNodes(nodes []DHTNodeInfo, quitCh <-chan struct{})
 		nodes = nodes[:KademliaK]
 	}
 	addedNew := 0
+	var added []string
+	defer func() { p.persistGossipedPeers(added) }()
 	for _, node := range nodes {
 		if quitCh != nil {
 			select {
@@ -4179,8 +4176,10 @@ func (p *PeerServer) ingestDHTNodes(nodes []DHTNodeInfo, quitCh <-chan struct{})
 			if addedNew >= maxNewPeersPerMessage {
 				return
 			}
-			p.DHT.Update(node.Address)
-			if err := p.AddPeer(node.Address); err == nil && p.HasPeer(node.Address) {
+			// The routing table learns the node only after addPeer accepted it (address,
+			// private-range, subnet and capacity checks); addPeer updates the DHT itself.
+			if changed, err := p.addPeer(node.Address, false); err == nil && changed {
+				added = append(added, node.Address)
 				addedNew++
 			}
 		} else {
@@ -4344,11 +4343,11 @@ func (p *PeerServer) startSyncWorker(cycle *serverCycle) {
 			p.SyncBestPeer()
 			syncCycle++
 			if syncCycle%2 == 0 {
-				p.SyncMempool()
-				p.RebroadcastMempool()
+				// Runs beside the block sync so slow mempool peers cannot delay the next round.
+				p.launchMempoolSync()
 			}
 			if syncCycle%8 == 7 {
-				go func() { _, _ = p.PruneStalePeers() }()
+				p.goTracked(func() { _, _ = p.PruneStalePeers() })
 			}
 		case <-cycle.quitChan:
 			return
@@ -5424,19 +5423,28 @@ func resolveDNSSeed(seedAddr string, verbose bool) []string {
 
 // AddPeer registers a new peer address and updates the peer registry file [N-05, N-16, P1-A].
 func (p *PeerServer) AddPeer(peerAddress string) error {
+	_, err := p.addPeer(peerAddress, true)
+	return err
+}
+
+// addPeer is AddPeer with persistence chosen by the caller. changed reports whether the address
+// book now holds the address where it did not before (a new entry, or a resolved IP replacing an
+// equivalent DNS entry). With persist=false the caller must save the peer store once for the
+// whole batch (see persistGossipedPeers).
+func (p *PeerServer) addPeer(peerAddress string, persist bool) (changed bool, err error) {
 	p.lifecycleLock.RLock()
 	defer p.lifecycleLock.RUnlock()
 
 	if peerAddress == "" || p.isSelfPeerAddress(peerAddress) || p.isPeerUnreachable(peerAddress) {
-		return nil
+		return false, nil
 	}
 	host, portStr, err := net.SplitHostPort(peerAddress)
 	if err != nil || host == "" || portStr == "" {
-		return nil
+		return false, nil
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return nil
+		return false, nil
 	}
 
 	// [N-05, N-16] Filter loopback and private IP addresses in public production mode
@@ -5447,7 +5455,7 @@ func (p *PeerServer) AddPeer(peerAddress string) error {
 		p.Lock.RUnlock()
 		isPrivateOrLoopback := ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
 		if isPrivateOrLoopback && !allowPrivate {
-			return nil
+			return false, nil
 		}
 	}
 
@@ -5455,7 +5463,7 @@ func (p *PeerServer) AddPeer(peerAddress string) error {
 	if canon, _, err := parseNetworkID(p.GetNetworkID()); err == nil && canon == "ARMX-REGTEST-1" {
 		if host != "127.0.0.1" && host != "::1" && host != "localhost" {
 			if ip == nil || !ip.IsLoopback() {
-				return nil
+				return false, nil
 			}
 		}
 	}
@@ -5463,7 +5471,7 @@ func (p *PeerServer) AddPeer(peerAddress string) error {
 	// Local Mainnet mode strictly rejects non-loopback peers
 	if p.IsLocalMainnet() {
 		if err := ValidateLoopbackAddress(peerAddress); err != nil {
-			return nil
+			return false, nil
 		}
 	}
 
@@ -5482,22 +5490,23 @@ func (p *PeerServer) AddPeer(peerAddress string) error {
 	// Do not duplicate exact or equivalent endpoints (DNS seed vs resolved IP) [v1.0.6 dashboard fix]
 	if _, exists := p.triedPeers[peerAddress]; exists {
 		p.Lock.Unlock()
-		return nil
+		return false, nil
 	}
 	if _, exists := p.newPeers[peerAddress]; exists {
 		p.Lock.Unlock()
-		return nil
+		return false, nil
 	}
 	for existing := range p.triedPeers {
 		if p.areEndpointsEquivalent(peerAddress, existing) {
 			p.Lock.Unlock()
-			return nil
+			return false, nil
 		}
 	}
 	for existing, info := range p.newPeers {
 		if p.areEndpointsEquivalent(peerAddress, existing) {
 			existingHost, _, _ := net.SplitHostPort(existing)
 			newHost, _, _ := net.SplitHostPort(peerAddress)
+			replaced := false
 			if net.ParseIP(existingHost) == nil && net.ParseIP(newHost) != nil {
 				delete(p.newPeers, existing)
 				p.newPeers[peerAddress] = info
@@ -5506,16 +5515,18 @@ func (p *PeerServer) AddPeer(peerAddress string) error {
 					info.SeedHost = normalizePeerEndpoint(existing)
 				}
 				p.rebuildPeersListLocked()
+				p.DHT.Update(peerAddress)
+				replaced = true
 			}
 			p.Lock.Unlock()
-			return nil
+			return replaced, nil
 		}
 	}
 
 	// [N-16] Address book capacity check (MaxAddressBookSize = 1000)
 	if len(p.newPeers)+len(p.triedPeers) >= MaxAddressBookSize {
 		p.Lock.Unlock()
-		return nil
+		return false, nil
 	}
 
 	// Sybil / Eclipse attack defense: limit max peers from the same /24 subnet [N-12]
@@ -5534,7 +5545,7 @@ func (p *PeerServer) AddPeer(peerAddress string) error {
 		}
 		if count >= MaxPeersPerSubnet {
 			p.Lock.Unlock()
-			return nil
+			return false, nil
 		}
 	}
 
@@ -5551,15 +5562,18 @@ func (p *PeerServer) AddPeer(peerAddress string) error {
 		fn("AddPeer", peerAddress)
 	}
 
+	if !persist {
+		return true, nil
+	}
 	if err := p.savePeersLocked(); err != nil {
 		p.Lock.Lock()
 		delete(p.newPeers, peerAddress)
 		p.rebuildPeersListLocked()
 		p.Lock.Unlock()
-		return fmt.Errorf("failed to persist peer store on AddPeer for %s: %w", peerAddress, err)
+		return false, fmt.Errorf("failed to persist peer store on AddPeer for %s: %w", peerAddress, err)
 	}
 
-	return nil
+	return true, nil
 }
 
 // GetPeers returns a copy of known peer addresses
@@ -6827,22 +6841,16 @@ func (p *PeerServer) RelayBlock(block core.Block, senderAddr string) {
 		return
 	}
 	p.isBlockSeenOrMark(block.Hash)
-	peers := p.GetDialablePeers()
-	for _, peer := range peers {
-		if !isSamePeerOrHost(peer, senderAddr) {
-			done, admitted := p.registerOutboundWork()
-			if !admitted {
-				return
-			}
-			go func(target string, doneFunc func()) {
-				defer doneFunc()
-				if p.isShuttingDown() {
-					return
-				}
-				_ = p.SendMessage(target, Message{NetworkID: p.GetNetworkID(), Type: "NEW_BLOCK", Payload: block})
-			}(peer, done)
+	var targets []string
+	for _, peer := range p.GetDialablePeers() {
+		if !isSamePeerOrHost(peer, senderAddr) && p.isRelayTarget(peer) {
+			targets = append(targets, peer)
 		}
 	}
+	msg := Message{NetworkID: p.GetNetworkID(), Type: "NEW_BLOCK", Payload: block}
+	p.relayFanOut(targets, func(target string) {
+		_ = p.SendMessage(target, msg)
+	}, nil)
 }
 
 // SyncMempool queries connected peers for their unconfirmed transactions to prevent mempool fragmentation [BIP-35]
@@ -6850,28 +6858,49 @@ func (p *PeerServer) SyncMempool() {
 	if p.Blockchain == nil || p.isShuttingDown() {
 		return
 	}
-	peers := p.GetDialablePeers()
+	// Only peers that answered us before are asked: an untested address-book entry can take the
+	// full query timeout, and transactions from other peers still arrive through relay.
+	var peers []string
+	for _, peer := range p.GetDialablePeers() {
+		if p.isRelayTarget(peer) && p.isPeerVerified(peer) {
+			peers = append(peers, peer)
+		}
+	}
 	if len(peers) == 0 {
 		return
 	}
 
+	quitCh := p.activeCycleQuitChan()
+	sem := make(chan struct{}, maxConcurrentMempoolQueries)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for _, peer := range peers {
-		if p.isShuttingDown() {
+		select {
+		case sem <- struct{}{}:
+		case <-quitCh:
 			return
 		}
-		if p.isPeerUnreachable(peer) || p.isPeerStale(peer) {
-			continue
+		if p.isShuttingDown() {
+			<-sem
+			return
 		}
-		resp, err := p.QueryPeer(peer, Message{NetworkID: p.GetNetworkID(), Type: "GET_MEMPOOL"}, 3*time.Second)
-		if err == nil && resp != nil && resp.Type == "MEMPOOL_RESPONSE" {
-			var txList []core.Transaction
-			b, marshalErr := json.Marshal(resp.Payload)
-			if marshalErr == nil && json.Unmarshal(b, &txList) == nil {
-				for _, tx := range txList {
-					p.ProcessIncomingTx(tx, peer)
+		wg.Add(1)
+		go func(peer string) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			resp, err := p.QueryPeer(peer, Message{NetworkID: p.GetNetworkID(), Type: "GET_MEMPOOL"}, 3*time.Second)
+			if err == nil && resp != nil && resp.Type == "MEMPOOL_RESPONSE" {
+				var txList []core.Transaction
+				b, marshalErr := json.Marshal(resp.Payload)
+				if marshalErr == nil && json.Unmarshal(b, &txList) == nil {
+					for _, tx := range txList {
+						p.ProcessIncomingTx(tx, peer)
+					}
 				}
 			}
-		}
+		}(peer)
 	}
 }
 
@@ -6969,60 +6998,45 @@ func (p *PeerServer) RelayTransaction(
 	}
 	txHash := tx.HashHex()
 
+	// Claim every eligible peer first; a claim is released again if its send fails or is
+	// skipped by shutdown, so the transaction can be relayed to that peer later.
+	claims := make(map[string]time.Time)
+	var targets []string
 	for _, peer := range p.GetDialablePeers() {
 		if p.isShuttingDown() {
-			return
+			break
 		}
-		if isSamePeerOrHost(peer, senderAddr) {
+		if isSamePeerOrHost(peer, senderAddr) || !p.isRelayTarget(peer) {
 			continue
 		}
-
-		target := peer
-
-		claimTime, claimed := p.claimTxRelay(txHash, target)
+		claimTime, claimed := p.claimTxRelay(txHash, peer)
 		if !claimed {
 			continue
 		}
+		claims[peer] = claimTime
+		targets = append(targets, peer)
+	}
+	if p.isShuttingDown() {
+		for _, target := range targets {
+			p.releaseTxRelay(txHash, target, claims[target])
+		}
+		return
+	}
 
-		done, admitted := p.registerOutboundWork()
-		if !admitted {
-			p.releaseTxRelay(txHash, target, claimTime)
+	msg := Message{NetworkID: p.GetNetworkID(), Type: "NEW_TX", Payload: tx}
+	release := func(target string) { p.releaseTxRelay(txHash, target, claims[target]) }
+	p.relayFanOut(targets, func(target string) {
+		if p.isShuttingDown() {
+			release(target)
 			return
 		}
-
-		go func(doneFunc func()) {
-			defer doneFunc()
-			if p.isShuttingDown() {
-				p.releaseTxRelay(txHash, target, claimTime)
-				return
-			}
-			msg := Message{
-				NetworkID: p.GetNetworkID(),
-				Type:      "NEW_TX",
-				Payload:   tx,
-			}
-
-			if err := p.SendMessage(target, msg); err != nil {
-				core.LogDebug(
-					core.LogCategoryNet,
-					"Failed to relay transaction %s to peer %s: %v",
-					txHash,
-					target,
-					err,
-				)
-
-				p.releaseTxRelay(txHash, target, claimTime)
-				return
-			}
-
-			core.LogDebug(
-				core.LogCategoryNet,
-				"Relay sent: tx=%s peer=%s",
-				txHash,
-				target,
-			)
-		}(done)
-	}
+		if err := p.SendMessage(target, msg); err != nil {
+			core.LogDebug(core.LogCategoryNet, "Failed to relay transaction %s to peer %s: %v", txHash, target, err)
+			release(target)
+			return
+		}
+		core.LogDebug(core.LogCategoryNet, "Relay sent: tx=%s peer=%s", txHash, target)
+	}, release)
 }
 
 // lastDeepReorgWarn rate-limits the stale-branch error to once per 5 minutes (unix seconds).
@@ -7366,8 +7380,11 @@ func (p *PeerServer) SyncBestPeer() {
 		}
 		// No peer is ahead of us. Offer our heavier chain to peers that lack it, since a peer behind
 		// NAT cannot be reached by their own catch-up dial.
+		// Tracked and bounded by MaxConcurrentChainPushes; peers left out get the offer next round.
 		for addr, h := range pushTargets {
-			go p.pushChainToPeer(addr, h)
+			if !p.launchChainPush(addr, h) {
+				break
+			}
 		}
 	}
 }
@@ -7552,6 +7569,11 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 		syncCompletedCleanly := true
 
 		for currentAncestor < hr.Height {
+			// Stop between batches once shutdown starts, so a long catch-up never applies a batch
+			// while the chain is being saved and closed.
+			if p.isShuttingDown() {
+				return
+			}
 			var batchBlocks []core.Block
 			batchBytes := 0
 			const MaxSyncBlocksPerRequest = 4 * SyncChunkSize // 1000 blocks or MaxSyncBatchBytes per DB commit batch
@@ -7711,6 +7733,9 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 				break
 			}
 
+			if p.isShuttingDown() {
+				return
+			}
 			// 4. Resolve fork or catch-up atomically using ResolveFork for this batch [N-14, HIGH-09]
 			if err := p.Blockchain.ResolveFork(currentAncestor, batchBlocks); err != nil {
 				fmt.Printf("[P2P] ResolveFork with peer %s failed: %v\n", syncPeer, err)
