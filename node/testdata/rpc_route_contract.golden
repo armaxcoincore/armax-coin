@@ -1,0 +1,214 @@
+GET / auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=object{daemon,network_id,status,version}
+PUT / auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{daemon,network_id,status,version}
+OPTIONS / auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST / auth=bad origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{daemon,network_id,status,version}
+POST / auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST / auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST / auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{daemon,network_id,status,version}
+POST / auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{daemon,network_id,status,version}
+POST / auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{daemon,network_id,status,version}
+GET /nope auth=- origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="*" body=404 page not found
+PUT /nope auth=- origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body=404 page not found
+OPTIONS /nope auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /nope auth=bad origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body=404 page not found
+POST /nope auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /nope auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /nope auth=- origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body=404 page not found
+POST /nope auth=basic origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body=404 page not found
+POST /nope auth=key origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body=404 page not found
+GET /status auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=object{active_connections,daemon,height,network_id,peers_active,peers_candidates,peers_known,peers_seeds,status,version}
+PUT /status auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{active_connections,daemon,height,network_id,peers_active,peers_candidates,peers_known,peers_seeds,status,version}
+OPTIONS /status auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /status auth=bad origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{active_connections,daemon,height,network_id,peers_active,peers_candidates,peers_known,peers_seeds,status,version}
+POST /status auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /status auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /status auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{active_connections,daemon,height,network_id,peers_active,peers_candidates,peers_known,peers_seeds,status,version}
+POST /status auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{active_connections,daemon,height,network_id,peers_active,peers_candidates,peers_known,peers_seeds,status,version}
+POST /status auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{active_connections,daemon,height,network_id,peers_active,peers_candidates,peers_known,peers_seeds,status,version}
+GET /chain auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=array[object{difficulty,hash,index,merkle_root,miner,nonce,prev_hash,target,timestamp,transactions}]
+PUT /chain auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array[object{difficulty,hash,index,merkle_root,miner,nonce,prev_hash,target,timestamp,transactions}]
+OPTIONS /chain auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /chain auth=bad origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array[object{difficulty,hash,index,merkle_root,miner,nonce,prev_hash,target,timestamp,transactions}]
+POST /chain auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /chain auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /chain auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array[object{difficulty,hash,index,merkle_root,miner,nonce,prev_hash,target,timestamp,transactions}]
+POST /chain auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array[object{difficulty,hash,index,merkle_root,miner,nonce,prev_hash,target,timestamp,transactions}]
+POST /chain auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array[object{difficulty,hash,index,merkle_root,miner,nonce,prev_hash,target,timestamp,transactions}]
+GET /balance auth=- origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="*" body={"error":"Parameter 'address' is required"}
+PUT /balance auth=- origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+OPTIONS /balance auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /balance auth=bad origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+POST /balance auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /balance auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /balance auth=- origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+POST /balance auth=basic origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+POST /balance auth=key origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+GET /history auth=- origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="*" body={"error":"Parameter 'address' is required"}
+PUT /history auth=- origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+OPTIONS /history auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /history auth=bad origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+POST /history auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /history auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /history auth=- origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+POST /history auth=basic origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+POST /history auth=key origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'address' is required"}
+GET /stats auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=object{algorithm,best_peer_height,block_reward,block_reward_base_units,blocks,candidate_difficulty,candidate_pow_algo,candidate_pow_algo_name,chainwork,circulating_supply,circulating_supply_base_units,coinbase_maturity,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,halving_interval,height,initial_sync_done,latest_hash,max_reorg_depth,max_supply,max_supply_base_units,mempool_size,mining_hashrate,network_hashrate_estimated,network_hashrate_formatted,network_id,peers_active,peers_candidates,peers_count,peers_known,peers_seeds,pow_algo,pow_algo_name,sync_progress,sync_reason,synced,syncing,ticker,total_tx}
+PUT /stats auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{algorithm,best_peer_height,block_reward,block_reward_base_units,blocks,candidate_difficulty,candidate_pow_algo,candidate_pow_algo_name,chainwork,circulating_supply,circulating_supply_base_units,coinbase_maturity,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,halving_interval,height,initial_sync_done,latest_hash,max_reorg_depth,max_supply,max_supply_base_units,mempool_size,mining_hashrate,network_hashrate_estimated,network_hashrate_formatted,network_id,peers_active,peers_candidates,peers_count,peers_known,peers_seeds,pow_algo,pow_algo_name,sync_progress,sync_reason,synced,syncing,ticker,total_tx}
+OPTIONS /stats auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /stats auth=bad origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{algorithm,best_peer_height,block_reward,block_reward_base_units,blocks,candidate_difficulty,candidate_pow_algo,candidate_pow_algo_name,chainwork,circulating_supply,circulating_supply_base_units,coinbase_maturity,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,halving_interval,height,initial_sync_done,latest_hash,max_reorg_depth,max_supply,max_supply_base_units,mempool_size,mining_hashrate,network_hashrate_estimated,network_hashrate_formatted,network_id,peers_active,peers_candidates,peers_count,peers_known,peers_seeds,pow_algo,pow_algo_name,sync_progress,sync_reason,synced,syncing,ticker,total_tx}
+POST /stats auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /stats auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /stats auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{algorithm,best_peer_height,block_reward,block_reward_base_units,blocks,candidate_difficulty,candidate_pow_algo,candidate_pow_algo_name,chainwork,circulating_supply,circulating_supply_base_units,coinbase_maturity,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,halving_interval,height,initial_sync_done,latest_hash,max_reorg_depth,max_supply,max_supply_base_units,mempool_size,mining_hashrate,network_hashrate_estimated,network_hashrate_formatted,network_id,peers_active,peers_candidates,peers_count,peers_known,peers_seeds,pow_algo,pow_algo_name,sync_progress,sync_reason,synced,syncing,ticker,total_tx}
+POST /stats auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{algorithm,best_peer_height,block_reward,block_reward_base_units,blocks,candidate_difficulty,candidate_pow_algo,candidate_pow_algo_name,chainwork,circulating_supply,circulating_supply_base_units,coinbase_maturity,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,halving_interval,height,initial_sync_done,latest_hash,max_reorg_depth,max_supply,max_supply_base_units,mempool_size,mining_hashrate,network_hashrate_estimated,network_hashrate_formatted,network_id,peers_active,peers_candidates,peers_count,peers_known,peers_seeds,pow_algo,pow_algo_name,sync_progress,sync_reason,synced,syncing,ticker,total_tx}
+POST /stats auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{algorithm,best_peer_height,block_reward,block_reward_base_units,blocks,candidate_difficulty,candidate_pow_algo,candidate_pow_algo_name,chainwork,circulating_supply,circulating_supply_base_units,coinbase_maturity,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,halving_interval,height,initial_sync_done,latest_hash,max_reorg_depth,max_supply,max_supply_base_units,mempool_size,mining_hashrate,network_hashrate_estimated,network_hashrate_formatted,network_id,peers_active,peers_candidates,peers_count,peers_known,peers_seeds,pow_algo,pow_algo_name,sync_progress,sync_reason,synced,syncing,ticker,total_tx}
+GET /supply/circulating auth=- origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="*" schema=float64
+PUT /supply/circulating auth=- origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+OPTIONS /supply/circulating auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /supply/circulating auth=bad origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+POST /supply/circulating auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /supply/circulating auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /supply/circulating auth=- origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+POST /supply/circulating auth=basic origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+POST /supply/circulating auth=key origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+GET /supply/total auth=- origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="*" schema=float64
+PUT /supply/total auth=- origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+OPTIONS /supply/total auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /supply/total auth=bad origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+POST /supply/total auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /supply/total auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /supply/total auth=- origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+POST /supply/total auth=basic origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+POST /supply/total auth=key origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+GET /supply/max auth=- origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="*" schema=float64
+PUT /supply/max auth=- origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+OPTIONS /supply/max auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /supply/max auth=bad origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+POST /supply/max auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /supply/max auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /supply/max auth=- origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+POST /supply/max auth=basic origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+POST /supply/max auth=key origin=- host=- body=- -> 200 ct="text/plain" www="" allow-origin="" schema=float64
+GET /api/supply auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=object{circulating_supply,circulating_supply_base_units,max_supply,max_supply_base_units,symbol,total_supply,total_supply_base_units}
+PUT /api/supply auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{circulating_supply,circulating_supply_base_units,max_supply,max_supply_base_units,symbol,total_supply,total_supply_base_units}
+OPTIONS /api/supply auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /api/supply auth=bad origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{circulating_supply,circulating_supply_base_units,max_supply,max_supply_base_units,symbol,total_supply,total_supply_base_units}
+POST /api/supply auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /api/supply auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /api/supply auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{circulating_supply,circulating_supply_base_units,max_supply,max_supply_base_units,symbol,total_supply,total_supply_base_units}
+POST /api/supply auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{circulating_supply,circulating_supply_base_units,max_supply,max_supply_base_units,symbol,total_supply,total_supply_base_units}
+POST /api/supply auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{circulating_supply,circulating_supply_base_units,max_supply,max_supply_base_units,symbol,total_supply,total_supply_base_units}
+GET /tx auth=- origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="*" body={"error":"Parameter 'hash' is required"}
+PUT /tx auth=- origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'hash' is required"}
+OPTIONS /tx auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /tx auth=bad origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'hash' is required"}
+POST /tx auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /tx auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /tx auth=- origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'hash' is required"}
+POST /tx auth=basic origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'hash' is required"}
+POST /tx auth=key origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Parameter 'hash' is required"}
+GET /block auth=- origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="*" body={"error":"Block not found"}
+PUT /block auth=- origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Block not found"}
+OPTIONS /block auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /block auth=bad origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Block not found"}
+POST /block auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /block auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /block auth=- origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Block not found"}
+POST /block auth=basic origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Block not found"}
+POST /block auth=key origin=- host=- body=- -> 404 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Block not found"}
+GET /peers auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=array
+PUT /peers auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array
+OPTIONS /peers auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /peers auth=bad origin=- host=- body=- -> 401 ct="text/plain; charset=utf-8" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"error":"401 Unauthorized: Valid RPC credentials required to register peers"}
+POST /peers auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /peers auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /peers auth=- origin=- host=- body=- -> 401 ct="text/plain; charset=utf-8" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"error":"401 Unauthorized: Valid RPC credentials required to register peers"}
+POST /peers auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array
+POST /peers auth=key origin=- host=- body=- -> 401 ct="text/plain; charset=utf-8" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"error":"401 Unauthorized: Valid RPC credentials required to register peers"}
+GET /mempool auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=array
+PUT /mempool auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array
+OPTIONS /mempool auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /mempool auth=bad origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array
+POST /mempool auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /mempool auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /mempool auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array
+POST /mempool auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array
+POST /mempool auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=array
+GET /getblocktemplate auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=object{coinbasevalue,curtime,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,height,maxtime,merkleroot,mintime,pow_algo,pow_algo_name,previousblockhash,target,transactions,treasury_active,treasury_address,treasury_value,version}
+PUT /getblocktemplate auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{coinbasevalue,curtime,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,height,maxtime,merkleroot,mintime,pow_algo,pow_algo_name,previousblockhash,target,transactions,treasury_active,treasury_address,treasury_value,version}
+OPTIONS /getblocktemplate auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /getblocktemplate auth=bad origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{coinbasevalue,curtime,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,height,maxtime,merkleroot,mintime,pow_algo,pow_algo_name,previousblockhash,target,transactions,treasury_active,treasury_address,treasury_value,version}
+POST /getblocktemplate auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /getblocktemplate auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /getblocktemplate auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{coinbasevalue,curtime,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,height,maxtime,merkleroot,mintime,pow_algo,pow_algo_name,previousblockhash,target,transactions,treasury_active,treasury_address,treasury_value,version}
+POST /getblocktemplate auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{coinbasevalue,curtime,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,height,maxtime,merkleroot,mintime,pow_algo,pow_algo_name,previousblockhash,target,transactions,treasury_active,treasury_address,treasury_value,version}
+POST /getblocktemplate auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{coinbasevalue,curtime,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,height,maxtime,merkleroot,mintime,pow_algo,pow_algo_name,previousblockhash,target,transactions,treasury_active,treasury_address,treasury_value,version}
+GET /getmininginfo auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=object{blocks,chain,currentblocktx,currentblockweight,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,generate,networkhashps,networkhashps_formatted,pooledtx,pow_algo,pow_algo_name,target,warnings}
+PUT /getmininginfo auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{blocks,chain,currentblocktx,currentblockweight,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,generate,networkhashps,networkhashps_formatted,pooledtx,pow_algo,pow_algo_name,target,warnings}
+OPTIONS /getmininginfo auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /getmininginfo auth=bad origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{blocks,chain,currentblocktx,currentblockweight,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,generate,networkhashps,networkhashps_formatted,pooledtx,pow_algo,pow_algo_name,target,warnings}
+POST /getmininginfo auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /getmininginfo auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /getmininginfo auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{blocks,chain,currentblocktx,currentblockweight,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,generate,networkhashps,networkhashps_formatted,pooledtx,pow_algo,pow_algo_name,target,warnings}
+POST /getmininginfo auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{blocks,chain,currentblocktx,currentblockweight,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,generate,networkhashps,networkhashps_formatted,pooledtx,pow_algo,pow_algo_name,target,warnings}
+POST /getmininginfo auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{blocks,chain,currentblocktx,currentblockweight,daa_engine,difficulty,difficulty_formatted,difficulty_hashes,difficulty_ratio,generate,networkhashps,networkhashps_formatted,pooledtx,pow_algo,pow_algo_name,target,warnings}
+GET /getnetworkhashps auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="*" schema=object{networkhashps}
+PUT /getnetworkhashps auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{networkhashps}
+OPTIONS /getnetworkhashps auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /getnetworkhashps auth=bad origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{networkhashps}
+POST /getnetworkhashps auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /getnetworkhashps auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /getnetworkhashps auth=- origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{networkhashps}
+POST /getnetworkhashps auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{networkhashps}
+POST /getnetworkhashps auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{networkhashps}
+GET /block/submit auth=- origin=- host=- body=- -> 405 ct="text/plain; charset=utf-8" www="" allow-origin="*" body={"error":"HTTP method must be POST"}
+PUT /block/submit auth=- origin=- host=- body=- -> 405 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"HTTP method must be POST"}
+OPTIONS /block/submit auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /block/submit auth=bad origin=- host=- body=- -> 401 ct="text/plain; charset=utf-8" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"error":"401 Unauthorized: Valid RPC credentials or X-Mine-Key required to submit block"}
+POST /block/submit auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /block/submit auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /block/submit auth=- origin=- host=- body=- -> 401 ct="text/plain; charset=utf-8" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"error":"401 Unauthorized: Valid RPC credentials or X-Mine-Key required to submit block"}
+POST /block/submit auth=basic origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Invalid block JSON"}
+POST /block/submit auth=key origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Invalid block JSON"}
+GET /submitblock auth=- origin=- host=- body=- -> 405 ct="text/plain; charset=utf-8" www="" allow-origin="*" body={"error":"HTTP method must be POST"}
+PUT /submitblock auth=- origin=- host=- body=- -> 405 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"HTTP method must be POST"}
+OPTIONS /submitblock auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /submitblock auth=bad origin=- host=- body=- -> 401 ct="text/plain; charset=utf-8" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"error":"401 Unauthorized: Valid RPC credentials or X-Mine-Key required to submit block"}
+POST /submitblock auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /submitblock auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /submitblock auth=- origin=- host=- body=- -> 401 ct="text/plain; charset=utf-8" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"error":"401 Unauthorized: Valid RPC credentials or X-Mine-Key required to submit block"}
+POST /submitblock auth=basic origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Invalid block JSON"}
+POST /submitblock auth=key origin=- host=- body=- -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Invalid block JSON"}
+GET /tx/new auth=- origin=- host=- body=- -> 405 ct="text/plain; charset=utf-8" www="" allow-origin="*" body={"error":"HTTP method must be POST"}
+PUT /tx/new auth=- origin=- host=- body=- -> 405 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"HTTP method must be POST"}
+OPTIONS /tx/new auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="*" schema=non-json
+POST /tx/new auth=bad origin=- host=- body=- -> 400 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Invalid JSON transaction payload: EOF","message":"Invalid JSON transaction payload: EOF","status":"error"}
+POST /tx/new auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /tx/new auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /tx/new auth=- origin=- host=- body=- -> 400 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Invalid JSON transaction payload: EOF","message":"Invalid JSON transaction payload: EOF","status":"error"}
+POST /tx/new auth=basic origin=- host=- body=- -> 400 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Invalid JSON transaction payload: EOF","message":"Invalid JSON transaction payload: EOF","status":"error"}
+POST /tx/new auth=key origin=- host=- body=- -> 400 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Invalid JSON transaction payload: EOF","message":"Invalid JSON transaction payload: EOF","status":"error"}
+GET /mine auth=- origin=- host=- body=- -> 405 ct="application/json" www="" allow-origin="" body={"message":"HTTP method must be POST","status":"error"}
+PUT /mine auth=- origin=- host=- body=- -> 405 ct="application/json" www="" allow-origin="" body={"message":"HTTP method must be POST","status":"error"}
+OPTIONS /mine auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="" schema=non-json
+POST /mine auth=bad origin=- host=- body=- -> 401 ct="application/json" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"message":"Unauthorized: valid RPC credentials or X-Mine-Key required to mine","status":"error"}
+POST /mine auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /mine auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+GET /mine/stop auth=- origin=- host=- body=- -> 405 ct="application/json" www="" allow-origin="" body={"message":"HTTP method must be POST","status":"error"}
+PUT /mine/stop auth=- origin=- host=- body=- -> 405 ct="application/json" www="" allow-origin="" body={"message":"HTTP method must be POST","status":"error"}
+OPTIONS /mine/stop auth=- origin=- host=- body=- -> 200 ct="" www="" allow-origin="" schema=non-json
+POST /mine/stop auth=bad origin=- host=- body=- -> 401 ct="application/json" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"message":"Unauthorized: valid RPC credentials or X-Mine-Key required to stop mining","status":"error"}
+POST /mine/stop auth=key origin=http://evil.example host=- body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden cross-origin","message":"Forbidden cross-origin","status":"error"}
+POST /mine/stop auth=key origin=- host=evil.example body=- -> 403 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Forbidden: Host header not permitted","message":"Forbidden: Host header not permitted","status":"error"}
+POST /mine/stop auth=- origin=- host=- body=- -> 401 ct="application/json" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"message":"Unauthorized: valid RPC credentials or X-Mine-Key required to stop mining","status":"error"}
+POST /mine/stop auth=basic origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{active,status}
+POST /mine/stop auth=key origin=- host=- body=- -> 200 ct="application/json" www="" allow-origin="" schema=object{active,status}
+POST /mine auth=key origin=- host=- body=empty-json -> 400 ct="application/json" www="" allow-origin="" body={"message":"Missing required parameter: miner address must be provided via ?miner= or JSON body","status":"error"}
+POST /mine auth=basic origin=- host=- body=empty-json -> 400 ct="application/json" www="" allow-origin="" body={"message":"Missing required parameter: miner address must be provided via ?miner= or JSON body","status":"error"}
+POST /mine auth=- origin=- host=- body=empty-json -> 401 ct="application/json" www="Basic realm=\"Armaxcoin RPC\"" allow-origin="" body={"message":"Unauthorized: valid RPC credentials or X-Mine-Key required to mine","status":"error"}
+POST /tx/new auth=- origin=- host=- body=at-limit -> 400 ct="application/json" www="" allow-origin="" body={"message":"Rejected: Transaction amount must be greater than 0","status":"error"}
+POST /tx/new auth=- origin=- host=- body=over-limit -> 400 ct="application/json; charset=utf-8" www="" allow-origin="" body={"error":"Invalid JSON transaction payload: http: request body too large","message":"Invalid JSON transaction payload: http: request body too large","status":"error"}
+POST /submitblock auth=key origin=- host=- body=at-limit -> 400 ct="application/json" www="" allow-origin="" body={"message":"Block PoW, timestamp, or cryptographic validation failed","status":"rejected"}
+POST /submitblock auth=key origin=- host=- body=over-limit -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Invalid block JSON"}
+POST /block/submit auth=basic origin=- host=- body=over-limit -> 400 ct="text/plain; charset=utf-8" www="" allow-origin="" body={"error":"Invalid block JSON"}
+POST /peers auth=basic origin=- host=- body=over-limit -> 200 ct="application/json" www="" allow-origin="" schema=array
+POST /mine/stop auth=key origin=- host=- body=large -> 200 ct="application/json" www="" allow-origin="" schema=object{active,status}
