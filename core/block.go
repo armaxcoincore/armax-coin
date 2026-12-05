@@ -1,12 +1,14 @@
 package core
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"sync/atomic"
 	"time"
@@ -20,6 +22,8 @@ const (
 
 	blkFlagCanonicalFixed byte = 1 << 0
 	blkFlagHasHash        byte = 1 << 1
+	// blkFlagsKnown is every defined BlockBinaryV1 flag; any other bit is reserved and rejected.
+	blkFlagsKnown = blkFlagCanonicalFixed | blkFlagHasHash
 )
 
 type Block struct {
@@ -323,8 +327,24 @@ func (b *Block) MarshalBinary() ([]byte, error) {
 	return buf, nil
 }
 
-// UnmarshalBinary decodes a compact binary block buffer back into Block.
+// UnmarshalBinary decodes a compact binary block buffer back into Block, rendering compact
+// addresses with the active network's prefix.
 func (b *Block) UnmarshalBinary(data []byte) error {
+	return b.UnmarshalBinaryForNetwork(data, "")
+}
+
+// UnmarshalBinaryForNetwork is UnmarshalBinary with an explicit network ID (empty means the active
+// network), applied to the miner and to every transaction. See
+// Transaction.UnmarshalBinaryForNetwork for why the prefix must come from the caller.
+func (b *Block) UnmarshalBinaryForNetwork(data []byte, netID string) error {
+	hrp, ok := AddressHRPForNetwork(netID)
+	if !ok {
+		return fmt.Errorf("block binary: unknown network id %q", netID)
+	}
+	return b.unmarshalBinaryWithHRP(data, hrp)
+}
+
+func (b *Block) unmarshalBinaryWithHRP(data []byte, hrp string) error {
 	if b == nil {
 		return errors.New("cannot unmarshal into nil block")
 	}
@@ -335,12 +355,19 @@ func (b *Block) UnmarshalBinary(data []byte) error {
 		return fmt.Errorf("unsupported block binary version: 0x%02x", data[0])
 	}
 	flags := data[1]
+	if flags&^blkFlagsKnown != 0 {
+		return fmt.Errorf("block binary: reserved flag bits set: 0x%02x", flags&^blkFlagsKnown)
+	}
 	canonical := (flags & blkFlagCanonicalFixed) != 0
 	hasHash := (flags & blkFlagHasHash) != 0
 	off := 2
 
 	var decoded Block
-	decoded.Index = int(binary.LittleEndian.Uint64(data[off : off+8]))
+	rawIndex := binary.LittleEndian.Uint64(data[off : off+8])
+	if rawIndex > math.MaxInt32 {
+		return fmt.Errorf("block binary: index %d out of range", rawIndex)
+	}
+	decoded.Index = int(rawIndex)
 	off += 8
 	decoded.Timestamp = int64(binary.LittleEndian.Uint64(data[off : off+8]))
 	off += 8
@@ -363,7 +390,7 @@ func (b *Block) UnmarshalBinary(data []byte) error {
 		}
 		decoded.Nonce = int64(binary.LittleEndian.Uint64(data[off : off+8]))
 		off += 8
-		minerAddr, err := Bech32Encode(ActiveAddressHRP(), data[off:off+AddressPayloadLen])
+		minerAddr, err := Bech32Encode(hrp, data[off:off+AddressPayloadLen])
 		if err != nil {
 			return fmt.Errorf("failed encoding block miner address: %w", err)
 		}
@@ -429,6 +456,14 @@ func (b *Block) UnmarshalBinary(data []byte) error {
 		return fmt.Errorf("invalid tx count in binary block: %d", txCount)
 	}
 	decoded.Transactions = make([]Transaction, txCount)
+	if decoded.Difficulty > math.MaxInt32 {
+		return fmt.Errorf("block binary: difficulty %d out of range", decoded.Difficulty)
+	}
+	// The header must be exactly what MarshalBinary writes for the decoded fields: the string form
+	// is only valid when some field has no fixed-width form, so the size cannot be inflated.
+	if hdr, err := appendBlockBinaryHeader(make([]byte, 0, off), &decoded); err != nil || !bytes.Equal(hdr, data[:off]) {
+		return errors.New("block binary: non-canonical header encoding")
+	}
 	for i := 0; i < txCount; i++ {
 		if off+4 > len(data) {
 			return fmt.Errorf("unexpected EOF reading tx #%d length", i)
@@ -438,7 +473,7 @@ func (b *Block) UnmarshalBinary(data []byte) error {
 		if txLen <= 0 || off+txLen > len(data) {
 			return fmt.Errorf("invalid tx #%d length %d at offset %d", i, txLen, off)
 		}
-		if err := decoded.Transactions[i].UnmarshalBinary(data[off : off+txLen]); err != nil {
+		if err := decoded.Transactions[i].unmarshalBinaryWithHRP(data[off:off+txLen], hrp); err != nil {
 			return fmt.Errorf("tx #%d UnmarshalBinary failed: %w", i, err)
 		}
 		off += txLen

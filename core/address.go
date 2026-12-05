@@ -274,6 +274,15 @@ func PubToAddressForNetwork(sigAlg byte, pubBytes []byte, netID string) (string,
 	if !ok {
 		return "", fmt.Errorf("unknown network id %q", netID)
 	}
+	return pubToAddressWithHRP(sigAlg, pubBytes, hrp)
+}
+
+// pubToAddressWithHRP derives the address for an already-resolved prefix; the binary decoders
+// use it so a chain of another network decodes with that network's prefix.
+func pubToAddressWithHRP(sigAlg byte, pubBytes []byte, hrp string) (string, error) {
+	if len(pubBytes) == 0 {
+		return "", errors.New("public key cannot be empty")
+	}
 	preimage := append([]byte{sigAlg}, pubBytes...)
 	hash := sha256.Sum256(preimage)
 	return Bech32Encode(hrp, hash[:])
