@@ -4568,7 +4568,7 @@ func (p *PeerServer) serveInboundConn(cycle *serverCycle, conn net.Conn, remoteS
 	// Opportunistic or strict TLS 1.3 Transport Upgrade [N-08, F1]
 	// The first-byte peek has no timeout of its own, so bound it.
 	_ = conn.SetDeadline(time.Now().Add(InboundHandshakeTimeout))
-	secureConn, isTLS := UpgradeToEncryptedTransportWithConfig(conn, p.tlsConfig)
+	secureConn, isTLS := UpgradeToEncryptedTransportWithConfig(conn, p.inboundServerTLSConfig(p2pTOFU))
 	if secureConn != nil {
 		_ = conn.SetDeadline(time.Time{})
 	}
@@ -5052,8 +5052,8 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 
 	if !sess.identityChecked {
 		sess.pendingFingerprint = extractCertPubkeyFingerprint(sess.conn)
-		if sess.pendingFingerprint != "" && sess.p2pTOFU {
-			if err := p.verifyOrRecordInboundIdentity(sess.pendingFingerprint); err != nil {
+		if sess.p2pTOFU {
+			if err := p.verifyOrRecordInboundIdentity(sess.remoteIP, sess.pendingFingerprint); err != nil {
 				sess.closeReason = "identity_rejected"
 				core.LogDebug(core.LogCategoryDiscovery, "Rejected inbound peer identity from %s: %v", sess.remoteAddr, err)
 				return false
@@ -5965,16 +5965,31 @@ func (p *PeerServer) VerifyOrRecordTOFU(peerAddr string, conn net.Conn) error {
 	return p.verifyOrRecordTOFULocked(peerAddr, conn)
 }
 
-func (p *PeerServer) verifyOrRecordInboundIdentity(fingerprint string) error {
-	if fingerprint == "" {
-		return errors.New("inbound TLS connection has no client certificate fingerprint")
-	}
-
+// verifyOrRecordInboundIdentity gates an inbound TOFU session on its TLS client identity. It runs
+// for every inbound session while TOFU is enabled, including sessions without a client
+// certificate (empty fingerprint). It fails closed when the peer store is corrupt, when the
+// network requires client certificates, or when remoteIP has pinned fingerprints and the session
+// presents none of them. An anonymous session that passes stays restricted by its callers.
+func (p *PeerServer) verifyOrRecordInboundIdentity(remoteIP, fingerprint string) error {
 	p.Lock.RLock()
 	corrupted := p.peerStoreCorrupted
 	p.Lock.RUnlock()
 	if corrupted {
 		return errors.New("peer store is corrupt; refusing to trust inbound identity")
+	}
+	if fingerprint == "" && p.requiresInboundClientCert(true) {
+		return errors.New("inbound TLS connection has no client certificate fingerprint")
+	}
+	if pins := p.pinnedInboundFingerprints(remoteIP); len(pins) > 0 {
+		if fingerprint == "" {
+			return fmt.Errorf("inbound peer %s has a pinned identity but presented no client certificate", remoteIP)
+		}
+		if _, ok := pins[strings.ToLower(fingerprint)]; !ok {
+			return fmt.Errorf("inbound peer %s presented a certificate that does not match its pinned identity", remoteIP)
+		}
+	}
+	if fingerprint == "" {
+		return nil
 	}
 
 	p.inboundIdentityMu.Lock()

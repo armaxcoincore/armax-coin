@@ -555,7 +555,7 @@ func TestP2P_InboundFingerprintCacheBoundedAndNoDiskWrite(t *testing.T) {
 	const totalCerts = MaxInboundFingerprints + 452 // 2500 total
 	for i := 0; i < totalCerts; i++ {
 		fp := fmt.Sprintf("%064x", i+1)
-		if err := ps.verifyOrRecordInboundIdentity(fp); err != nil {
+		if err := ps.verifyOrRecordInboundIdentity("203.0.113.50", fp); err != nil {
 			t.Fatalf("verifyOrRecordInboundIdentity(%d) failed: %v", i, err)
 		}
 	}
@@ -598,7 +598,7 @@ func TestP2P_InboundFingerprintCacheBoundedAndNoDiskWrite(t *testing.T) {
 	}
 
 	for i := 0; i < 50; i++ {
-		if err := ps.verifyOrRecordInboundIdentity(fmt.Sprintf("f%063x", i+1)); err != nil {
+		if err := ps.verifyOrRecordInboundIdentity("203.0.113.50", fmt.Sprintf("f%063x", i+1)); err != nil {
 			t.Fatalf("verifyOrRecordInboundIdentity post-AddPeer(%d) failed: %v", i, err)
 		}
 	}
