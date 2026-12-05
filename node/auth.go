@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 )
 
 // RPCAuthManager holds the RPC credentials of one server instance. GlobalAuth backs the
@@ -176,20 +177,7 @@ func (alt *authLockoutTracker) recordSuccess(ip string) {
 // daemon and local clients. It prevents clients from guessing based on their
 // working directory when ARMX_DATA_DIR is configured.
 func GetRPCAuthCookiePath() string {
-	netName := core.GetActiveNetwork().Name
-	subDir := netName
-	if subDir == "" {
-		subDir = "mainnet"
-	}
-	targetDir := subDir
-	if envDir := os.Getenv("ARMX_DATA_DIR"); envDir != "" {
-		targetDir = envDir
-		if filepath.Base(envDir) != subDir {
-			targetDir = filepath.Join(envDir, subDir)
-		}
-	}
-	_ = os.MkdirAll(targetDir, 0700)
-	return filepath.Join(targetDir, "armax.cookie")
+	return rpcauth.CookiePath(core.GetActiveNetwork().Name)
 }
 
 var (

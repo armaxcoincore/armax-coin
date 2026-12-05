@@ -32,12 +32,10 @@ import (
 	"github.com/armaxcoincore/armax-coin/armaxhash"
 	"github.com/armaxcoincore/armax-coin/core"
 	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
-	"github.com/armaxcoincore/armax-coin/node"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
 
 var (
-	_ = node.GetRPCAuthCookiePath
 	_ = wallet.ValidateAddress
 )
 
@@ -382,7 +380,7 @@ func main() {
 	cookieAutoLoaded := false
 	if *keyPtr == "" && (*userPtr == "" || *passPtr == "") {
 		cookieCandidates := []string{
-			node.GetRPCAuthCookiePath(),
+			rpcauth.CookiePath(core.GetActiveNetwork().Name),
 			"armax.cookie",
 			filepath.Join(netChoice, "armax.cookie"),
 		}
