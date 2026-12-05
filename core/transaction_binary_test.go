@@ -383,9 +383,9 @@ func TestBlockBinarySizeActivation_BackwardCompatibility(t *testing.T) {
 	unlock := AcquireNetworkTestLock()
 	defer unlock()
 
-	savedNet := ActiveNetwork
-	ActiveNetwork = TestnetProfile
-	defer func() { ActiveNetwork = savedNet }()
+	savedNet := activeNetwork
+	activeNetwork = TestnetProfile
+	defer func() { activeNetwork = savedNet }()
 	ResetBlockBinarySizeActivationHeightOverride()
 	defer ResetBlockBinarySizeActivationHeightOverride()
 
@@ -551,9 +551,9 @@ func TestMainnetRemainLocked_WithGenesisASERTAndBinaryReady(t *testing.T) {
 		t.Fatalf("expected MainnetProfile.AntiStallActivationHeight == -1 on Mainnet, got %d", MainnetProfile.AntiStallActivationHeight)
 	}
 
-	savedNet := ActiveNetwork
-	ActiveNetwork = MainnetProfile
-	defer func() { ActiveNetwork = savedNet }()
+	savedNet := activeNetwork
+	activeNetwork = MainnetProfile
+	defer func() { activeNetwork = savedNet }()
 
 	EnableLocalMainnet()
 	defer DisableLocalMainnet()

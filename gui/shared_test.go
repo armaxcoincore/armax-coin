@@ -767,12 +767,11 @@ func TestResolveGUIDataDir_WritableFallbackAndEmbeddedNodeStatusAPI(t *testing.T
 
 func TestHandleCLI_GetMempoolInfoQueriesMempoolNotStats(t *testing.T) {
 	origRPC := rpcURL
-	origNet := core.ActiveNetwork
 	t.Cleanup(func() {
 		rpcURL = origRPC
-		core.ActiveNetwork = origNet
 	})
-	core.ActiveNetwork = core.TestnetProfile
+	lockTestNetwork(t)
+	setTestNetwork(t, "testnet")
 
 	var mempoolPayload []core.Transaction
 	statsHits := 0
@@ -1095,9 +1094,9 @@ minedOK:
 }
 
 func TestCPUMiner_WaitingForSyncAutoStartAndLegacyV1011Fallback(t *testing.T) {
+	lockTestNetwork(t)
 	origRPC := rpcURL
 	origAddr := activeAddress
-	origCoreNet := core.ActiveNetwork
 	origSync := getCachedSyncStatus()
 	origPeers := atomic.LoadInt64(&lastPeersActive)
 	t.Cleanup(func() {
@@ -1105,7 +1104,6 @@ func TestCPUMiner_WaitingForSyncAutoStartAndLegacyV1011Fallback(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		rpcURL = origRPC
 		activeAddress = origAddr
-		core.ActiveNetwork = origCoreNet
 		setCachedSyncStatus(origSync)
 		atomic.StoreInt64(&lastPeersActive, origPeers)
 	})
@@ -1173,7 +1171,7 @@ func TestCPUMiner_WaitingForSyncAutoStartAndLegacyV1011Fallback(t *testing.T) {
 	defer srv.Close()
 
 	rpcURL = srv.URL
-	core.ActiveNetwork = core.TestnetProfile
+	setTestNetwork(t, "testnet")
 	activeAddress = "armx1cdj242tzwrp5uutzyktj0p4jsyl0s06ahxfk3xzv0vqgnn438e7s2ps308"
 
 	startBody := `{"miner":"armx1cdj242tzwrp5uutzyktj0p4jsyl0s06ahxfk3xzv0vqgnn438e7s2ps308","threads":1,"delay":100}`
@@ -1301,7 +1299,7 @@ func TestCPUMiner_WaitingForSyncAutoStartAndLegacyV1011Fallback(t *testing.T) {
 	}
 
 	// (d) Legacy v1.0.11 /stats fallback (no "synced" field): testnet requires peers_active > 0, regtest exempt.
-	core.ActiveNetwork = core.TestnetProfile
+	setTestNetwork(t, "testnet")
 	st0 := computeLegacyV1011SyncStatus(100, 0)
 	if st0.Synced || !st0.Syncing {
 		t.Fatalf("legacy v1.0.11 fallback on testnet with 0 peers must wait for sync, got: %+v", st0)
@@ -1311,7 +1309,7 @@ func TestCPUMiner_WaitingForSyncAutoStartAndLegacyV1011Fallback(t *testing.T) {
 		t.Fatalf("legacy v1.0.11 fallback on testnet with >=1 peers must unlock, got: %+v", st1)
 	}
 
-	core.ActiveNetwork = core.RegtestProfile
+	setTestNetwork(t, "regtest")
 	stReg := computeLegacyV1011SyncStatus(0, 0)
 	if !stReg.Synced || stReg.Syncing {
 		t.Fatalf("legacy v1.0.11 fallback on regtest must be synced even with 0 peers, got: %+v", stReg)

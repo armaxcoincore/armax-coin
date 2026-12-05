@@ -1318,8 +1318,8 @@ func handleWalletInfo(w http.ResponseWriter, r *http.Request) {
 		"active_wallet_id":    curID,
 		"active_wallet_label": label,
 		"version":             core.Version,
-		"network":             core.ActiveNetwork.NetworkID,
-		"ticker":              core.TickerForNetworkID(core.ActiveNetwork.NetworkID),
+		"network":             core.GetActiveNetwork().NetworkID,
+		"ticker":              core.TickerForNetworkID(core.GetActiveNetwork().NetworkID),
 		"crypto":              "ML-DSA-65 (FIPS 204)",
 	})
 }
@@ -1771,7 +1771,7 @@ func handleCLI(w http.ResponseWriter, r *http.Request) {
 	if command == "getpeerinfo" {
 		bodyBytes = filterSafePeersJSON(bodyBytes, core.GetActiveNetwork())
 	} else if (command == "getmempoolinfo" || command == "mempool") && resp.StatusCode == http.StatusOK {
-		bodyBytes = formatMempoolInfoJSON(bodyBytes, core.ActiveNetwork.NetworkID)
+		bodyBytes = formatMempoolInfoJSON(bodyBytes, core.GetActiveNetwork().NetworkID)
 	}
 	bodyBytes = []byte(RedactIPs(string(bodyBytes)))
 	w.Header().Set("Content-Type", "application/json")
@@ -1820,7 +1820,7 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	expectedNetID := core.ActiveNetwork.NetworkID
+	expectedNetID := core.GetActiveNetwork().NetworkID
 	hdrNetID := strings.TrimSpace(resp.Header.Get("X-Network-ID"))
 	if hdrNetID == "" {
 		http.Error(w, "missing X-Network-ID response header", http.StatusBadGateway)
@@ -2126,7 +2126,7 @@ func handleMempool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resp.StatusCode == http.StatusOK {
-		bodyBytes = formatMempoolInfoJSON(bodyBytes, core.ActiveNetwork.NetworkID)
+		bodyBytes = formatMempoolInfoJSON(bodyBytes, core.GetActiveNetwork().NetworkID)
 	}
 	bodyBytes = []byte(RedactIPs(string(bodyBytes)))
 	w.Header().Set("Content-Type", "application/json")
@@ -2135,7 +2135,7 @@ func handleMempool(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleBalance(w http.ResponseWriter, r *http.Request) {
-	if err := verifyNodeNetworkErr(rpcURL, core.ActiveNetwork.NetworkID); err != nil {
+	if err := verifyNodeNetworkErr(rpcURL, core.GetActiveNetwork().NetworkID); err != nil {
 		http.Error(w, fmt.Sprintf("Node network validation failed: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -2171,7 +2171,7 @@ func handleFeeEstimate(w http.ResponseWriter, r *http.Request) {
 		recipient,
 		amtArmoids,
 		int(atomic.LoadInt64(&lastMempoolSize)),
-		core.ActiveNetwork.NetworkID,
+		core.GetActiveNetwork().NetworkID,
 		currentNextBlockHeightForFee(),
 	)
 	w.Header().Set("Content-Type", "application/json")
@@ -2225,7 +2225,7 @@ func effectiveMaturityInt() int {
 }
 
 func handleHistory(w http.ResponseWriter, r *http.Request) {
-	if err := verifyNodeNetworkErr(rpcURL, core.ActiveNetwork.NetworkID); err != nil {
+	if err := verifyNodeNetworkErr(rpcURL, core.GetActiveNetwork().NetworkID); err != nil {
 		http.Error(w, fmt.Sprintf("Node network validation failed: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -2289,11 +2289,11 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 	var syncErr error
 
 	if store := ensureHistoryStore(); store != nil {
-		records, meta, syncErr = store.SyncAddress(r.Context(), client, rpcURL, core.ActiveNetwork.NetworkID, addr, tipH, tipHash, forceFull)
+		records, meta, syncErr = store.SyncAddress(r.Context(), client, rpcURL, core.GetActiveNetwork().NetworkID, addr, tipH, tipHash, forceFull)
 	} else {
 		var ch int
 		var th string
-		records, ch, th, syncErr = FetchHistoryRange(r.Context(), client, rpcURL, addr, core.ActiveNetwork.NetworkID, 0, 2000, nil)
+		records, ch, th, syncErr = FetchHistoryRange(r.Context(), client, rpcURL, addr, core.GetActiveNetwork().NetworkID, 0, 2000, nil)
 		meta = HistorySyncMeta{SyncedHeight: ch, SyncedTipHash: th}
 	}
 
@@ -2350,7 +2350,7 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 	if !core.ValidateAddress(to) {
 		if netID, ok := core.NetworkIDForAddress(to); ok {
 			http.Error(w, fmt.Sprintf("Rejected before signing: recipient is a %s address; this wallet is on %s (expected %s1...)",
-				netID, core.ActiveNetwork.NetworkID, core.ActiveAddressHRP()), http.StatusBadRequest)
+				netID, core.GetActiveNetwork().NetworkID, core.ActiveAddressHRP()), http.StatusBadRequest)
 			return
 		}
 		http.Error(w, "Invalid recipient Bech32 address", http.StatusBadRequest)
@@ -2378,7 +2378,7 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := verifyNodeNetworkErr(rpcURL, core.ActiveNetwork.NetworkID); err != nil {
+	if err := verifyNodeNetworkErr(rpcURL, core.GetActiveNetwork().NetworkID); err != nil {
 		http.Error(w, fmt.Sprintf("Node network validation failed: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -2422,7 +2422,7 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 	// The signing wallet must belong to the active network too; never sign with a foreign-network key.
 	if !core.ValidateAddress(signingWallet.Address) {
 		http.Error(w, fmt.Sprintf("Rejected before signing: active wallet is not a %s wallet (expected %s1...)",
-			core.ActiveNetwork.NetworkID, core.ActiveAddressHRP()), http.StatusBadRequest)
+			core.GetActiveNetwork().NetworkID, core.ActiveAddressHRP()), http.StatusBadRequest)
 		return
 	}
 
@@ -2454,8 +2454,8 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Failed to query balance (HTTP %d)", bResp.StatusCode), http.StatusBadGateway)
 		return
 	}
-	if netHdr := strings.TrimSpace(bResp.Header.Get("X-Network-ID")); netHdr != "" && !strings.EqualFold(netHdr, core.ActiveNetwork.NetworkID) {
-		http.Error(w, fmt.Sprintf("Network mismatch on /balance: daemon reported %s, expected %s", netHdr, core.ActiveNetwork.NetworkID), http.StatusBadGateway)
+	if netHdr := strings.TrimSpace(bResp.Header.Get("X-Network-ID")); netHdr != "" && !strings.EqualFold(netHdr, core.GetActiveNetwork().NetworkID) {
+		http.Error(w, fmt.Sprintf("Network mismatch on /balance: daemon reported %s, expected %s", netHdr, core.GetActiveNetwork().NetworkID), http.StatusBadGateway)
 		return
 	}
 	var bal struct {
@@ -3139,7 +3139,7 @@ func handleAddressBook(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleExportCSV(w http.ResponseWriter, r *http.Request) {
-	if err := verifyNodeNetworkErr(rpcURL, core.ActiveNetwork.NetworkID); err != nil {
+	if err := verifyNodeNetworkErr(rpcURL, core.GetActiveNetwork().NetworkID); err != nil {
 		http.Error(w, fmt.Sprintf("Node network validation failed: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -3153,9 +3153,9 @@ func handleExportCSV(w http.ResponseWriter, r *http.Request) {
 	var records []PagedHistoryRecord
 	var err error
 	if store := ensureHistoryStore(); store != nil {
-		records, _, err = store.SyncAddress(r.Context(), client, rpcURL, core.ActiveNetwork.NetworkID, addr, tipH, tipHash, false)
+		records, _, err = store.SyncAddress(r.Context(), client, rpcURL, core.GetActiveNetwork().NetworkID, addr, tipH, tipHash, false)
 	} else {
-		records, _, _, err = FetchHistoryRange(r.Context(), client, rpcURL, addr, core.ActiveNetwork.NetworkID, 0, 2000, nil)
+		records, _, _, err = FetchHistoryRange(r.Context(), client, rpcURL, addr, core.GetActiveNetwork().NetworkID, 0, 2000, nil)
 	}
 	if err != nil && len(records) == 0 {
 		http.Error(w, fmt.Sprintf("Failed to query full history: %v", err), http.StatusBadGateway)
@@ -3165,7 +3165,7 @@ func handleExportCSV(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv")
 	w.Header().Set("Content-Disposition", "attachment;filename=armax_transactions.csv")
 
-	ticker := core.TickerForNetworkID(core.ActiveNetwork.NetworkID)
+	ticker := core.TickerForNetworkID(core.GetActiveNetwork().NetworkID)
 	_, _ = w.Write([]byte(fmt.Sprintf("Index,Type,Amount_%s,Height,TXID,Timestamp\n", ticker)))
 	for i, rec := range records {
 		txType := strings.ReplaceAll(ClassifyTxType(rec.Tx, addr), ",", " ")
@@ -3199,10 +3199,10 @@ func handleWebUI(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 	})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	ticker := core.TickerForNetworkID(core.ActiveNetwork.NetworkID)
+	ticker := core.TickerForNetworkID(core.GetActiveNetwork().NetworkID)
 	html := strings.ReplaceAll(webUIHTML, "{{TICKER}}", ticker)
 	html = strings.ReplaceAll(html, "{{ADDR_PREFIX}}", core.ActiveAddressHRP()+"1")
-	html = strings.ReplaceAll(html, "{{NETWORK_LABEL}}", strings.ToUpper(core.ActiveNetwork.Name))
+	html = strings.ReplaceAll(html, "{{NETWORK_LABEL}}", strings.ToUpper(core.GetActiveNetwork().Name))
 	html = strings.ReplaceAll(html, "{{SESSION_TOKEN}}", token)
 	_, _ = w.Write([]byte(html))
 }

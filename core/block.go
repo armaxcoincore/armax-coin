@@ -123,7 +123,7 @@ func (b *Block) CalculateHashWithError() (string, error) {
 }
 
 // CalculateHashWithErrorForProfile evaluates the block header hash against an explicit NetworkProfile
-// without reading global ActiveNetwork state.
+// without reading the global active network profile.
 func (b *Block) CalculateHashWithErrorForProfile(prof NetworkProfile) (string, error) {
 	if prof.ArmaxHashV2ActivationHeight > 0 && b.Index > 0 && int64(b.Index) >= prof.ArmaxHashV2ActivationHeight {
 		return b.CalculateArmaxHashV2ForNetwork(prof.NetworkID)

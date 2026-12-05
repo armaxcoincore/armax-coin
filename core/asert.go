@@ -447,8 +447,8 @@ func stepEffectiveDriftForProfile(prof NetworkProfile, prevDrift int64, prevBloc
 }
 
 // calculateExpectedTargetForProfile computes the expected 256-bit target strictly against prof
-// without reading or mutating global ActiveNetwork state. Used when validating blocks on a
-// chain whose network identity differs from the caller's global ActiveNetwork.
+// without reading or mutating the global active network profile. Used when validating blocks on a
+// chain whose network identity differs from the caller's active network.
 func calculateExpectedTargetForProfile(prof NetworkProfile, chain []Block, nextIndex int, candidateTimestamp int64) *big.Int {
 	basePowLimit := parseTargetHexOrFallback(prof.PowLimitHex, DifficultyToTarget(1))
 	armaxLimit := parseTargetHexOrFallback(prof.ArmaxHashPowLimitHex, DifficultyToTarget(3))

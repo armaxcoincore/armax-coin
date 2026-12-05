@@ -9,14 +9,14 @@ func withAntiStallTestnet(t *testing.T, height int64) {
 	t.Helper()
 	unlock := AcquireNetworkTestLock()
 	netMu.Lock()
-	origNet := ActiveNetwork
-	ActiveNetwork = TestnetProfile
+	origNet := activeNetwork
+	activeNetwork = TestnetProfile
 	netMu.Unlock()
 	SetAntiStallActivationHeight(height)
 	t.Cleanup(func() {
 		ResetAntiStallActivationHeightOverride()
 		netMu.Lock()
-		ActiveNetwork = origNet
+		activeNetwork = origNet
 		netMu.Unlock()
 		unlock()
 	})
@@ -142,11 +142,11 @@ func TestAntiStall_T06_MainnetStrictProtection(t *testing.T) {
 
 	origNet := GetActiveNetwork()
 	netMu.Lock()
-	ActiveNetwork = MainnetProfile
+	activeNetwork = MainnetProfile
 	netMu.Unlock()
 	defer func() {
 		netMu.Lock()
-		ActiveNetwork = origNet
+		activeNetwork = origNet
 		netMu.Unlock()
 	}()
 

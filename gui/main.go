@@ -327,7 +327,7 @@ type TxHistoryRecord struct {
 func armxTicker() string {
 	netID := activeNetwork.NetworkID
 	if netID == "" {
-		netID = core.ActiveNetwork.NetworkID
+		netID = core.GetActiveNetwork().NetworkID
 	}
 	return core.TickerForNetworkID(netID)
 }

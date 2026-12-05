@@ -115,7 +115,7 @@ func TestHandlePeers_NeverLeaksPeerIPs(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Network-ID", core.ActiveNetwork.NetworkID)
+		w.Header().Set("X-Network-ID", core.GetActiveNetwork().NetworkID)
 		if strings.HasPrefix(r.URL.Path, "/peers") {
 			_, _ = w.Write([]byte(`[
 				{"endpoint":"testnet-seed1.armax-coin.cloud:19335", "display_address":"testnet-seed1.armax-coin.cloud:19335", "is_seed":true, "is_active":true},

@@ -135,9 +135,8 @@ func TestUnixGUIHandleStats_NetworkMismatchRejected(t *testing.T) {
 	defer func() { rpcURL = origRPC }()
 	rpcURL = foreignSrv.URL
 
-	origNet := core.ActiveNetwork
-	defer func() { core.ActiveNetwork = origNet }()
-	core.ActiveNetwork = core.TestnetProfile
+	lockTestNetwork(t)
+	setTestNetwork(t, "testnet")
 
 	req := httptest.NewRequest("GET", "/api/stats", nil)
 	w := httptest.NewRecorder()
@@ -168,9 +167,8 @@ func TestUnixGUIHandleBalance_NetworkMismatchRejected(t *testing.T) {
 	defer func() { rpcURL = origRPC }()
 	rpcURL = foreignSrv.URL
 
-	origNet := core.ActiveNetwork
-	defer func() { core.ActiveNetwork = origNet }()
-	core.ActiveNetwork = core.TestnetProfile
+	lockTestNetwork(t)
+	setTestNetwork(t, "testnet")
 
 	req := httptest.NewRequest("GET", "/api/balance", nil)
 	w := httptest.NewRecorder()
@@ -201,9 +199,8 @@ func TestUnixGUIHandleSend_NetworkMismatchRejected(t *testing.T) {
 	defer func() { rpcURL = origRPC }()
 	rpcURL = foreignSrv.URL
 
-	origNet := core.ActiveNetwork
-	defer func() { core.ActiveNetwork = origNet }()
-	core.ActiveNetwork = core.TestnetProfile
+	lockTestNetwork(t)
+	setTestNetwork(t, "testnet")
 
 	payload := fmt.Sprintf(`{"to":"%s","amount":"1.0","passphrase":"test"}`, core.GenesisMiner)
 	req := httptest.NewRequest("POST", "/api/send", bytes.NewBufferString(payload))
@@ -864,7 +861,7 @@ func TestUnixGUIExportCSV_FullPagedHistoryAndSystemCoinbase(t *testing.T) {
 
 	addr := "armx1cdj242tzwrp5uutzyktj0p4jsyl0s06ahxfk3xzv0vqgnn438e7s2ps308"
 	peer := "armx1923456789abcdef0123456789abcdef0123456789abcdef0123456789"
-	netID := core.ActiveNetwork.NetworkID
+	netID := core.GetActiveNetwork().NetworkID
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Network-ID", netID)
