@@ -36,8 +36,18 @@ type Config struct {
 	SeedFingerprints map[string]string `json:"seed_fingerprints,omitempty"`
 	// Whitelist holds IP addresses exempt from ban scoring and message rate limits
 	Whitelist []string `json:"whitelist,omitempty"`
-	// StoreCompression compresses newly written block records. Default off: v1.0.6 cannot read them.
-	StoreCompression bool `json:"store_compression,omitempty"`
+	// StoreCompression controls compression of newly written block, undo and snapshot records.
+	// nil keeps the default (on, unless ARMX_STORE_COMPRESSION=0); an explicit false turns it off,
+	// which keeps new records readable by v1.0.6.
+	StoreCompression *bool `json:"store_compression,omitempty"`
+}
+
+// ApplyStoreCompression applies the config's store_compression setting, if it is present, to the
+// core record encoder. An absent setting leaves the current default untouched.
+func (c *Config) ApplyStoreCompression() {
+	if c != nil && c.StoreCompression != nil {
+		core.SetStoreCompression(*c.StoreCompression)
+	}
 }
 
 // DefaultConfig returns production default settings for active network profile [N-20, TASK P1]

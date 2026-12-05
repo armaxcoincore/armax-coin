@@ -11,8 +11,8 @@ import (
 )
 
 func TestRecordCodecRoundTrip(t *testing.T) {
+	defer SetStoreCompression(StoreCompressionEnabled())
 	SetStoreCompression(true)
-	defer SetStoreCompression(false)
 
 	big := bytes.Repeat([]byte(`{"a":"0123456789abcdef"}`), 200)
 	enc := encodeRecord(big)
@@ -73,7 +73,7 @@ func recordForms(t *testing.T, path string) (plain, compressed int) {
 // RewriteStoreRecords(false) restores a store identical to one that never used compression.
 func TestStoreCompressionMixedAndDowngrade(t *testing.T) {
 	setupC24EasyTarget(t)
-	defer SetStoreCompression(false)
+	defer SetStoreCompression(StoreCompressionEnabled())
 
 	tempDir := t.TempDir()
 	t.Setenv("ARMX_DATA_DIR", tempDir)
@@ -180,8 +180,8 @@ func dumpStoreFile(t *testing.T, path string) map[string]string {
 
 // TestStoreCompressionRatio logs the saving on records shaped like real ML-DSA-65 transactions.
 func TestStoreCompressionRatio(t *testing.T) {
+	defer SetStoreCompression(StoreCompressionEnabled())
 	SetStoreCompression(true)
-	defer SetStoreCompression(false)
 
 	sig := make([]byte, 3309)
 	pub := make([]byte, 1952)

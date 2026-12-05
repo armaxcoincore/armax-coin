@@ -197,12 +197,12 @@ func (bc *Blockchain) saveToFileFrom(startHeight int) error {
 	defer release()
 
 	return db.Update(func(tx *bolt.Tx) error {
-		bktB := tx.Bucket(bktBlocks)
+		bktB := writeBucket(tx, bktBlocks)
 		bktH := tx.Bucket(bktHashIndex)
 		bktT := tx.Bucket(bktTxIndex)
-		bktW := tx.Bucket(bktChainwork)
+		bktW := writeBucket(tx, bktChainwork)
 		bktS := tx.Bucket(bktSnapshots)
-		bktU := tx.Bucket(bktUndo)
+		bktU := writeBucket(tx, bktUndo)
 		bktM := tx.Bucket(bktMeta)
 
 		runningWork := big.NewInt(0)
@@ -325,7 +325,7 @@ func (bc *Blockchain) saveToFileFrom(startHeight int) error {
 					if bc.undoHistory != nil {
 						if u, ok := bc.undoHistory[b.Index]; ok && u != nil {
 							if uData, err := json.Marshal(u); err == nil {
-								_ = bktU.Put(hBytes, encodeRecord(uData))
+								_ = bktU.Put(hBytes, encodeStateRecord(uData))
 							}
 						}
 					}
@@ -339,12 +339,16 @@ func (bc *Blockchain) saveToFileFrom(startHeight int) error {
 				if err != nil {
 					return fmt.Errorf("failed to marshal state snapshot: %w", err)
 				}
-				if err := bktS.Put(hBytes, encodeRecord(sData)); err != nil {
+				if err := bktS.Put(hBytes, encodeStateRecord(sData)); err != nil {
 					return err
 				}
 			} else if reorgStartHeight != -1 && b.Index >= reorgStartHeight && i != len(bc.Chain)-1 && bktS != nil {
 				_ = bktS.Delete(hBytes)
 			}
+		}
+
+		if len(bc.Chain) > 0 {
+			_, _ = pruneUndoBelow(tx, bc.Chain[len(bc.Chain)-1].Index, 0)
 		}
 
 		if bktM != nil {
