@@ -58,17 +58,20 @@ func methodIn(list []string, method string) bool {
 }
 
 func (rt *rpcRoute) writeError(w http.ResponseWriter, code int, msg string) {
-	if rt.errorStyle == rpcErrorStatusMessage {
+	switch rt.errorStyle {
+	case rpcErrorStatusMessage:
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"status":  "error",
 			"message": msg,
 		})
-		return
+	case rpcErrorPlain:
+		b, _ := json.Marshal(map[string]string{"error": msg})
+		http.Error(w, string(b), code)
+	default:
+		panic(fmt.Sprintf("rpc route %q: unknown error style %d", rt.path, rt.errorStyle))
 	}
-	b, _ := json.Marshal(map[string]string{"error": msg})
-	http.Error(w, string(b), code)
 }
 
 // serve wraps the route handler with the route's method, origin, auth and body-limit checks.
