@@ -926,6 +926,9 @@ func TestTOFU_ProductionInit_SharedDataDir_IsolationAndStability(t *testing.T) {
 	// 4. Reload both stores while switching the global profile;
 	// Assert each has the right NetworkID/fingerprint and neither enters corrupt-store mode.
 	ClearPeerServers()
+	// Reloaded servers below use RequireTLS=true; drop them when the test ends so the
+	// registry-derived IsStrictTLS() cannot leak into later tests.
+	defer ClearPeerServers()
 
 	// Switch global profile to testnet, then reload mainnet server
 	_ = core.SetNetwork("testnet")

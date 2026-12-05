@@ -33,6 +33,25 @@ type ServerConfig struct {
 	RPCUser     string
 	RPCPassword string
 	MineKey     string
+
+	// auth and mining hold per-instance RPC state; nil falls back to the package-level
+	// GlobalAuth and shared mining job, as used by RunServerWithConfig and direct handler tests.
+	auth   *RPCAuthManager
+	mining *miningJobState
+}
+
+func (c *ServerConfig) rpcAuth() *RPCAuthManager {
+	if c != nil && c.auth != nil {
+		return c.auth
+	}
+	return GlobalAuth
+}
+
+func (c *ServerConfig) miningJobs() *miningJobState {
+	if c != nil && c.mining != nil {
+		return c.mining
+	}
+	return defaultMiningJobs
 }
 
 // IPRateLimiter provides per-IP request throttling
@@ -188,24 +207,62 @@ func isAllowedOrigin(rawURL string) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
+// miningJobState serializes the /mine jobs of one RPC server instance.
+type miningJobState struct {
+	active int32
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	ctx    context.Context
+	done   chan struct{}
+}
+
 var (
-	activeMiningJob    int32
-	activeMiningMu     sync.Mutex
-	activeMiningCancel context.CancelFunc
-	activeMiningCtx    context.Context
-	activeMiningDone   chan struct{}
+	defaultMiningJobs = &miningJobState{}
+
+	// runningMiningJobs lists the instances with a /mine job in progress, so the package-level
+	// CancelActiveMining can still stop every job, as it did when the state was global.
+	runningMiningJobsMu sync.Mutex
+	runningMiningJobs   = make(map[*miningJobState]struct{})
 )
 
-// CancelActiveMining aborts any currently executing /mine RPC job, returning true if one was active.
-func CancelActiveMining() bool {
-	activeMiningMu.Lock()
-	cancel := activeMiningCancel
-	activeMiningMu.Unlock()
+// cancelActive aborts this instance's running /mine job, returning true if one was active.
+func (s *miningJobState) cancelActive() bool {
+	s.mu.Lock()
+	cancel := s.cancel
+	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 		return true
 	}
 	return false
+}
+
+func (s *miningJobState) setRunning(running bool) {
+	runningMiningJobsMu.Lock()
+	defer runningMiningJobsMu.Unlock()
+	if running {
+		runningMiningJobs[s] = struct{}{}
+	} else {
+		delete(runningMiningJobs, s)
+	}
+}
+
+// CancelActiveMining aborts every currently executing /mine RPC job in the process, returning true
+// if one was active. Use EmbeddedNodeHandle.CancelActiveMining to stop a single instance's job.
+func CancelActiveMining() bool {
+	runningMiningJobsMu.Lock()
+	states := make([]*miningJobState, 0, len(runningMiningJobs))
+	for s := range runningMiningJobs {
+		states = append(states, s)
+	}
+	runningMiningJobsMu.Unlock()
+	stopped := false
+	for _, s := range states {
+		if s.cancelActive() {
+			stopped = true
+		}
+	}
+	return stopped
 }
 
 // writeJSONError safely serializes an error message into a valid JSON object [T10]
@@ -281,7 +338,12 @@ func isAuthorizedMiner(r *http.Request, cfg *ServerConfig) bool {
 	if err != nil || clientIP == "" {
 		clientIP = r.RemoteAddr
 	}
-	if globalAuthLockout.isLocked(clientIP) {
+	// A locked-out IP is refused before any check, except for trusted loopback clients, which may
+	// still present a long X-Mine-Key or the cookie (see Authenticate).
+	auth := cfg.rpcAuth()
+	lockout := auth.lockoutTracker()
+	locked := lockout.isLocked(clientIP)
+	if locked && !isTrustedLocalRequest(r) {
 		return false
 	}
 
@@ -292,19 +354,44 @@ func isAuthorizedMiner(r *http.Request, cfg *ServerConfig) bool {
 		configuredKey = os.Getenv("ARMX_MINE_KEY")
 	}
 
-	if configuredKey != "" {
+	if configuredKey != "" && (!locked || len(configuredKey) >= minLockoutBypassMineKeyLen) {
 		clientKey := r.Header.Get("X-Mine-Key")
 		if clientKey != "" && constantTimeCompare(clientKey, configuredKey) {
-			globalAuthLockout.recordSuccess(clientIP)
+			if !locked {
+				lockout.recordSuccess(clientIP)
+			}
 			return true
 		}
 	}
 
-	return Authenticate(r)
+	return auth.authenticate(r)
+}
+
+// maxPeersPerRegistration caps how many resolved addresses one POST /peers request may add, so a
+// seed name resolving to many records cannot flood the address book in a single call.
+const maxPeersPerRegistration = 8
+
+// rpcMaxHeaderBytes bounds request headers on the RPC listener; RPC clients send a few short
+// headers, so the net/http default of 1 MiB only widens the memory cost of slow or idle clients.
+const rpcMaxHeaderBytes = 16 << 10
+
+// newRPCHTTPServer returns the http.Server settings shared by the daemon and embedded RPC listeners.
+func newRPCHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    rpcMaxHeaderBytes,
+	}
 }
 
 // NewRPCHandler creates and returns the central HTTP handler for Armaxcoin RPC
 func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateLimiter, cfg *ServerConfig) http.Handler {
+	rpcAuth := cfg.rpcAuth()
+	miningJobs := cfg.miningJobs()
 	if limiter == nil {
 		limiter = newIPRateLimiter()
 	}
@@ -781,6 +868,8 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		circulatingSupply := bc.GetCirculatingSupply()
 		maturity := bc.GetCoinbaseMaturity()
 		latest := bc.GetLatestBlockUnsafe()
+		// GetASERTScheduleDrift indexes bc.Chain, so it must run before the read lock is released.
+		driftSec, hasDrift := core.GetASERTScheduleDrift(bc.Chain, height)
 		bc.Lock.RUnlock()
 
 		chainwork := bc.GetTotalChainwork().String()
@@ -876,7 +965,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			"sync_progress":                 syncProgress,
 			"sync_reason":                   syncReason,
 		}
-		if driftSec, hasDrift := core.GetASERTScheduleDrift(bc.Chain, height); hasDrift {
+		if hasDrift {
 			statsPayload["asert_drift_seconds"] = driftSec
 			var driftFmt string
 			if driftSec == 0 {
@@ -1019,7 +1108,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	// Endpoint: Peer list management (POST requires authentication)
 	mux.HandleFunc("/peers", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			if !Authenticate(r) {
+			if !rpcAuth.authenticate(r) {
 				w.Header().Set("WWW-Authenticate", `Basic realm="Armaxcoin RPC"`)
 				http.Error(w, `{"error":"401 Unauthorized: Valid RPC credentials required to register peers"}`, http.StatusUnauthorized)
 				return
@@ -1033,7 +1122,11 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 					if peerServer.IsLocalMainnet() {
 						_ = peerServer.AddPeer(body.Peer)
 					} else {
-						for _, resolvedPeer := range ResolveDNSSeed(body.Peer) {
+						resolved := ResolveDNSSeed(body.Peer)
+						if len(resolved) > maxPeersPerRegistration {
+							resolved = resolved[:maxPeersPerRegistration]
+						}
+						for _, resolvedPeer := range resolved {
 							_ = peerServer.AddPeer(resolvedPeer)
 						}
 					}
@@ -1213,6 +1306,8 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		pooledTx := len(bc.Mempool)
 		chainName := strings.ToLower(core.GetActiveNetwork().Name)
 		isGenerating := bc.GetMiningHashrate() > 0
+		// GetASERTScheduleDrift indexes bc.Chain, so it must run before the read lock is released.
+		driftSec, hasDrift := core.GetASERTScheduleDrift(bc.Chain, latest.Index)
 		bc.Lock.RUnlock()
 
 		powAlgo := "sha256d"
@@ -1254,7 +1349,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			"generate":                isGenerating,
 			"warnings":                "",
 		}
-		if driftSec, hasDrift := core.GetASERTScheduleDrift(bc.Chain, latest.Index); hasDrift {
+		if hasDrift {
 			miningInfoPayload["asert_drift_seconds"] = driftSec
 		}
 
@@ -1515,15 +1610,15 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		// Serialize active mining jobs across concurrent requests [T10].
 		// If a prior request's client context was just cancelled, wait briefly for its
 		// goroutine to unwind and clear activeMiningJob rather than returning spurious 409.
-		acquired := atomic.CompareAndSwapInt32(&activeMiningJob, 0, 1)
+		acquired := atomic.CompareAndSwapInt32(&miningJobs.active, 0, 1)
 		if !acquired {
-			activeMiningMu.Lock()
-			prevCtx := activeMiningCtx
-			prevDone := activeMiningDone
-			activeMiningMu.Unlock()
+			miningJobs.mu.Lock()
+			prevCtx := miningJobs.ctx
+			prevDone := miningJobs.done
+			miningJobs.mu.Unlock()
 
 			if prevDone == nil {
-				acquired = atomic.CompareAndSwapInt32(&activeMiningJob, 0, 1)
+				acquired = atomic.CompareAndSwapInt32(&miningJobs.active, 0, 1)
 			} else if prevCtx != nil {
 				if prevCtx.Err() == nil {
 					tWait := time.NewTimer(50 * time.Millisecond)
@@ -1544,7 +1639,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 					}
 					tDrain.Stop()
 				}
-				acquired = atomic.CompareAndSwapInt32(&activeMiningJob, 0, 1)
+				acquired = atomic.CompareAndSwapInt32(&miningJobs.active, 0, 1)
 			}
 		}
 		if !acquired {
@@ -1554,21 +1649,23 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 
 		doneCh := make(chan struct{})
 		mineCtx, cancelMine := context.WithCancel(r.Context())
-		activeMiningMu.Lock()
-		activeMiningCancel = cancelMine
-		activeMiningCtx = mineCtx
-		activeMiningDone = doneCh
-		activeMiningMu.Unlock()
+		miningJobs.mu.Lock()
+		miningJobs.cancel = cancelMine
+		miningJobs.ctx = mineCtx
+		miningJobs.done = doneCh
+		miningJobs.mu.Unlock()
+		miningJobs.setRunning(true)
 		defer func() {
 			cancelMine()
-			activeMiningMu.Lock()
-			atomic.StoreInt32(&activeMiningJob, 0)
-			if activeMiningDone == doneCh {
-				activeMiningCancel = nil
-				activeMiningCtx = nil
-				activeMiningDone = nil
+			miningJobs.setRunning(false)
+			miningJobs.mu.Lock()
+			atomic.StoreInt32(&miningJobs.active, 0)
+			if miningJobs.done == doneCh {
+				miningJobs.cancel = nil
+				miningJobs.ctx = nil
+				miningJobs.done = nil
 			}
-			activeMiningMu.Unlock()
+			miningJobs.mu.Unlock()
 			close(doneCh)
 		}()
 
@@ -1641,7 +1738,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			return
 		}
 
-		stopped := CancelActiveMining()
+		stopped := miningJobs.cancelActive()
 		status := "idle"
 		if stopped {
 			status = "stopped"
@@ -1846,9 +1943,9 @@ func InitServerFromConfig(bc *core.Blockchain, cfg *Config) (*PeerServer, *Serve
 	}
 
 	// 4. Strict TLS 1.3 Transport Setting [N-08, N-18]
-	if cfg.RequireTLS {
-		SetStrictTLS(true)
-	}
+	// cfg.RequireTLS is applied per instance via peerServer.RequireTLS below; IsStrictTLS()
+	// derives the global policy from registered servers, so the one-way global flag is not
+	// set here and cannot leak into a later InitServerFromConfig(RequireTLS: false).
 
 	// Resolve effective data directory [P1-A]
 	effectiveDataDir := cfg.DataDir
@@ -2009,12 +2106,22 @@ func StartServerWithConfig(bc *core.Blockchain, cfg *Config) {
 // Returns drained=true if and only if all components shut down cleanly, the database was
 // successfully flushed and closed, and the logger closed.
 func ShutdownServerSafely(server *http.Server, peerServer *PeerServer, limiter *IPRateLimiter, bc *core.Blockchain, timeout time.Duration) (drained bool, err error) {
+	return shutdownServerSafely(server, peerServer, limiter, bc, timeout, nil)
+}
+
+// shutdownServerSafely implements ShutdownServerSafely. A non-nil jobs cancels only that
+// instance's /mine job; nil cancels every job in the process.
+func shutdownServerSafely(server *http.Server, peerServer *PeerServer, limiter *IPRateLimiter, bc *core.Blockchain, timeout time.Duration, jobs *miningJobState) (drained bool, err error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
 
 	// Abort any active PoW mining loop before draining HTTP handlers so shutdown does not stall.
-	CancelActiveMining()
+	if jobs != nil {
+		jobs.cancelActive()
+	} else {
+		CancelActiveMining()
+	}
 
 	var httpErr error
 	if server != nil {
@@ -2117,14 +2224,7 @@ func RunServerWithConfig(bc *core.Blockchain, cfg *Config) error {
 			bindPort = p
 		}
 	}
-	server := &http.Server{
-		Addr:              net.JoinHostPort(bindHost, bindPort),
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	server := newRPCHTTPServer(net.JoinHostPort(bindHost, bindPort), handler)
 
 	// Graceful Shutdown (SIGINT, SIGTERM)
 	stopChan := make(chan os.Signal, 1)
@@ -2173,6 +2273,7 @@ type EmbeddedNodeHandle struct {
 	peerServer *PeerServer
 	limiter    *IPRateLimiter
 	bc         *core.Blockchain
+	mining     *miningJobState
 	rpcAddr    string
 	doneCh     chan error
 	stopOnce   sync.Once
@@ -2199,6 +2300,9 @@ func (h *EmbeddedNodeHandle) CancelActiveMining() bool {
 	if h == nil {
 		return false
 	}
+	if h.mining != nil {
+		return h.mining.cancelActive()
+	}
 	return CancelActiveMining()
 }
 
@@ -2210,7 +2314,7 @@ func (h *EmbeddedNodeHandle) Shutdown(timeout time.Duration) (bool, error) {
 	var drained bool
 	var shutdownErr error
 	h.stopOnce.Do(func() {
-		drained, shutdownErr = ShutdownServerSafely(h.server, h.peerServer, h.limiter, h.bc, timeout)
+		drained, shutdownErr = shutdownServerSafely(h.server, h.peerServer, h.limiter, h.bc, timeout, h.mining)
 	})
 	return drained, shutdownErr
 }
@@ -2241,7 +2345,10 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 	}
 
 	limiter := newIPRateLimiter()
-	if err := InitRPCAuth(cfgCopy.RPCUser, cfgCopy.RPCPassword); err != nil {
+	// Embedded instances keep their own credentials, lockouts and /mine job, so several of them in
+	// one process (or alongside GlobalAuth users) do not invalidate or cancel each other.
+	rpcAuth, err := newInstanceRPCAuth(cfgCopy.RPCUser, cfgCopy.RPCPassword)
+	if err != nil {
 		if (cfgCopy.RPCUser == "" || cfgCopy.RPCPassword == "") && !AllowInsecureLocalhost {
 			peerServer.Stop()
 			limiter.Close()
@@ -2249,6 +2356,8 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 		}
 		fmt.Printf("[RPC] Warning: failed to persist RPC auth cookie: %v\n", err)
 	}
+	serverCfg.auth = rpcAuth
+	serverCfg.mining = &miningJobState{}
 
 	handler := NewRPCHandler(bc, peerServer, limiter, serverCfg)
 
@@ -2269,20 +2378,14 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 	}
 
 	boundAddr := ln.Addr().String()
-	server := &http.Server{
-		Addr:              boundAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	server := newRPCHTTPServer(boundAddr, handler)
 
 	handle := &EmbeddedNodeHandle{
 		server:     server,
 		peerServer: peerServer,
 		limiter:    limiter,
 		bc:         bc,
+		mining:     serverCfg.mining,
 		rpcAddr:    boundAddr,
 		doneCh:     make(chan error, 1),
 	}

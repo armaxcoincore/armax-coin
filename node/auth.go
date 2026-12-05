@@ -19,11 +19,31 @@ import (
 	"github.com/armaxcoincore/armax-coin/core"
 )
 
+// RPCAuthManager holds the RPC credentials of one server instance. GlobalAuth backs the
+// package-level wrappers (InitRPCAuth, Authenticate); embedded servers use their own manager so
+// that several instances in one process do not overwrite each other's cookie or lockouts.
 type RPCAuthManager struct {
 	User     string
 	Password string
 	Cookie   string
 	lock     sync.RWMutex
+	// lockout is this manager's per-IP failure tracker; nil means globalAuthLockout.
+	lockout *authLockoutTracker
+}
+
+// newInstanceRPCAuth returns a manager with its own lockout tracker and a freshly persisted
+// cookie. The manager is returned even on error, with cookie auth inactive, so callers can keep
+// serving with armax.conf credentials as InitRPCAuth allows.
+func newInstanceRPCAuth(confUser, confPass string) (*RPCAuthManager, error) {
+	m := &RPCAuthManager{lockout: newAuthLockoutTracker()}
+	return m, m.initCredentials(confUser, confPass)
+}
+
+func (m *RPCAuthManager) lockoutTracker() *authLockoutTracker {
+	if m.lockout != nil {
+		return m.lockout
+	}
+	return globalAuthLockout
 }
 
 var (
@@ -42,9 +62,13 @@ type authLockoutTracker struct {
 	lockouts map[string]time.Time
 }
 
-var globalAuthLockout = &authLockoutTracker{
-	fails:    make(map[string]authFailureRecord),
-	lockouts: make(map[string]time.Time),
+var globalAuthLockout = newAuthLockoutTracker()
+
+func newAuthLockoutTracker() *authLockoutTracker {
+	return &authLockoutTracker{
+		fails:    make(map[string]authFailureRecord),
+		lockouts: make(map[string]time.Time),
+	}
 }
 
 func (alt *authLockoutTracker) isLocked(ip string) bool {
@@ -201,12 +225,17 @@ func constantTimeCompare(a, b string) bool {
 // Propagates all errors from rand.Read, directory creation, file write, sync, and atomic rename.
 // Cookie auth is NOT marked active unless the cookie file has been successfully persisted with 0600 permissions [Phase 7].
 func InitRPCAuth(confUser, confPass string) error {
-	GlobalAuth.lock.Lock()
-	defer GlobalAuth.lock.Unlock()
+	return GlobalAuth.initCredentials(confUser, confPass)
+}
 
-	GlobalAuth.User = confUser
-	GlobalAuth.Password = confPass
-	GlobalAuth.Cookie = "" // Invalidate existing cookie until new one is successfully persisted
+// initCredentials sets m's credentials and persists a new cookie (see InitRPCAuth).
+func (m *RPCAuthManager) initCredentials(confUser, confPass string) error {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+
+	m.User = confUser
+	m.Password = confPass
+	m.Cookie = "" // Invalidate existing cookie until new one is successfully persisted
 
 	// Generate random 16-byte hex token for cookie authentication
 	tokenBytes := make([]byte, 16)
@@ -257,33 +286,52 @@ func InitRPCAuth(confUser, confPass string) error {
 	_ = os.Chmod(cookieFile, 0600)
 
 	// Cookie is securely written; activate cookie auth
-	GlobalAuth.Cookie = cookieToken
+	m.Cookie = cookieToken
 	return nil
 }
 
-// Authenticate verifies HTTP Basic Auth credentials from incoming RPC requests using constant-time checks
-func Authenticate(r *http.Request) bool {
-	GlobalAuth.lock.RLock()
-	defer GlobalAuth.lock.RUnlock()
-
-	clientIP, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if clientIP == "" {
-		clientIP = r.RemoteAddr
-	}
-	if globalAuthLockout.isLocked(clientIP) {
-		return false
-	}
-
+// isTrustedLocalRequest reports whether r arrived directly over loopback, not through a reverse
+// proxy (X-Forwarded-For, X-Real-IP or Forwarded present).
+func isTrustedLocalRequest(r *http.Request) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	isDirectLocal := host == "127.0.0.1" || host == "::1" || host == "localhost"
-
-	// If request passed through a reverse proxy (X-Forwarded-For or X-Real-IP present),
-	// it cannot be treated as a direct trusted localhost request.
 	isProxied := r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != ""
-	isTrustedLocal := isDirectLocal && !isProxied
+	return isDirectLocal && !isProxied
+}
+
+// minLockoutBypassMineKeyLen is the shortest configured X-Mine-Key that may authenticate a trusted
+// loopback client while its IP is locked out; shorter, possibly guessable keys stay subject to it.
+const minLockoutBypassMineKeyLen = 32
+
+// Authenticate verifies HTTP Basic Auth credentials from incoming RPC requests using constant-time checks.
+//
+// The per-IP lockout is enforced before any credential check, except for trusted loopback clients:
+// local wallets, miners and the GUI share 127.0.0.1, so stale-cookie or header-less probes would
+// otherwise lock all of them out. While their IP is locked, such clients can still authenticate
+// with the random cookie, but not with armax.conf credentials, and a success does not lift the
+// lockout, so password guessing over loopback stays rate limited.
+func Authenticate(r *http.Request) bool {
+	return GlobalAuth.authenticate(r)
+}
+
+// authenticate checks r against m's credentials and lockout tracker (see Authenticate).
+func (m *RPCAuthManager) authenticate(r *http.Request) bool {
+	m.lock.RLock()
+	defer m.lock.RUnlock()
+	lockout := m.lockoutTracker()
+
+	clientIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if clientIP == "" {
+		clientIP = r.RemoteAddr
+	}
+	isTrustedLocal := isTrustedLocalRequest(r)
+	locked := lockout.isLocked(clientIP)
+	if locked && !isTrustedLocal {
+		return false
+	}
 
 	// [N-19] Insecure localhost bypass mode is allowed ONLY if explicitly opted in via AllowInsecureLocalhost
 	authHeader := r.Header.Get("Authorization")
@@ -291,46 +339,49 @@ func Authenticate(r *http.Request) bool {
 		if AllowInsecureLocalhost && isTrustedLocal {
 			return true
 		}
-		globalAuthLockout.recordFailure(clientIP)
+		lockout.recordFailure(clientIP)
 		return false
 	}
 
 	parts := strings.SplitN(authHeader, " ", 2)
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Basic") {
-		globalAuthLockout.recordFailure(clientIP)
+		lockout.recordFailure(clientIP)
 		return false
 	}
 
 	payload, err := base64.StdEncoding.DecodeString(parts[1])
 	if err != nil {
-		globalAuthLockout.recordFailure(clientIP)
+		lockout.recordFailure(clientIP)
 		return false
 	}
 
 	cred := strings.SplitN(string(payload), ":", 2)
 	if len(cred) != 2 {
-		globalAuthLockout.recordFailure(clientIP)
+		lockout.recordFailure(clientIP)
 		return false
 	}
 	user, pass := cred[0], cred[1]
 
-	// 1. Check against explicit armax.conf credentials with constant-time comparison
-	if GlobalAuth.User != "" && GlobalAuth.Password != "" {
-		if constantTimeCompare(user, GlobalAuth.User) && constantTimeCompare(pass, GlobalAuth.Password) {
-			globalAuthLockout.recordSuccess(clientIP)
+	// 1. Check against explicit armax.conf credentials with constant-time comparison. Skipped while
+	// the IP is locked: these may be low-entropy and must stay behind the lockout.
+	if !locked && m.User != "" && m.Password != "" {
+		if constantTimeCompare(user, m.User) && constantTimeCompare(pass, m.Password) {
+			lockout.recordSuccess(clientIP)
 			return true
 		}
 	}
 
 	// 2. Check against .cookie token with constant-time comparison (only when non-empty)
-	if GlobalAuth.Cookie != "" {
-		if constantTimeCompare(user, "__cookie__") && constantTimeCompare(pass, GlobalAuth.Cookie) {
-			globalAuthLockout.recordSuccess(clientIP)
+	if m.Cookie != "" {
+		if constantTimeCompare(user, "__cookie__") && constantTimeCompare(pass, m.Cookie) {
+			if !locked {
+				lockout.recordSuccess(clientIP)
+			}
 			return true
 		}
 	}
 
-	globalAuthLockout.recordFailure(clientIP)
+	lockout.recordFailure(clientIP)
 	return false
 }
 

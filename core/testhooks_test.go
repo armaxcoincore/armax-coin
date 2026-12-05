@@ -39,3 +39,33 @@ func TestTesthooksExcludedFromProductionBuild(t *testing.T) {
 		t.Errorf("SECURITY LEAK: Production binary contains forbidden symbol 'core.SetNetworkForTesting'!")
 	}
 }
+
+// TestLockNetworkForTesting_ResetsWave2Overrides verifies that LockNetworkForTesting clears the
+// mempool binary fee, multisig, and treasury overrides on entry and again in t.Cleanup, so one
+// test cannot leak Wave 2 activation settings into the next.
+func TestLockNetworkForTesting_ResetsWave2Overrides(t *testing.T) {
+	t.Run("leaky", func(t *testing.T) {
+		LockNetworkForTesting(t)
+		SetMempoolBinaryFeeActivationHeight(12345)
+		SetMultisigActivationHeight(54321)
+		SetTreasurySplitEndHeight(777)
+		SetTreasuryAddress("leaked-treasury-address")
+		if GetMultisigActivationHeight() != 54321 || GetTreasuryAddress() != "leaked-treasury-address" {
+			t.Fatal("overrides were not applied")
+		}
+	})
+
+	LockNetworkForTesting(t)
+	if got := GetMempoolBinaryFeeActivationHeight(); got == 12345 {
+		t.Fatalf("mempool binary fee override leaked: %d", got)
+	}
+	if got := GetMultisigActivationHeight(); got == 54321 {
+		t.Fatalf("multisig activation override leaked: %d", got)
+	}
+	if got := GetTreasurySplitEndHeight(); got == 777 {
+		t.Fatalf("treasury split end override leaked: %d", got)
+	}
+	if got := GetTreasuryAddress(); got == "leaked-treasury-address" {
+		t.Fatalf("treasury address override leaked: %q", got)
+	}
+}

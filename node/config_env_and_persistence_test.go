@@ -77,6 +77,8 @@ func TestN18_ApplyConfigToPeerServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitServerFromConfig failed: %v", err)
 	}
+	// RequireTLS=true registers a strict server; unregister so IsStrictTLS() does not leak.
+	t.Cleanup(func() { UnregisterPeerServer(peerServer) })
 
 	if !peerServer.RequireTLS {
 		t.Fatalf("[N-18] peerServer.RequireTLS was not set to true")
