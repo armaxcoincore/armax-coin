@@ -15,6 +15,20 @@ import (
 // NOTICE: This file contains experimental Layer-2 smart contract extensions.
 // These transaction types are strictly NOT active or validated in the mainnet
 // consensus rules. Standard transactions must only use type "" or "STANDARD".
+// validateBasic and the block checks in consensus.go reject every other type and
+// any HashLock/TimeLock/Preimage field, and ValidateHTLC is never called from
+// consensus.
+//
+// Activation blockers. ValidateHTLC checks only the fields of a single
+// transaction; it is not a contract. Before any HTLC type can be activated:
+//   - State: the StateManager must hold an escrow object per hash lock that
+//     binds the locked amount, the claim recipient and the refund sender, and
+//     marks the escrow spent so a lock cannot be claimed or refunded twice.
+//   - Recipient binding: a claim must be valid only for the recipient fixed by
+//     the lock and signed by that recipient's ML-DSA-65 key. Otherwise anyone
+//     who sees the preimage in the mempool can copy it into their own claim.
+//   - Activation: a consensus activation height for the new types, with the
+//     fields covered by the transaction hash and the binary encoding.
 // ============================================================================
 
 // Experimental HTLC Transaction Types
@@ -23,6 +37,20 @@ const (
 	TxTypeHTLCClaim  = "HTLC_CLAIM"
 	TxTypeHTLCRefund = "HTLC_REFUND"
 )
+
+// HTLCTimeLockHeightLimit separates the two TimeLock domains: values below it
+// are block heights, values at or above it are Unix timestamps in seconds
+// (the same split as Bitcoin's nLockTime).
+const HTLCTimeLockHeightLimit int64 = 1_000_000_000
+
+// htlcTimeLockReached reports whether a TimeLock has been reached at the given
+// height and time, evaluating it only in its own domain.
+func htlcTimeLockReached(timeLock int64, currentBlockHeight int, currentTime int64) bool {
+	if timeLock < HTLCTimeLockHeightLimit {
+		return int64(currentBlockHeight) >= timeLock
+	}
+	return currentTime >= timeLock
+}
 
 // GenerateHTLCSecret creates a cryptographically secure 32-byte secret preimage
 // and its corresponding SHA-256 hash lock for Layer-2 Lightning/State channels.
@@ -76,8 +104,10 @@ func (tx *Transaction) ValidateHTLC(currentBlockHeight int, currentTime int64) e
 		if tx.TimeLock <= 0 {
 			return errors.New("HTLC_LOCK requires a positive time lock parameter")
 		}
-		// TimeLock can be either a future block height or Unix timestamp in seconds
-		if tx.TimeLock < int64(currentBlockHeight) && tx.TimeLock < currentTime {
+		// TimeLock is a block height or a Unix timestamp (see HTLCTimeLockHeightLimit). Each
+		// value is compared only in its own domain: comparing a timestamp against the block
+		// height as well would accept any expired timestamp.
+		if htlcTimeLockReached(tx.TimeLock, currentBlockHeight, currentTime) {
 			return errors.New("HTLC_LOCK expiration must be set in the future")
 		}
 		return nil
@@ -96,7 +126,7 @@ func (tx *Transaction) ValidateHTLC(currentBlockHeight int, currentTime int64) e
 			return errors.New("HTLC_REFUND requires the target hash lock")
 		}
 		// Refund can only occur after the time lock expiration
-		isHeightLocked := tx.TimeLock < 1000000000 // Block height threshold
+		isHeightLocked := tx.TimeLock < HTLCTimeLockHeightLimit
 		if isHeightLocked {
 			if int64(currentBlockHeight) <= tx.TimeLock {
 				return fmt.Errorf("HTLC_REFUND cannot be executed before block height %d (current: %d)", tx.TimeLock, currentBlockHeight)
