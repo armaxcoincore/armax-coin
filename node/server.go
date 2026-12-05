@@ -399,10 +399,16 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		bc.CoinbaseMaturity = core.GetActiveNetwork().CoinbaseMaturity
 	}
 
-	mux := http.NewServeMux()
+	// Route table: each entry declares its methods, credential, body limit and error format;
+	// registerRPCRoutes applies those checks in one middleware before the handler runs.
+	var routes []rpcRoute
+	addRoute := func(rt rpcRoute, h http.HandlerFunc) {
+		rt.handler = h
+		routes = append(routes, rt)
+	}
 
 	// Root Endpoint: Core Daemon API Status
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/"}, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
@@ -421,7 +427,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Status Endpoint: Dedicated health & node telemetry check
-	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/status"}, func(w http.ResponseWriter, r *http.Request) {
 		bc.Lock.RLock()
 		height := 0
 		if len(bc.Chain) > 0 {
@@ -461,7 +467,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Retrieve blockchain (Copy-Before-Write to prevent Slowloris RLock DoS)
-	mux.HandleFunc("/chain", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/chain"}, func(w http.ResponseWriter, r *http.Request) {
 		limitStr := r.URL.Query().Get("limit")
 		pageStr := r.URL.Query().Get("page")
 		query := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -593,7 +599,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Check account balance and nonces
-	mux.HandleFunc("/balance", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/balance"}, func(w http.ResponseWriter, r *http.Request) {
 		address := r.URL.Query().Get("address")
 		if address == "" {
 			http.Error(w, `{"error":"Parameter 'address' is required"}`, http.StatusBadRequest)
@@ -628,7 +634,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Retrieve transaction history for a specific wallet address [N-21]
-	mux.HandleFunc("/history", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/history"}, func(w http.ResponseWriter, r *http.Request) {
 		address := strings.TrimSpace(r.URL.Query().Get("address"))
 		if address == "" {
 			http.Error(w, `{"error":"Parameter 'address' is required"}`, http.StatusBadRequest)
@@ -855,7 +861,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Network & Ledger Statistics (Copy-Before-Write, no nested RLock) [N-21]
-	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/stats"}, func(w http.ResponseWriter, r *http.Request) {
 		bc.Lock.RLock()
 		blocks := len(bc.Chain)
 		height := 0
@@ -983,7 +989,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Standard CoinMarketCap & CoinGecko Plain-Text Supply Endpoints
-	mux.HandleFunc("/supply/circulating", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/supply/circulating"}, func(w http.ResponseWriter, r *http.Request) {
 		bc.Lock.RLock()
 		supply := bc.GetCirculatingSupply()
 		bc.Lock.RUnlock()
@@ -992,7 +998,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		_, _ = fmt.Fprint(w, strconv.FormatFloat(float64(supply)/float64(core.CoinUnit), 'f', -1, 64))
 	})
 
-	mux.HandleFunc("/supply/total", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/supply/total"}, func(w http.ResponseWriter, r *http.Request) {
 		bc.Lock.RLock()
 		supply := bc.GetCirculatingSupply()
 		bc.Lock.RUnlock()
@@ -1001,13 +1007,13 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		_, _ = fmt.Fprint(w, strconv.FormatFloat(float64(supply)/float64(core.CoinUnit), 'f', -1, 64))
 	})
 
-	mux.HandleFunc("/supply/max", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/supply/max"}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = fmt.Fprint(w, strconv.FormatFloat(float64(core.MaxSupply)/float64(core.CoinUnit), 'f', -1, 64))
 	})
 
 	// JSON Supply API Endpoint
-	mux.HandleFunc("/api/supply", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/api/supply"}, func(w http.ResponseWriter, r *http.Request) {
 		bc.Lock.RLock()
 		circulating := bc.GetCirculatingSupply()
 		bc.Lock.RUnlock()
@@ -1028,7 +1034,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Query transaction by Hash (for Exchange deposit tracking, indexers, wallets) [N-21, C-25]
-	mux.HandleFunc("/tx", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/tx"}, func(w http.ResponseWriter, r *http.Request) {
 		hash := strings.TrimSpace(r.URL.Query().Get("hash"))
 		if hash == "" {
 			http.Error(w, `{"error":"Parameter 'hash' is required"}`, http.StatusBadRequest)
@@ -1075,7 +1081,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Query block by Index or Hash (Copy-Before-Write) [N-21, C-25]
-	mux.HandleFunc("/block", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/block"}, func(w http.ResponseWriter, r *http.Request) {
 		idxStr := r.URL.Query().Get("index")
 		hashStr := strings.TrimSpace(r.URL.Query().Get("hash"))
 
@@ -1106,14 +1112,15 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Peer list management (POST requires authentication)
-	mux.HandleFunc("/peers", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{
+		path:         "/peers",
+		auth:         rpcAuthRPC,
+		authMethods:  []string{http.MethodPost},
+		unauthMsg:    "401 Unauthorized: Valid RPC credentials required to register peers",
+		bodyLimit:    16 * 1024,
+		limitMethods: []string{http.MethodPost},
+	}, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			if !rpcAuth.authenticate(r) {
-				w.Header().Set("WWW-Authenticate", `Basic realm="Armaxcoin RPC"`)
-				http.Error(w, `{"error":"401 Unauthorized: Valid RPC credentials required to register peers"}`, http.StatusUnauthorized)
-				return
-			}
-			r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 			var body struct {
 				Peer string `json:"peer"`
 			}
@@ -1180,7 +1187,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Retrieve current mempool pending transactions (Copy-Before-Write, capped at 100) [N-19]
-	mux.HandleFunc("/mempool", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/mempool"}, func(w http.ResponseWriter, r *http.Request) {
 		bc.Lock.RLock()
 		total := len(bc.Mempool)
 		if total > 100 {
@@ -1195,7 +1202,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Standard mining pool getblocktemplate [R-07]
-	mux.HandleFunc("/getblocktemplate", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/getblocktemplate"}, func(w http.ResponseWriter, r *http.Request) {
 		if peerServer != nil {
 			syncSt := peerServer.GetSyncStatus()
 			if !syncSt.Synced {
@@ -1298,7 +1305,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Standard mining info (/getmininginfo)
-	mux.HandleFunc("/getmininginfo", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/getmininginfo"}, func(w http.ResponseWriter, r *http.Request) {
 		bc.Lock.RLock()
 		latest := bc.GetLatestBlockUnsafe()
 		target := bc.CalculateLWMA1()
@@ -1358,7 +1365,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Standard network hashrate estimate (/getnetworkhashps)
-	mux.HandleFunc("/getnetworkhashps", func(w http.ResponseWriter, r *http.Request) {
+	addRoute(rpcRoute{path: "/getnetworkhashps"}, func(w http.ResponseWriter, r *http.Request) {
 		bc.Lock.RLock()
 		target := bc.CalculateLWMA1()
 		bc.Lock.RUnlock()
@@ -1377,21 +1384,15 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Submit solved block from external miner or pool (/submitblock)
+	// The block body limit is core.MaxBlockSize plus a 64 KB JSON margin.
+	submitBlockRoute := rpcRoute{
+		methods:   []string{http.MethodPost},
+		methodMsg: "HTTP method must be POST",
+		auth:      rpcAuthMiner,
+		unauthMsg: "401 Unauthorized: Valid RPC credentials or X-Mine-Key required to submit block",
+		bodyLimit: int64(core.MaxBlockSize + 64*1024),
+	}
 	submitBlockHandler := func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, `{"error":"HTTP method must be POST"}`, http.StatusMethodNotAllowed)
-			return
-		}
-
-		if !isAuthorizedMiner(r, cfg) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="Armaxcoin RPC"`)
-			http.Error(w, `{"error":"401 Unauthorized: Valid RPC credentials or X-Mine-Key required to submit block"}`, http.StatusUnauthorized)
-			return
-		}
-
-		// Protect against oversized JSON request body (core.MaxBlockSize + 64KB margin)
-		r.Body = http.MaxBytesReader(w, r.Body, int64(core.MaxBlockSize+64*1024))
-
 		var submittedBlock core.Block
 		if err := json.NewDecoder(r.Body).Decode(&submittedBlock); err != nil {
 			http.Error(w, `{"error":"Invalid block JSON"}`, http.StatusBadRequest)
@@ -1425,20 +1426,20 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			"message": "Block PoW, timestamp, or cryptographic validation failed",
 		})
 	}
-	mux.HandleFunc("/block/submit", submitBlockHandler)
-	mux.HandleFunc("/submitblock", submitBlockHandler)
+	submitBlockRoute.path = "/block/submit"
+	addRoute(submitBlockRoute, submitBlockHandler)
+	submitBlockRoute.path = "/submitblock"
+	addRoute(submitBlockRoute, submitBlockHandler)
 
-	// Endpoint: Submit new transaction to mempool and gossip via P2P
-	mux.HandleFunc("/tx/new", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, `{"error":"HTTP method must be POST"}`, http.StatusMethodNotAllowed)
-			return
-		}
-
-		// Protect against oversized JSON request body. Hex JSON is about twice the binary size, and
-		// multisig spends are bounded by MaxTxSize in TxBinaryV1, so allow 2*MaxTxSize + 16KB.
-		r.Body = http.MaxBytesReader(w, r.Body, int64(2*core.MaxTxSize+16*1024))
-
+	// Endpoint: Submit new transaction to mempool and gossip via P2P. Hex JSON is about twice the
+	// binary size, and multisig spends are bounded by MaxTxSize in TxBinaryV1, so the body limit
+	// is 2*MaxTxSize + 16KB.
+	addRoute(rpcRoute{
+		path:      "/tx/new",
+		methods:   []string{http.MethodPost},
+		methodMsg: "HTTP method must be POST",
+		bodyLimit: int64(2*core.MaxTxSize + 16*1024),
+	}, func(w http.ResponseWriter, r *http.Request) {
 		var tx core.Transaction
 		if err := json.NewDecoder(r.Body).Decode(&tx); err != nil {
 			writeJSONError(w, fmt.Sprintf("Invalid JSON transaction payload: %s", err.Error()), http.StatusBadRequest)
@@ -1468,60 +1469,26 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Mine new block with rate-limiting, CSRF protection, and exact origin hostname check
-	mux.HandleFunc("/mine", func(w http.ResponseWriter, r *http.Request) {
+	// POST only; cross-origin browser requests are refused with exact hostname parsing (CSRF /
+	// drive-by mining); RPC credentials or X-Mine-Key are required [N-19]. The 16 KB body cap and
+	// full EOF drain + Close below let Go's HTTP/1.1 server detect a client disconnect and cancel
+	// r.Context().
+	addRoute(rpcRoute{
+		path:           "/mine",
+		methods:        []string{http.MethodPost},
+		errorStyle:     rpcErrorStatusMessage,
+		methodMsg:      "HTTP method must be POST",
+		originGuardMsg: "Forbidden: cross-origin requests to /mine are prohibited",
+		auth:           rpcAuthMiner,
+		unauthMsg:      "Unauthorized: valid RPC credentials or X-Mine-Key required to mine",
+		bodyLimit:      16 * 1024,
+	}, func(w http.ResponseWriter, r *http.Request) {
 		// Set dedicated extended write deadline for /mine so PoW execution can proceed beyond standard WriteTimeout [L3-9]
 		rc := http.NewResponseController(w)
 		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Minute))
 		defer func() {
 			_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		}()
-
-		// Strict HTTP method check: accept ONLY POST
-		if r.Method != http.MethodPost {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"status":  "error",
-				"message": "HTTP method must be POST",
-			})
-			return
-		}
-
-		// Reject cross-origin browser requests with exact hostname parsing (prevent CSRF / drive-by mining)
-		if origin := r.Header.Get("Origin"); origin != "" {
-			if !isAllowedOrigin(origin) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]string{
-					"status":  "error",
-					"message": "Forbidden: cross-origin requests to /mine are prohibited",
-				})
-				return
-			}
-		}
-		if referer := r.Header.Get("Referer"); referer != "" {
-			if !isAllowedOrigin(referer) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]string{
-					"status":  "error",
-					"message": "Forbidden: cross-origin requests to /mine are prohibited",
-				})
-				return
-			}
-		}
-
-		// Strictly require either valid RPC authentication or valid X-Mine-Key [N-19]
-		if !isAuthorizedMiner(r, cfg) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="Armaxcoin RPC"`)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"status":  "error",
-				"message": "Unauthorized: valid RPC credentials or X-Mine-Key required to mine",
-			})
-			return
-		}
 
 		clientIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 		if clientIP == "" {
@@ -1539,10 +1506,6 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			})
 			return
 		}
-
-		// Body bounds (16 KB) and full EOF drain + Close so Go's HTTP/1.1 server
-		// starts background read immediately to detect client disconnect and cancel r.Context()
-		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 
 		miner := r.URL.Query().Get("miner")
 		var requestedThreads int
@@ -1697,46 +1660,15 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	})
 
 	// Endpoint: Explicitly abort an active /mine RPC job [T10]
-	mux.HandleFunc("/mine/stop", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"status":  "error",
-				"message": "HTTP method must be POST",
-			})
-			return
-		}
-
-		if origin := r.Header.Get("Origin"); origin != "" && !isAllowedOrigin(origin) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"status":  "error",
-				"message": "Forbidden: cross-origin requests to /mine/stop are prohibited",
-			})
-			return
-		}
-		if referer := r.Header.Get("Referer"); referer != "" && !isAllowedOrigin(referer) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"status":  "error",
-				"message": "Forbidden: cross-origin requests to /mine/stop are prohibited",
-			})
-			return
-		}
-
-		if !isAuthorizedMiner(r, cfg) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="Armaxcoin RPC"`)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"status":  "error",
-				"message": "Unauthorized: valid RPC credentials or X-Mine-Key required to stop mining",
-			})
-			return
-		}
+	addRoute(rpcRoute{
+		path:           "/mine/stop",
+		methods:        []string{http.MethodPost},
+		errorStyle:     rpcErrorStatusMessage,
+		methodMsg:      "HTTP method must be POST",
+		originGuardMsg: "Forbidden: cross-origin requests to /mine/stop are prohibited",
+		auth:           rpcAuthMiner,
+		unauthMsg:      "Unauthorized: valid RPC credentials or X-Mine-Key required to stop mining",
+	}, func(w http.ResponseWriter, r *http.Request) {
 
 		stopped := miningJobs.cancelActive()
 		status := "idle"
@@ -1749,6 +1681,9 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			"active": stopped,
 		})
 	})
+
+	mux := http.NewServeMux()
+	registerRPCRoutes(mux, routes, cfg, rpcAuth)
 
 	// Global Middleware: CORS & Rate-Limiting
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
