@@ -48,11 +48,13 @@ type Blockchain struct {
 	cachedSupply     int64                    `json:"-"`
 	cachedTotalTx    int64                    `json:"-"` // [N-21] O(1) cached cumulative transaction count
 	cachedWork       *big.Int                 `json:"-"`
-	db               *bolt.DB                 `json:"-"`
+	db               *bolt.DB                 `json:"-"` // guarded by dbMu
+	dbMu             sync.RWMutex             `json:"-"` // guards db, storeFailed and dbClosed; held (read) for a whole View/Update; acquired after Lock
+	dbClosed         bool                     `json:"-"` // set by Close; the store is never reopened afterwards
 	undoLock         sync.RWMutex             `json:"-"` // protects undoHistory [HIGH-01]
 	undoHistory      map[int]*BlockUndoRecord `json:"-"`
 	reorgMu          sync.Mutex               `json:"-"` // serializes ResolveFork so undo rollbacks never interleave; acquired before Lock
-	storeFailed      bool                     `json:"-"`
+	storeFailed      bool                     `json:"-"` // guarded by dbMu
 	pendingLock      sync.RWMutex             `json:"-"`
 	pendingSpent     map[string]int64         `json:"-"`
 	pendingCount     map[string]int64         `json:"-"`
@@ -74,10 +76,15 @@ func (bc *Blockchain) GetMiningHashrate() float64 {
 	return math.Float64frombits(bits)
 }
 
-// Close closes the underlying persistent bbolt store handle if opened [C-25]
+// Close closes the underlying persistent bbolt store handle if opened [C-25]. It waits for
+// in-flight store queries to finish, and afterwards store lookups fail instead of reopening the
+// database file.
 func (bc *Blockchain) Close() error {
 	bc.Lock.Lock()
 	defer bc.Lock.Unlock()
+	bc.dbMu.Lock()
+	defer bc.dbMu.Unlock()
+	bc.dbClosed = true
 	if bc.db != nil {
 		err := bc.db.Close()
 		bc.db = nil
@@ -219,7 +226,7 @@ func (bc *Blockchain) CreateGenesisBlock() error {
 	if err := bc.State.VerifyAndApplyBlock(&genesisBlock, InitialReward, mat); err != nil {
 		return fmt.Errorf("genesis state application failed: %w", err)
 	}
-	bc.cachedSupply = InitialReward
+	bc.setCachedSupply(InitialReward)
 	bc.cachedTotalTx = int64(len(genesisBlock.Transactions))
 	bc.cachedWork = CalculateChainwork(bc.Chain)
 	bc.pendingLock.Lock()
@@ -283,7 +290,7 @@ func (bc *Blockchain) RebuildState() error {
 		}
 		totalTxs += int64(len(b.Transactions))
 	}
-	bc.cachedSupply = runningSupply
+	bc.setCachedSupply(runningSupply)
 	bc.cachedTotalTx = totalTxs
 	bc.cachedWork = CalculateChainwork(bc.Chain)
 	bc.CleanMempoolLocked()
@@ -314,7 +321,13 @@ func CalculateBlockRewardGivenSupply(blockIndex int, currentSupply int64) int64 
 
 // GetBlockReward calculates the deterministic block reward with halving schedule and supply cap in O(1) [C-28, C-34]
 func (bc *Blockchain) GetBlockReward(blockIndex int) int64 {
-	return CalculateBlockRewardGivenSupply(blockIndex, bc.cachedSupply)
+	return CalculateBlockRewardGivenSupply(blockIndex, atomic.LoadInt64(&bc.cachedSupply))
+}
+
+// setCachedSupply updates the cached circulating supply. Writers hold bc.Lock for writing; the
+// store is atomic because GetCirculatingSupply and GetBlockReward read it without bc.Lock.
+func (bc *Blockchain) setCachedSupply(v int64) {
+	atomic.StoreInt64(&bc.cachedSupply, v)
 }
 
 // GetBlockRewardForChain calculates the block reward for a specific chain at blockIndex
@@ -325,7 +338,7 @@ func GetBlockRewardForChain(chain []Block, blockIndex int) int64 {
 
 // GetCirculatingSupply returns the cached total minted ARMX base units currently in existence in O(1) [C-28, C-34]
 func (bc *Blockchain) GetCirculatingSupply() int64 {
-	return bc.cachedSupply
+	return atomic.LoadInt64(&bc.cachedSupply)
 }
 
 // CalculateCirculatingSupply deterministically sums the block rewards of a chain without counting recycled fees
@@ -427,8 +440,17 @@ func (bc *Blockchain) GetAccountNonce(address string) int64 {
 	return bc.State.GetNonce(address)
 }
 
-// GetPendingBalance calculates the available balance after deducting pending mempool transactions in O(1)
+// GetPendingBalance calculates the available balance after deducting pending mempool transactions in O(1).
+// It holds bc.Lock for reading so a block commit cannot land between reading the confirmed balance
+// and the pending deductions; callers that already hold bc.Lock use GetPendingBalanceLocked.
 func (bc *Blockchain) GetPendingBalance(address string) int64 {
+	bc.Lock.RLock()
+	defer bc.Lock.RUnlock()
+	return bc.GetPendingBalanceLocked(address)
+}
+
+// GetPendingBalanceLocked is GetPendingBalance for callers that hold bc.Lock (read or write).
+func (bc *Blockchain) GetPendingBalanceLocked(address string) int64 {
 	balance := bc.GetBalance(address)
 	sHex, err := AddressToHex(address)
 	if err == nil {
@@ -441,8 +463,16 @@ func (bc *Blockchain) GetPendingBalance(address string) int64 {
 	return balance
 }
 
-// GetPendingNonce calculates the current pending nonce count for an account in O(1)
+// GetPendingNonce calculates the current pending nonce count for an account in O(1). It holds
+// bc.Lock for reading; callers that already hold bc.Lock use GetPendingNonceLocked.
 func (bc *Blockchain) GetPendingNonce(address string) int64 {
+	bc.Lock.RLock()
+	defer bc.Lock.RUnlock()
+	return bc.GetPendingNonceLocked(address)
+}
+
+// GetPendingNonceLocked is GetPendingNonce for callers that hold bc.Lock (read or write).
+func (bc *Blockchain) GetPendingNonceLocked(address string) int64 {
 	nonce := bc.GetAccountNonce(address)
 	sHex, err := AddressToHex(address)
 	if err == nil {
@@ -466,8 +496,16 @@ func (bc *Blockchain) GetCoinbaseMaturity() int {
 	return CoinbaseMaturity
 }
 
-// GetImmatureBalance calculates total coinbase rewards with confirmations < CoinbaseMaturity [L4-10-a]
+// GetImmatureBalance calculates total coinbase rewards with confirmations < CoinbaseMaturity [L4-10-a].
+// It holds bc.Lock for reading; callers that already hold bc.Lock use GetImmatureBalanceLocked.
 func (bc *Blockchain) GetImmatureBalance(address string) int64 {
+	bc.Lock.RLock()
+	defer bc.Lock.RUnlock()
+	return bc.GetImmatureBalanceLocked(address)
+}
+
+// GetImmatureBalanceLocked is GetImmatureBalance for callers that hold bc.Lock (read or write).
+func (bc *Blockchain) GetImmatureBalanceLocked(address string) int64 {
 	maturity := bc.GetCoinbaseMaturity()
 	if maturity <= 0 {
 		return 0
@@ -488,8 +526,13 @@ func (bc *Blockchain) GetImmatureBalance(address string) int64 {
 	}
 	for i := startScan; i >= endScan; i-- {
 		b := bc.Chain[i]
-		if len(b.Transactions) > 0 {
-			cb := b.Transactions[0]
+		// tx[0] is the miner coinbase; while the Treasury split is active tx[1] is the Treasury
+		// coinbase, which matures the same way (see StateManager.applyBlock).
+		coinbases := FirstUserTxIndex(b.Index)
+		if coinbases > len(b.Transactions) {
+			coinbases = len(b.Transactions)
+		}
+		for _, cb := range b.Transactions[:coinbases] {
 			if (cb.Sender == "SYSTEM" || cb.Sender == "COINBASE") && MatchAddress(cb.Recipient, address) {
 				confs := currentHeight - b.Index + 1
 				if confs < maturity {
@@ -501,10 +544,19 @@ func (bc *Blockchain) GetImmatureBalance(address string) int64 {
 	return immature
 }
 
-// GetSpendableBalance calculates the available balance after deducting pending mempool transactions and immature coinbase rewards
+// GetSpendableBalance calculates the available balance after deducting pending mempool transactions
+// and immature coinbase rewards. It holds bc.Lock for reading; callers that already hold bc.Lock use
+// GetSpendableBalanceLocked.
 func (bc *Blockchain) GetSpendableBalance(address string) int64 {
-	pending := bc.GetPendingBalance(address)
-	immature := bc.GetImmatureBalance(address)
+	bc.Lock.RLock()
+	defer bc.Lock.RUnlock()
+	return bc.GetSpendableBalanceLocked(address)
+}
+
+// GetSpendableBalanceLocked is GetSpendableBalance for callers that hold bc.Lock (read or write).
+func (bc *Blockchain) GetSpendableBalanceLocked(address string) int64 {
+	pending := bc.GetPendingBalanceLocked(address)
+	immature := bc.GetImmatureBalanceLocked(address)
 	spendable := pending - immature
 	if spendable < 0 {
 		return 0
@@ -608,9 +660,9 @@ func (bc *Blockchain) AddTransaction(tx Transaction) (bool, string) {
 
 	// 5. Balance validation including fee and Coinbase maturity (prevent double-spending and immature spend)
 	totalCost := tx.Amount + tx.Fee
-	spendable := bc.GetSpendableBalance(tx.Sender)
+	spendable := bc.GetSpendableBalanceLocked(tx.Sender)
 	if spendable < totalCost {
-		immature := bc.GetImmatureBalance(tx.Sender)
+		immature := bc.GetImmatureBalanceLocked(tx.Sender)
 		if immature > 0 {
 			return false, fmt.Sprintf("Rejected: Insufficient spendable balance (Spendable: %d, Immature: %d [< %d confirmations], Required: %d with fee)",
 				spendable, immature, bc.GetCoinbaseMaturity(), totalCost)
@@ -619,7 +671,7 @@ func (bc *Blockchain) AddTransaction(tx Transaction) (bool, string) {
 	}
 
 	// 6. Nonce sequence validation (strictly sequential: next tx must be currentPendingNonce + 1)
-	expectedNonce := bc.GetPendingNonce(tx.Sender) + 1
+	expectedNonce := bc.GetPendingNonceLocked(tx.Sender) + 1
 	if tx.Nonce != expectedNonce {
 		return false, fmt.Sprintf("Rejected: Invalid transaction nonce (Expected: %d, Got: %d)", expectedNonce, tx.Nonce)
 	}
@@ -719,7 +771,7 @@ func (bc *Blockchain) CleanMempoolLocked() int {
 
 		// 4. Address format and post-reorg account state validation [F6]
 		if _, ok := runningBalances[senderHex]; !ok {
-			immature := bc.GetImmatureBalance(tx.Sender)
+			immature := bc.GetImmatureBalanceLocked(tx.Sender)
 			spendable := bc.GetBalance(tx.Sender) - immature
 			if spendable < 0 {
 				spendable = 0
@@ -854,7 +906,7 @@ func (bc *Blockchain) SelectCandidateTransactionsLocked(maxTxs int, maxBytes int
 		}
 
 		if _, ok := simBalances[senderHex]; !ok {
-			imm := bc.GetImmatureBalance(tx.Sender)
+			imm := bc.GetImmatureBalanceLocked(tx.Sender)
 			spend := bc.GetBalance(tx.Sender) - imm
 			if spend < 0 {
 				spend = 0

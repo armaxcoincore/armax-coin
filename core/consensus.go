@@ -601,7 +601,7 @@ func (bc *Blockchain) ValidateAndAddBlockWithError(newBlock Block) (bool, error)
 		bc.Chain = bc.Chain[:oldChainLen]
 		bc.Difficulty = oldDifficulty
 		bc.BlockReward = oldBlockReward
-		bc.cachedSupply = oldCachedSupply
+		bc.setCachedSupply(oldCachedSupply)
 		bc.cachedTotalTx = oldCachedTotalTx
 		bc.cachedWork = oldCachedWork
 
@@ -616,16 +616,17 @@ func (bc *Blockchain) ValidateAndAddBlockWithError(newBlock Block) (bool, error)
 	// Block is 100% valid! Append to chain
 
 	if bc.cachedSupply <= 0 && oldChainLen > 0 {
-		bc.cachedSupply = CalculateCirculatingSupply(bc.Chain)
+		bc.setCachedSupply(CalculateCirculatingSupply(bc.Chain))
 	}
 	blockReward := bc.GetBlockReward(newBlock.Index)
 	bc.Chain = append(bc.Chain, newBlock)
 	bc.AdjustDifficulty()
 	minted := BlockMintedSubsidy(&newBlock, blockReward)
-	bc.cachedSupply += minted
-	if bc.cachedSupply > MaxSupply {
-		bc.cachedSupply = MaxSupply
+	newSupply := bc.cachedSupply + minted
+	if newSupply > MaxSupply {
+		newSupply = MaxSupply
 	}
+	bc.setCachedSupply(newSupply)
 	bc.BlockReward = bc.GetBlockReward(newBlock.Index + 1)
 	bc.cachedTotalTx += int64(len(newBlock.Transactions))
 
@@ -644,13 +645,13 @@ func (bc *Blockchain) ValidateAndAddBlockWithError(newBlock Block) (bool, error)
 
 	// Persist the block before cleaning the mempool or reporting success.
 	// SaveBlockToStore must persist cachedWork without incrementing it again.
-	if !bc.storeFailed && bc.StoragePath != "IN_MEMORY" && bc.StoragePath != ":memory:" {
+	if !bc.isStoreFailed() && bc.StoragePath != "IN_MEMORY" && bc.StoragePath != ":memory:" {
 		if err := bc.SaveBlockToStore(&newBlock, undo); err != nil {
 			bc.State = oldState
 			bc.Chain = bc.Chain[:oldChainLen]
 			bc.Difficulty = oldDifficulty
 			bc.BlockReward = oldBlockReward
-			bc.cachedSupply = oldCachedSupply
+			bc.setCachedSupply(oldCachedSupply)
 			bc.cachedTotalTx = oldCachedTotalTx
 			bc.cachedWork = oldCachedWork
 
@@ -966,7 +967,7 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 	nextChain = append(nextChain, newBlocks...)
 	bc.Chain = nextChain
 	bc.State = clonedState
-	bc.cachedSupply = runningSupply
+	bc.setCachedSupply(runningSupply)
 	bc.cachedWork = candidateWork
 	bc.undoLock.Lock()
 	if bc.undoHistory == nil {
@@ -995,11 +996,11 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 		bc.Mempool = bc.Mempool[:MaxMempoolSize]
 		bc.CleanMempoolLocked()
 	}
-	if !bc.storeFailed && bc.StoragePath != "IN_MEMORY" && (bc.db != nil || bc.StoragePath != "") {
+	if !bc.isStoreFailed() && bc.StoragePath != "IN_MEMORY" && (bc.hasOpenStoreDB() || bc.StoragePath != "") {
 		if err := bc.saveToFileFrom(ancestorIndex + 1); err != nil {
 			bc.Chain = prevChain
 			bc.State = prevState
-			bc.cachedSupply = prevSupply
+			bc.setCachedSupply(prevSupply)
 			bc.cachedWork = prevWork
 			bc.cachedTotalTx = prevTotalTx
 			bc.Difficulty = prevDifficulty
