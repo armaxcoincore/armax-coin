@@ -116,7 +116,12 @@ func TestP2P_MempoolSync_BIP35(t *testing.T) {
 	}
 	bcB.Lock.RUnlock()
 
-	// Node B calls SyncMempool() to sync unconfirmed transactions from Node A
+	// SyncMempool only asks peers that have answered before, as the sync worker's block round
+	// does first in production: let Node B verify Node A with a height query, then sync.
+	psB.SyncBestPeer()
+	if !psB.isPeerVerified(addrA) {
+		t.Fatalf("Node A not verified after SyncBestPeer")
+	}
 	psB.SyncMempool()
 
 	// Wait up to 3 seconds for transaction to be processed on Node B
