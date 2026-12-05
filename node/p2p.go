@@ -7557,9 +7557,21 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 			const MaxSyncBlocksPerRequest = 4 * SyncChunkSize // 1000 blocks or MaxSyncBatchBytes per DB commit batch
 			fetchFailed := false
 
+			// A batch that forks below the local tip must outweigh the local blocks above the fork
+			// point before ResolveFork adopts it (bounded by the reorg depth check above).
+			batchWork := new(big.Int)
+			var localSuffixWork *big.Int
+			p.Blockchain.Lock.RLock()
+			isForkBatch := currentAncestor < len(p.Blockchain.Chain)-1
+			if isForkBatch && currentAncestor >= 0 {
+				localSuffixWork = core.CalculateChainwork(p.Blockchain.Chain[currentAncestor+1:])
+			}
+			p.Blockchain.Lock.RUnlock()
+
 			for from := currentAncestor + 1; from <= hr.Height; {
-				// Safeguard: bound batch by block count and canonical byte budget (MaxSyncBatchBytes = 8 MiB).
-				if len(batchBlocks) >= MaxSyncBlocksPerRequest || (len(batchBlocks) > 0 && batchBytes >= MaxSyncBatchBytes) {
+				// Safeguard: bound batch by block count and canonical byte budget (MaxSyncBatchBytes = 8 MiB,
+				// MaxForkSyncBatchBytes for a fork batch that is not yet heavier than the local chain).
+				if syncBatchFull(len(batchBlocks), MaxSyncBlocksPerRequest, batchBytes, isForkBatch, batchWork, localSuffixWork) {
 					break
 				}
 
@@ -7689,6 +7701,7 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 				for i := range br.Blocks {
 					batchBytes += br.Blocks[i].Size()
 				}
+				batchWork.Add(batchWork, core.CalculateChainwork(br.Blocks))
 				from += len(br.Blocks)
 				time.Sleep(10 * time.Millisecond) // Fast pipeline pacing
 			}
