@@ -163,6 +163,18 @@ Use the built-in health monitor script to verify connectivity and security:
 ./scripts/check-seed.sh testnet-seed1.armax-coin.cloud testnet
 ```
 
+The script also reads the P2P TLS 1.3 identity: key type (ECDSA P-256 or ML-DSA-65),
+the SPKI SHA-256 fingerprint that TOFU pins use, and the negotiated key exchange.
+OpenSSL 3.5 or newer handles ML-DSA-65 certificates and hybrid ML-KEM directly. With
+an older OpenSSL or LibreSSL the script falls back to the Go probe in
+`scripts/p2ptlsprobe` (needs Go and this repository checkout); without either the
+step is skipped with a warning. Force a checker with
+`ARMX_CHECK_SEED_TLS=openssl|go|auto` (default `auto`):
+
+```bash
+ARMX_CHECK_SEED_TLS=go ./scripts/check-seed.sh testnet-seed1.armax-coin.cloud testnet
+```
+
 ---
 
 ## 5. Systemd Service Deployment
