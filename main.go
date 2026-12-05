@@ -262,7 +262,7 @@ func main() {
 			fmt.Println("[-] Blockchain verification FAILED: invalid block hash, PoW target, or continuity")
 			os.Exit(1)
 		}
-		fmt.Printf("[OK] Blockchain verified successfully! Total blocks: %d, Difficulty: %d\n", len(chain.Chain), chain.Difficulty)
+		fmt.Printf("[OK] Blockchain verified successfully! Total blocks: %d, Difficulty: %s\n", len(chain.Chain), chainTipDifficulty(chain))
 		return
 	}
 
@@ -308,7 +308,7 @@ func main() {
 				fmt.Printf("  Network ID        : %v\n", stats["network_id"])
 				fmt.Printf("  Block Height      : %v\n", stats["height"])
 				fmt.Printf("  Total Blocks      : %v\n", stats["blocks"])
-				fmt.Printf("  Difficulty        : %v\n", stats["difficulty"])
+				fmt.Printf("  Difficulty        : %s\n", rpcDifficultyDisplay(stats))
 				fmt.Printf("  Total Chainwork   : %v\n", stats["chainwork"])
 				fmt.Printf("  Circulating Supply: %v %s\n", stats["circulating_supply"], core.ActiveTicker())
 				fmt.Printf("  Max Supply        : %v %s\n", stats["max_supply"], core.ActiveTicker())
@@ -331,7 +331,7 @@ func main() {
 		fmt.Printf("  Network ID        : %s\n", activeNet.NetworkID)
 		fmt.Printf("  Block Height      : %d\n", topHeight)
 		fmt.Printf("  Total Blocks      : %d\n", len(chain.Chain))
-		fmt.Printf("  Difficulty        : %d\n", chain.Difficulty)
+		fmt.Printf("  Difficulty        : %s\n", chainTipDifficulty(chain))
 		fmt.Printf("  Total Chainwork   : %s\n", chain.GetTotalChainwork().String())
 		fmt.Printf("  Circulating Supply: %d %s\n", chain.GetCirculatingSupply()/core.CoinUnit, core.ActiveTicker())
 		fmt.Printf("  Max Supply        : %d %s\n", core.MaxSupply/core.CoinUnit, core.ActiveTicker())
@@ -767,6 +767,31 @@ func main() {
 	fmt.Println("Tip: Run as full daemon with optional background miner:")
 	fmt.Printf("  go run main.go -daemon -rpcport %s -p2pport %s -mine\n", core.MainnetRPCPort, core.MainnetP2PPort)
 	fmt.Println("==================================================")
+}
+
+// chainTipDifficulty renders the local tip's difficulty as expected hashes per block, the
+// figure the explorer shows. An empty chain falls back to the stored bucket value.
+func chainTipDifficulty(chain *core.Blockchain) string {
+	if chain == nil || len(chain.Chain) == 0 {
+		if chain == nil {
+			return "-"
+		}
+		return fmt.Sprintf("%d", chain.Difficulty)
+	}
+	tip := chain.GetLatestBlock()
+	return core.FormatDifficulty(tip.GetTarget())
+}
+
+// rpcDifficultyDisplay prefers the daemon's difficulty_formatted field and falls back to the
+// legacy difficulty bucket for daemons that do not send it.
+func rpcDifficultyDisplay(info map[string]interface{}) string {
+	if s, ok := info["difficulty_formatted"].(string); ok && strings.TrimSpace(s) != "" {
+		return s
+	}
+	if v, ok := info["difficulty"]; ok && v != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	return "-"
 }
 
 // resolveDaemonURL picks the daemon base URL for the query commands. It takes the first

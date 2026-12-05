@@ -462,7 +462,7 @@ func main() {
 		fmt.Printf("  Daemon Node       : %s\n", activeDaemon)
 		fmt.Printf("  Network Profile   : %s\n", strings.ToUpper(activeNet.Name))
 		fmt.Printf("  Block Height      : %v\n", info["blocks"])
-		fmt.Printf("  Mining Difficulty : %v\n", info["difficulty"])
+		fmt.Printf("  Mining Difficulty : %s\n", rpcDifficultyDisplay(info))
 		fmt.Printf("  Network Hashrate  : %v H/s\n", info["networkhashps"])
 		fmt.Printf("  Mempool Size      : %v txs\n", info["pooledtx"])
 		fmt.Printf("  Mining Enabled    : %v\n", info["generate"])
@@ -482,7 +482,7 @@ func main() {
 		fmt.Println("==================================================")
 		fmt.Printf("  Target Height     : #%d\n", tmpl.Height)
 		fmt.Printf("  Previous Block    : %s\n", tmpl.PreviousBlockHash)
-		fmt.Printf("  Difficulty        : %.4f\n", tmpl.Difficulty)
+		fmt.Printf("  Difficulty        : %s\n", templateDifficulty(tmpl))
 		fmt.Printf("  Target Hash Bound : %s\n", tmpl.Target)
 		fmt.Printf("  Block Reward      : %.8f %s (%d Armoids)\n", float64(tmpl.CoinbaseValue)/1e8, core.ActiveTicker(), tmpl.CoinbaseValue)
 		fmt.Printf("  Mempool Tx Count  : %d transaction(s)\n", len(tmpl.Transactions))
@@ -511,7 +511,7 @@ func main() {
 				fmt.Printf("[-] Daemon Work Test : FAILED (%v)\n", err)
 				os.Exit(1)
 			}
-			fmt.Printf("  Daemon Work Test  : SUCCESS (Target Block #%d, Difficulty: %.4f)\n", tmpl.Height, tmpl.Difficulty)
+			fmt.Printf("  Daemon Work Test  : SUCCESS (Target Block #%d, Difficulty: %s)\n", tmpl.Height, templateDifficulty(tmpl))
 		}
 		fmt.Println("  [OK] All mining parameters verified. Ready for mining.")
 		fmt.Println("==================================================")
@@ -729,7 +729,7 @@ func main() {
 		}
 
 		algo := candidateBlock.PoWAlgorithm()
-		diffFormatted := core.FormatHashes(core.TargetToHashesPerBlock(targetInt))
+		diffFormatted := core.FormatDifficulty(targetInt)
 		diffRatio := core.TargetToDifficultyRatio(targetInt, tmpl.Height)
 		estNetHps := core.FormatHashrate(core.TargetToEstimatedNetworkHashrate(targetInt))
 		daaEngine := core.GetCurrentDAAEngineName(tmpl.Height)
@@ -737,8 +737,8 @@ func main() {
 		if len(prevPrefix) > 12 {
 			prevPrefix = prevPrefix[:12]
 		}
-		fmt.Printf("[%s] [*] Mining Block #%d (%s) | Target: %s [Diff %d | %.2fx] | Est Net: %s | DAA: %s | Prev: %s... | Txs: %d | Reward: %d %s\n",
-			time.Now().Format("15:04:05"), tmpl.Height, algo, diffFormatted, int(tmpl.Difficulty), diffRatio, estNetHps, daaEngine, prevPrefix, len(txs), tmpl.CoinbaseValue/core.CoinUnit, core.ActiveTicker())
+		fmt.Printf("[%s] [*] Mining Block #%d (%s) | Diff: %s (%.2fx) | Est Net: %s | DAA: %s | Prev: %s... | Txs: %d | Reward: %d %s\n",
+			time.Now().Format("15:04:05"), tmpl.Height, algo, diffFormatted, diffRatio, estNetHps, daaEngine, prevPrefix, len(txs), tmpl.CoinbaseValue/core.CoinUnit, core.ActiveTicker())
 
 		roundCtx, cancelRound := context.WithCancel(context.Background())
 		solutionChan := make(chan core.Block, 1)
@@ -879,8 +879,8 @@ func main() {
 					if err == nil && checkTmpl != nil {
 						if checkTmpl.Height != tmpl.Height || checkTmpl.PreviousBlockHash != tmpl.PreviousBlockHash || checkTmpl.Target != tmpl.Target || checkTmpl.Difficulty != tmpl.Difficulty {
 							if checkTmpl.Target != tmpl.Target || checkTmpl.Difficulty != tmpl.Difficulty {
-								fmt.Printf("[%s] [INFO Target/Difficulty Update] Network target changed for #%d (diff %.2f -> %.2f)! Updating template...\n",
-									time.Now().Format("15:04:05"), checkTmpl.Height, tmpl.Difficulty, checkTmpl.Difficulty)
+								fmt.Printf("[%s] [INFO Target/Difficulty Update] Network target changed for #%d (diff %s -> %s)! Updating template...\n",
+									time.Now().Format("15:04:05"), checkTmpl.Height, templateDifficulty(tmpl), templateDifficulty(checkTmpl))
 							} else {
 								fmt.Printf("[%s] [INFO New Tip Detected] Block tip advanced to #%d! Updating template...\n",
 									time.Now().Format("15:04:05"), checkTmpl.Height)
@@ -903,9 +903,8 @@ func main() {
 			if len(hashPrefix) > 16 {
 				hashPrefix = hashPrefix[:16] + "..."
 			}
-			diffFormatted := core.FormatHashes(core.TargetToHashesPerBlock(solvedBlock.GetTarget()))
-			fmt.Printf("[%s] [OK BLOCK SOLVED!] Height #%d | Hash: %s | Nonce: %d | Diff: %s [%d]\n",
-				timestamp, solvedBlock.Index, hashPrefix, solvedBlock.Nonce, diffFormatted, solvedBlock.Difficulty)
+			fmt.Printf("[%s] [OK BLOCK SOLVED!] Height #%d | Hash: %s | Nonce: %d | Diff: %s\n",
+				timestamp, solvedBlock.Index, hashPrefix, solvedBlock.Nonce, core.FormatDifficulty(solvedBlock.GetTarget()))
 
 			res, err := submitSolvedBlock(client, activeDaemon, solvedBlock, *keyPtr, *userPtr, *passPtr)
 			if err != nil {

@@ -1404,9 +1404,8 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			if len(hashPrefix) > 16 {
 				hashPrefix = hashPrefix[:16] + "..."
 			}
-			diffFormatted := core.FormatHashes(core.TargetToHashesPerBlock(submittedBlock.GetTarget()))
-			core.LogInfo(core.LogCategoryMiner, "Mined block #%d accepted via submitblock | hash: %s | txs: %d | diff: %s [%d] | miner: %s",
-				submittedBlock.Index, hashPrefix, len(submittedBlock.Transactions), diffFormatted, submittedBlock.Difficulty, submittedBlock.Miner)
+			core.LogInfo(core.LogCategoryMiner, "Mined block #%d accepted via submitblock | hash: %s | txs: %d | diff: %s | miner: %s",
+				submittedBlock.Index, hashPrefix, len(submittedBlock.Transactions), core.FormatDifficulty(submittedBlock.GetTarget()), submittedBlock.Miner)
 			if peerServer != nil {
 				go peerServer.RelayBlock(submittedBlock, "EXTERNAL_MINING_POOL")
 			}

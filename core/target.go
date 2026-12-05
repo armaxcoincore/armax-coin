@@ -97,6 +97,8 @@ func FormatHashes(hashes *big.Int) string {
 	val, _ := hFloat.Float64()
 
 	switch {
+	case val >= 1e15:
+		return fmt.Sprintf("%.2f P", val/1e15)
 	case val >= 1e12:
 		return fmt.Sprintf("%.2f T", val/1e12)
 	case val >= 1e9:
@@ -108,6 +110,15 @@ func FormatHashes(hashes *big.Int) string {
 	default:
 		return fmt.Sprintf("%d H", hashes.Int64())
 	}
+}
+
+// FormatDifficulty renders the difficulty of a 256-bit target for humans as the expected number
+// of hashes per block, floor((2^256 - 1) / target), in SI notation (e.g. "310.22 G"). It is the
+// same figure the block explorer shows and the RPC reports as difficulty_formatted, so logs, CLI
+// output and the GUI agree with it. The leading-hex-zero bucket from TargetToDifficulty moves in
+// x16 steps and barely changes under ASERT, so it is kept out of display output.
+func FormatDifficulty(target *big.Int) string {
+	return FormatHashes(TargetToHashesPerBlock(target))
 }
 
 // TargetToDifficultyRatio calculates the continuous difficulty multiplier relative to the network's
