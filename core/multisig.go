@@ -49,14 +49,23 @@ var (
 
 // GetMultisigActivationHeight returns the first block height that accepts multisig spends on the
 // active network. Zero or negative means multisig spends are disabled.
-func GetMultisigActivationHeight() int64 {
+func GetMultisigActivationHeight() int64 { return multisigActivationHeightFor(GetActiveNetwork()) }
+
+// multisigActivationHeightFor is GetMultisigActivationHeight for an explicit profile. The test
+// override applies to every profile.
+func multisigActivationHeightFor(prof NetworkProfile) int64 {
 	multisigActivationHeightMu.RLock()
 	override := multisigActivationHeightOverride
 	multisigActivationHeightMu.RUnlock()
 	if override != nil {
 		return *override
 	}
-	return GetActiveNetwork().MultisigActivationHeight
+	return prof.MultisigActivationHeight
+}
+
+// errMultisigNotActive is the error for a multisig spend below the activation height of netID.
+func errMultisigNotActive(blockIndex int, netID string) error {
+	return fmt.Errorf("multisig spends are not active at height %d on %s", blockIndex, netID)
 }
 
 // SetMultisigActivationHeight overrides the multisig activation height (for tests).
@@ -87,7 +96,7 @@ func IsMultisigActive(blockIndex int) bool {
 // checkMultisigActivation rejects a multisig spend in a block below the activation height.
 func checkMultisigActivation(tx *Transaction, blockIndex int) error {
 	if tx != nil && tx.SigAlg == SigAlgMultisigMLDSA65 && !IsMultisigActive(blockIndex) {
-		return fmt.Errorf("multisig spends are not active at height %d on %s", blockIndex, NetworkID())
+		return errMultisigNotActive(blockIndex, NetworkID())
 	}
 	return nil
 }
@@ -371,15 +380,15 @@ func (tx *Transaction) multisigWireFields() ([]byte, []byte, error) {
 
 // validateMultisigBasic checks a multisig spend's structure: activation on this network, canonical
 // descriptor, sender bound to the descriptor, and a well-formed witness.
-func (tx *Transaction) validateMultisigBasic() error {
-	if !IsMultisigEnabled() {
-		return fmt.Errorf("multisig spends (sig_alg 0x%02x) are not enabled on %s", SigAlgMultisigMLDSA65, NetworkID())
+func (tx *Transaction) validateMultisigBasic(r chainRules) error {
+	if r.multisigActivationHeight() <= 0 {
+		return fmt.Errorf("multisig spends (sig_alg 0x%02x) are not enabled on %s", SigAlgMultisigMLDSA65, r.hashNetworkID())
 	}
 	d, err := ParseMultisigDescriptorHex(tx.SenderPub)
 	if err != nil {
 		return fmt.Errorf("invalid multisig sender_pub: %w", err)
 	}
-	derived, err := d.Address()
+	derived, err := r.pubToAddress(SigAlgMultisigMLDSA65, d.Bytes())
 	if err != nil || !MatchAddress(tx.Sender, derived) {
 		return fmt.Errorf("sender address %s does not match derived multisig address %s", tx.Sender, derived)
 	}
@@ -396,8 +405,9 @@ func (tx *Transaction) validateMultisigBasic() error {
 	return nil
 }
 
-// verifyMultisigSignatures checks every cosigner signature in the witness against tx.Hash().
-func (tx *Transaction) verifyMultisigSignatures() error {
+// verifyMultisigSignatures checks every cosigner signature in the witness against the transaction
+// hash for the chain's network.
+func (tx *Transaction) verifyMultisigSignatures(r chainRules) error {
 	d, err := ParseMultisigDescriptorHex(tx.SenderPub)
 	if err != nil {
 		return fmt.Errorf("invalid multisig sender_pub: %w", err)
@@ -410,7 +420,7 @@ func (tx *Transaction) verifyMultisigSignatures() error {
 	if err != nil {
 		return err
 	}
-	msg := tx.Hash()
+	msg := tx.HashForNetwork(r.hashNetworkID())
 	for i, s := range signers {
 		if !pqsig.Verify(s.pub, msg, s.sig) {
 			return fmt.Errorf("multisig signature %d verification failed (invalid signature for network/message)", i)

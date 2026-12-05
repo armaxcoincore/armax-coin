@@ -185,12 +185,15 @@ func (sm *StateManager) VerifyAndApplyBlock(b *Block, allowedBlockReward int64, 
 	sm.Lock.Lock()
 	defer sm.Lock.Unlock()
 
+	// Rules of this ledger's network: the active profile unless a replay pinned another network.
+	rules := rulesForNetwork(sm.addressNetID)
+
 	maturity := sm.CoinbaseMaturity
 	if len(maturityOpt) > 0 && maturityOpt[0] >= 0 {
 		maturity = maturityOpt[0]
 	}
 	if maturity <= 0 {
-		if net := GetActiveNetwork(); net.CoinbaseMaturity > 0 {
+		if net := rules.prof; net.CoinbaseMaturity > 0 {
 			maturity = net.CoinbaseMaturity
 		} else {
 			maturity = CoinbaseMaturity
@@ -222,7 +225,7 @@ func (sm *StateManager) VerifyAndApplyBlock(b *Block, allowedBlockReward int64, 
 
 	// While the treasury split is active, tx[1] is the treasury coinbase and user transactions
 	// start at index 2; otherwise any SYSTEM transaction at index >= 1 is rejected below.
-	firstUserTx := FirstUserTxIndex(b.Index)
+	firstUserTx := rules.firstUserTxIndex(b.Index)
 	if len(b.Transactions) < firstUserTx {
 		return fmt.Errorf("block #%d is missing the tx[1] treasury coinbase", b.Index)
 	}
@@ -268,10 +271,10 @@ func (sm *StateManager) VerifyAndApplyBlock(b *Block, allowedBlockReward int64, 
 			return fmt.Errorf("block #%d tx #%d self-transfer rejected (sender cannot be recipient)", b.Index, idx)
 		}
 
-		if err := checkMultisigActivation(&tx, b.Index); err != nil {
+		if err := rules.checkMultisigActivation(&tx, b.Index); err != nil {
 			return fmt.Errorf("block #%d tx #%d %v", b.Index, idx, err)
 		}
-		if !tx.Verify() {
+		if tx.verifyWithRules(rules) != nil {
 			return fmt.Errorf("block #%d tx #%d cryptographic signature verification failed", b.Index, idx)
 		}
 
@@ -331,7 +334,7 @@ func (sm *StateManager) VerifyAndApplyBlock(b *Block, allowedBlockReward int64, 
 	if coinbaseTx.Nonce != int64(b.Index) {
 		return fmt.Errorf("block #%d coinbase nonce must match block height %d, got %d", b.Index, b.Index, coinbaseTx.Nonce)
 	}
-	strictCoinbase := isStrictCoinbaseConsensusActive(NetworkID())
+	strictCoinbase := isStrictCoinbaseConsensusActive(rules.hashNetworkID())
 	if strictCoinbase && coinbaseTx.SigAlg != 0 && coinbaseTx.SigAlg != pqsig.SigAlgMLDSA65 {
 		return fmt.Errorf("block #%d coinbase sig_alg must be 0 or 0x%02x, got 0x%02x", b.Index, pqsig.SigAlgMLDSA65, coinbaseTx.SigAlg)
 	}
@@ -393,7 +396,7 @@ func (sm *StateManager) VerifyAndApplyBlock(b *Block, allowedBlockReward int64, 
 	// 3. Treasury coinbase (tx[1]) while the split is active: exact share, immature like tx[0].
 	if firstUserTx == 2 {
 		treasuryTx := b.Transactions[1]
-		if err := validateTreasuryCoinbase(&treasuryTx, b.Index, allowedBlockReward, sm.validAddress); err != nil {
+		if err := validateTreasuryCoinbase(&treasuryTx, b.Index, allowedBlockReward, sm.validAddress, rules.treasuryAddress()); err != nil {
 			return err
 		}
 		treasuryHex, err := sm.addressHex(treasuryTx.Recipient)

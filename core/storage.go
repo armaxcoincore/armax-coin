@@ -730,7 +730,7 @@ func applyAndVerifyPreSnapshotBlock(b *Block, expected map[string]AccountState, 
 
 	if firstUserTx == 2 {
 		tt := b.Transactions[1]
-		if err := validateTreasuryCoinbase(&tt, b.Index, allowedReward, ValidateAddress); err != nil {
+		if err := validateTreasuryCoinbase(&tt, b.Index, allowedReward, ValidateAddress, GetTreasuryAddress()); err != nil {
 			return 0, err
 		}
 		treasuryHex, err := AddressToHexCached(tt.Recipient)

@@ -156,11 +156,14 @@ func CalculateMedianTimePastN(chain []Block, upToIndex int, window int) int64 {
 	return timestamps[len(timestamps)/2]
 }
 
+// isStrictCoinbaseConsensusActive reports whether the strict coinbase and Genesis checks apply to
+// a chain of network netID: always for Mainnet, otherwise according to that network's profile
+// (the active profile when netID is empty, the active network or unknown).
 func isStrictCoinbaseConsensusActive(netID string) bool {
 	if strings.EqualFold(strings.TrimSpace(netID), MainnetProfile.NetworkID) {
 		return true
 	}
-	return GetActiveNetwork().IsMainnet
+	return rulesForNetwork(netID).prof.IsMainnet
 }
 
 // validateBlockContext performs comprehensive header, contextual, PoW, MTP-11, and size validation
