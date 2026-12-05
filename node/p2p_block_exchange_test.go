@@ -122,9 +122,28 @@ func TestP2PBlockExchangeAndSyncOverLoopback(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("failed to send invalid block over P2P: %v", err)
 	}
+	// A header without valid work is junk and is cached as invalid. Frames of one session are
+	// processed in order, so once its digest is cached the altered copy above was handled too.
+	junkBlock := block2
+	for core.HashMeetsTarget(junkBlock.CalculateHash(), junkBlock.GetTarget()) {
+		junkBlock.Nonce++
+	}
+	junkDigest := junkBlock.CalculateHash()
+	junkBlock.Hash = strings.Repeat("0", 64)
+	if err := psA.SendMessage(addrB, Message{
+		NetworkID: psA.GetNetworkID(),
+		Type:      "NEW_BLOCK",
+		Payload:   junkBlock,
+	}); err != nil {
+		t.Fatalf("failed to send junk block over P2P: %v", err)
+	}
 	waitForCondition(t, 3*time.Second, func() bool {
-		return psB.isBlockNegativeCached(invalidDigest)
-	}, "Node B did not reject the invalid network block")
+		return psB.isBlockNegativeCached(junkDigest)
+	}, "Node B did not reject the junk network block")
+	// The altered copy shares block 2's worked header, so it must not mark that header invalid.
+	if psB.isBlockNegativeCached(invalidDigest) {
+		t.Fatal("altered copy cached the header digest of valid block 2 as invalid")
+	}
 	if got := bcB.GetLatestBlock(); got.Index != 1 || got.Hash != block1.Hash {
 		t.Fatalf("invalid block changed Node B's chain: height=%d hash=%s", got.Index, got.Hash)
 	}

@@ -1,11 +1,35 @@
 package node
 
 import (
+	"math/big"
 	"path/filepath"
 	"testing"
 
 	"github.com/armaxcoincore/armax-coin/core"
 )
+
+// minedTestOrphan returns a structurally valid block whose parent prevHash is unknown to the test
+// chain: it pays a coinbase to miner and its hash meets target. A zero timestamp keeps NewBlock's.
+func minedTestOrphan(prevHash string, index int, miner string, timestamp int64, target *big.Int) core.Block {
+	coinbase := core.Transaction{
+		Sender:    "SYSTEM",
+		Recipient: miner,
+		Amount:    core.InitialReward,
+		Nonce:     int64(index),
+		Signature: "REWARD_SIG",
+	}
+	b := *core.NewBlock([]core.Transaction{coinbase}, prevHash, index, miner, target)
+	if timestamp != 0 {
+		b.Timestamp = timestamp
+	}
+	for {
+		b.Hash = b.CalculateHash()
+		if core.HashMeetsTarget(b.Hash, target) {
+			return b
+		}
+		b.Nonce++
+	}
+}
 
 // TestN17_OrphanBlockHeaderPoWValidation verifies [N-17]:
 // An orphan block must pass header PoW and Merkle validation before being stored in orphan buffer.
@@ -35,14 +59,7 @@ func TestN17_OrphanBlockHeaderPoWValidation(t *testing.T) {
 	}
 
 	// 2. Create valid PoW orphan block
-	validOrphan := *core.NewBlock([]core.Transaction{}, "00000000prev", 100, core.GenesisMiner, target)
-	for {
-		validOrphan.Hash = validOrphan.CalculateHash()
-		if core.HashMeetsTarget(validOrphan.Hash, target) {
-			break
-		}
-		validOrphan.Nonce++
-	}
+	validOrphan := minedTestOrphan("00000000prev", 100, core.GenesisMiner, 0, target)
 
 	storedValid := ps.AddOrphanBlock(validOrphan, peerIP)
 	if !storedValid {
@@ -68,27 +85,9 @@ func TestN17_OrphanBlocksKeyedByBlockHashNoOverwrite(t *testing.T) {
 	target := core.DifficultyToTarget(1)
 	parentHash := "00000000shared_parent"
 
-	// Orphan branch A
-	bA := *core.NewBlock([]core.Transaction{}, parentHash, 10, "armx1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqx6r7we", target)
-	bA.Timestamp = 1000
-	for {
-		bA.Hash = bA.CalculateHash()
-		if core.HashMeetsTarget(bA.Hash, target) {
-			break
-		}
-		bA.Nonce++
-	}
-
-	// Orphan branch B
-	bB := *core.NewBlock([]core.Transaction{}, parentHash, 10, "armx1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqx6r7we", target)
-	bB.Timestamp = 2000
-	for {
-		bB.Hash = bB.CalculateHash()
-		if core.HashMeetsTarget(bB.Hash, target) {
-			break
-		}
-		bB.Nonce++
-	}
+	// Orphan branches A and B
+	bA := minedTestOrphan(parentHash, 10, core.GenesisMiner, 1000, target)
+	bB := minedTestOrphan(parentHash, 10, core.GenesisMiner, 2000, target)
 
 	ps.AddOrphanBlock(bA, "10.0.0.1")
 	ps.AddOrphanBlock(bB, "10.0.0.2")

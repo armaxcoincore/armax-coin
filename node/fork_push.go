@@ -180,7 +180,7 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 		for _, blk := range candidateBranch {
 			ok, addErr := p.Blockchain.ValidateAndAddBlockWithError(blk)
 			if !ok {
-				p.handleBlockValidationError(remoteIP, blk.Hash, addErr)
+				p.handleBlockValidationError(remoteIP, p.boundBlockHash(&blk), addErr)
 				return
 			}
 			p.markBlockSeen(blk.Hash)

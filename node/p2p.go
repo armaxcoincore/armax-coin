@@ -332,7 +332,7 @@ type PeerServer struct {
 	subnetConns             map[string]int
 	DHT                     *RoutingTable // Kademlia DHT routing table for decentralized peer discovery
 	seenLock                sync.Mutex
-	seenTxs                 map[string]time.Time
+	seenTxs                 map[string]time.Time // keyed by WitnessHashHex, so a re-encoded copy cannot shadow the original
 	seenBlks                map[string]time.Time
 	negativeBlks            map[string]time.Time // [T2] Bounded negative cache of invalid block digests
 	syncCooldowns           map[string]time.Time // [T3] Peer IP -> last sync trigger time
@@ -2145,8 +2145,19 @@ func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
 		p.Blockchain.Lock.RUnlock()
 	}
 
-	expectedMerkle := core.CalculateMerkleRoot(b.Transactions)
-	if expectedMerkle != b.MerkleRoot {
+	// Screen the body with the context-free checks PreCheckBlock applies to tip successors, so an
+	// orphan cannot carry content its header does not commit to (duplicated transactions, stray
+	// HTLC fields, a Difficulty field that disagrees with Target) into the buffer.
+	if p.Blockchain != nil {
+		if _, err := p.Blockchain.PreCheckBlockStructure(&b); err != nil {
+			p.AddBanScore(peerIP, 20)
+			return false
+		}
+	} else if core.CalculateMerkleRoot(b.Transactions) != b.MerkleRoot {
+		p.AddBanScore(peerIP, 20)
+		return false
+	}
+	if b.Target != "" && b.Difficulty != core.TargetToDifficulty(b.GetTarget()) {
 		p.AddBanScore(peerIP, 20)
 		return false
 	}
@@ -2185,12 +2196,14 @@ func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
 		}
 	}
 
-	p.orphanBlocks[b.Hash] = &orphanBlockEntry{
+	// Keyed by the recomputed header hash. The block is not marked seen here: only a block that
+	// joins the active chain is, so an orphan that later fails validation cannot keep the honest
+	// block with the same header out. HasOrphanBlock deduplicates while it is buffered.
+	p.orphanBlocks[calcHash] = &orphanBlockEntry{
 		Block:   b,
 		PeerIP:  peerIP,
 		AddedAt: time.Now(),
 	}
-	p.markBlockSeen(b.Hash)
 	return true
 }
 
@@ -2246,7 +2259,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 		return false
 	}
 
-	if p.isBlockSeen(calcHash) {
+	if p.isBlockSeen(calcHash) || p.HasOrphanBlock(calcHash) {
 		return false
 	}
 
@@ -2261,7 +2274,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 	if block.Index == latest.Index+1 && block.PrevHash == latest.Hash {
 		// Stage 1 Pre-check: Inexpensive validation without write lock or state clone [T2]
 		if err := p.Blockchain.PreCheckBlock(&block); err != nil {
-			p.handleBlockValidationError(remoteIP, calcHash, err)
+			p.handleIncomingBlockRejection(remoteIP, &block, calcHash, err)
 			debugLogf("[P2P] Pre-check rejected block #%d from %s: %v", block.Index, remoteAddr, err)
 			return false
 		}
@@ -2284,13 +2297,12 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 			return true
 		} else {
 			// Failed full validation (e.g. invalid tx signature, state double-spend, timestamp)
-			p.handleBlockValidationError(remoteIP, calcHash, addErr)
+			p.handleIncomingBlockRejection(remoteIP, &block, calcHash, addErr)
 			return false
 		}
 	} else if block.Index > latest.Index {
 		// Orphan block or local chain is behind; save orphan and trigger sync [N-17, T3]
 		if p.AddOrphanBlock(block, remoteIP) {
-			p.markBlockSeen(calcHash)
 			prevPrefix := block.PrevHash
 			if len(prevPrefix) > 16 {
 				prevPrefix = prevPrefix[:16] + "..."
@@ -2327,7 +2339,6 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 		// Competing block on an alternate fork at equal or lower height [N-14]
 		if _, err := p.Blockchain.GetBlockByHash(calcHash); err != nil {
 			if p.AddOrphanBlock(block, remoteIP) {
-				p.markBlockSeen(calcHash)
 				hashPrefix := calcHash
 				if len(hashPrefix) > 16 {
 					hashPrefix = hashPrefix[:16] + "..."
@@ -2363,13 +2374,35 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 	return false
 }
 
-// ProcessIncomingTx validates and adds tx to mempool, or holds out-of-order nonces in orphan pool [N-17]
+// checkOrphanTxPolicy applies the mempool size and relay-fee limits to a transaction before it is
+// held as an orphan or marked seen. The orphan path must not rely on AddTransaction having checked
+// them first: an orphan that could never be promoted would otherwise occupy the seen set and the
+// orphan pool under the same transaction hash as a promotable copy.
+func (p *PeerServer) checkOrphanTxPolicy(tx *core.Transaction) error {
+	nextHeight := 1
+	if h := p.Blockchain.GetHeight(); h >= 0 {
+		nextHeight = h + 1
+	}
+	if size := core.EffectiveTxSize(tx, nextHeight); size <= 0 || size > core.MaxTxSize {
+		return fmt.Errorf("effective size %d bytes outside (0, %d]", size, core.MaxTxSize)
+	}
+	feeSize := core.FeeEffectiveTxSize(tx, nextHeight)
+	if minFee := core.CalculateMinMempoolFee(feeSize); tx.Fee < minFee {
+		return fmt.Errorf("fee %d below required relay fee %d for %d bytes", tx.Fee, minFee, feeSize)
+	}
+	return nil
+}
+
+// ProcessIncomingTx validates and adds tx to mempool, or holds out-of-order nonces in orphan pool [N-17].
+// The seen set is keyed by WitnessHashHex: copies that share HashHex but differ in encoding are each
+// evaluated on their own instead of the first arrival hiding the others.
 func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool {
 	if p.Blockchain == nil {
 		return false
 	}
 	txHash := tx.HashHex()
-	if p.isTxSeen(txHash) {
+	seenKey := tx.WitnessHashHex()
+	if p.isTxSeen(seenKey) {
 		return false
 	}
 
@@ -2378,7 +2411,7 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 		core.LogInfo(core.LogCategoryMempool, "Accepted transaction %s from peer %s",
 			txHash, peerIP)
 
-		p.markTxSeen(txHash)
+		p.markTxSeen(seenKey)
 		go p.RelayTransaction(tx, peerIP)
 		p.processOrphanTxs()
 		return true
@@ -2386,6 +2419,10 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 
 	// Hold out-of-order nonces in orphan pool bounded by global MaxOrphanTxs and per-peer MaxOrphanTxsPerPeer [N-17]
 	if strings.Contains(strings.ToLower(msg), "nonce") {
+		if err := p.checkOrphanTxPolicy(&tx); err != nil {
+			core.LogWarn(core.LogCategoryMempool, "Rejected orphan transaction %s from peer %s: %v", txHash, peerIP, err)
+			return false
+		}
 		p.orphanLock.Lock()
 		if p.orphanTxInFlight == nil {
 			p.orphanTxInFlight = make(map[string]int)
@@ -2438,7 +2475,7 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 			}
 			if _, already := p.orphanTxs[txHash]; already {
 				p.orphanLock.Unlock()
-				p.markTxSeen(txHash)
+				p.markTxSeen(seenKey)
 				return true
 			}
 
@@ -2486,7 +2523,7 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 				AddedAt: now,
 			}
 			p.orphanLock.Unlock()
-			p.markTxSeen(txHash)
+			p.markTxSeen(seenKey)
 			return true
 		}
 	}
@@ -2546,7 +2583,7 @@ func (p *PeerServer) processOrphanTxsWithDepth(depth int) {
 			p.orphanLock.Lock()
 			delete(p.orphanTxs, tx.HashHex())
 			p.orphanLock.Unlock()
-			p.markTxSeen(tx.HashHex())
+			p.markTxSeen(tx.WitnessHashHex())
 			go p.RelayTransaction(tx, "")
 			core.LogInfo(core.LogCategoryMempool, "Orphan transaction promoted: %s", tx.HashHex())
 			promotedAny = true
@@ -2963,6 +3000,37 @@ func (p *PeerServer) recordClockSkewViolation(ip string) {
 			p.pruneBanScoresLocked(now)
 		}
 	}
+}
+
+// handleIncomingBlockRejection penalises the sender and caches calcHash as invalid only when the
+// failure belongs to the header hash. A copy whose header is a valid, worked successor of the tip
+// but whose content the header does not commit to (core.ErrMutatedBlock) says nothing about
+// calcHash, since another copy with the same header may be valid; it is dropped without caching
+// the hash or adding ban score, so peers relaying the valid copy are not penalised. Copies whose
+// header is invalid on its own are junk and keep the normal penalty.
+func (p *PeerServer) handleIncomingBlockRejection(remoteIP string, b *core.Block, calcHash string, err error) {
+	if bindErr := core.CheckHeaderBinding(b, calcHash, p.Blockchain.GetNetworkID()); bindErr != nil &&
+		p.Blockchain.HeaderExtendsTipWithWork(b, calcHash) {
+		debugLogf("[P2P] Dropped altered copy of block #%d from %s without penalty: %v (validation: %v)", b.Index, remoteIP, bindErr, err)
+		return
+	}
+	p.handleBlockValidationError(remoteIP, calcHash, err)
+}
+
+// boundBlockHash returns b's header hash when every field validation reads is committed to by
+// it, and "" otherwise, so callers only cache a hash as invalid when the failure belongs to it.
+func (p *PeerServer) boundBlockHash(b *core.Block) string {
+	if p.Blockchain == nil {
+		return ""
+	}
+	calcHash, err := b.CalculateHashWithError()
+	if err != nil {
+		return ""
+	}
+	if core.CheckHeaderBinding(b, calcHash, p.Blockchain.GetNetworkID()) != nil {
+		return ""
+	}
+	return calcHash
 }
 
 // handleBlockValidationError applies the unified 3-tier future-timestamp policy when
