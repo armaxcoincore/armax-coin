@@ -111,6 +111,13 @@ func NewBlockchainWithStoragePath(difficulty int, storagePath string) (*Blockcha
 	if found {
 		loaded.AdjustDifficulty()
 		loaded.BlockReward = loaded.GetBlockReward(len(loaded.Chain))
+		// Stores written by older versions kept undo records outside the retention window forever.
+		// The cleanup is best effort: a failure leaves the records for the next start.
+		if n, err := loaded.pruneUndoBacklog(); err != nil {
+			LogWarn(LogCategoryGeneral, "could not prune old undo records: %v", err)
+		} else if n > 0 {
+			LogInfo(LogCategoryGeneral, "pruned %d undo records outside the %d-block retention window", n, UndoRecordRetention)
+		}
 		return loaded, nil
 	}
 

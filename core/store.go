@@ -165,6 +165,90 @@ func MarkDBInvalid(dbPath string) error {
 	return nil
 }
 
+// appendBucketFillPercent is the page fill used for buckets keyed by big-endian height (blocks,
+// undo records, chainwork). Their keys only grow, so bbolt's default split at 50 % would leave
+// every page half empty; 90 % keeps room for the occasional in-place rewrite of the tip.
+const appendBucketFillPercent = 0.9
+
+// writeBucket returns the named bucket of a write transaction, with appendBucketFillPercent set on
+// the height-keyed buckets. FillPercent belongs to the bucket handle, so it is set on every write
+// transaction; hash-keyed buckets keep the default because their inserts are random.
+func writeBucket(tx *bolt.Tx, name []byte) *bolt.Bucket {
+	bkt := tx.Bucket(name)
+	if bkt == nil {
+		return nil
+	}
+	switch string(name) {
+	case string(bktBlocks), string(bktUndo), string(bktChainwork):
+		bkt.FillPercent = appendBucketFillPercent
+	}
+	return bkt
+}
+
+// undoPruneBatch bounds how many backlog undo records one write transaction deletes when a store
+// written by an older version is opened, so the cleanup never builds one huge transaction.
+const undoPruneBatch = 1000
+
+// pruneUndoBelow deletes the undo records of heights at or below tip-UndoRecordRetention, keeping
+// exactly the retention window (tip-UndoRecordRetention, tip] that reorganizations may need. It
+// deletes at most limit records (0 = no limit) and returns how many it removed.
+func pruneUndoBelow(tx *bolt.Tx, tip int, limit int) (int, error) {
+	if tip <= UndoRecordRetention {
+		return 0, nil
+	}
+	bkt := writeBucket(tx, bktUndo)
+	if bkt == nil {
+		return 0, nil
+	}
+	cutoff := uint64(tip - UndoRecordRetention)
+	c := bkt.Cursor()
+	removed := 0
+	// Keys are big-endian heights, so the cursor walks them in height order. Restart from First
+	// after each delete: a bbolt cursor may skip the next key once the current one is deleted.
+	for k, _ := c.First(); len(k) == 8 && bytesToUint64(k) <= cutoff; k, _ = c.First() {
+		if limit > 0 && removed >= limit {
+			break
+		}
+		if err := c.Delete(); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
+}
+
+// pruneUndoBacklog removes undo records left outside the retention window by earlier versions,
+// in batches of undoPruneBatch per transaction. It runs once when a stored chain is opened.
+func (bc *Blockchain) pruneUndoBacklog() (int, error) {
+	if len(bc.Chain) == 0 {
+		return 0, nil
+	}
+	tip := bc.Chain[len(bc.Chain)-1].Index
+	if tip <= UndoRecordRetention {
+		return 0, nil
+	}
+	db, release, err := bc.acquireStoreDB()
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	total := 0
+	for {
+		var n int
+		if err := db.Update(func(tx *bolt.Tx) error {
+			var err error
+			n, err = pruneUndoBelow(tx, tip, undoPruneBatch)
+			return err
+		}); err != nil {
+			return total, err
+		}
+		total += n
+		if n < undoPruneBatch {
+			return total, nil
+		}
+	}
+}
+
 // errStoreClosed is returned by acquireStoreDB after Close: a late query must not reopen the file.
 var errStoreClosed = errors.New("persistent store is closed")
 
@@ -279,7 +363,7 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 		if err != nil {
 			return err
 		}
-		if err := tx.Bucket(bktBlocks).Put(hBytes, encodeRecord(bData)); err != nil {
+		if err := writeBucket(tx, bktBlocks).Put(hBytes, encodeRecord(bData)); err != nil {
 			return err
 		}
 
@@ -307,7 +391,7 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 		}
 
 		workBytes := append([]byte(nil), work.Bytes()...)
-		if err := tx.Bucket(bktChainwork).Put(hBytes, workBytes); err != nil {
+		if err := writeBucket(tx, bktChainwork).Put(hBytes, workBytes); err != nil {
 			return err
 		}
 
@@ -319,7 +403,7 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 			if err != nil {
 				return fmt.Errorf("marshal undo record for block #%d: %w", b.Index, err)
 			}
-			if err := tx.Bucket(bktUndo).Put(hBytes, encodeRecord(undoData)); err != nil {
+			if err := writeBucket(tx, bktUndo).Put(hBytes, encodeStateRecord(undoData)); err != nil {
 				return fmt.Errorf("persist undo record for block #%d: %w", b.Index, err)
 			}
 		}
@@ -330,7 +414,7 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 			if err != nil {
 				return fmt.Errorf("marshal state snapshot for block #%d: %w", b.Index, err)
 			}
-			if err := tx.Bucket(bktSnapshots).Put(hBytes, encodeRecord(sData)); err != nil {
+			if err := tx.Bucket(bktSnapshots).Put(hBytes, encodeStateRecord(sData)); err != nil {
 				return fmt.Errorf("persist state snapshot for block #%d: %w", b.Index, err)
 			}
 		}
@@ -340,12 +424,10 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 			return err
 		}
 
-		// 8. Prune old undo records past retention horizon
-		if b.Index > UndoRecordRetention {
-			pruneHeight := b.Index - UndoRecordRetention
-			pBytes := uint64ToBytes(uint64(pruneHeight))
-			_ = tx.Bucket(bktUndo).Delete(pBytes)
-		}
+		// 8. Prune every undo record past the retention horizon, not only the one that just left
+		// it, so records left by full saves or older versions do not accumulate.
+		// As before, a failed prune does not fail the block save.
+		_, _ = pruneUndoBelow(tx, b.Index, 0)
 
 		return nil
 	})
