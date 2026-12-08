@@ -1,0 +1,81 @@
+name: Hash Portability
+
+# Runs the proof-of-work hashing tests on every supported OS and CPU
+# architecture. The tests compare digests against fixed known-answer
+# vectors, so a pass on every runner means all platforms compute the
+# same proof-of-work. The full suite with the race detector stays in
+# ci.yml on Linux amd64.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'armaxhash/**'
+      - 'internal/powjob/**'
+      - 'core/**'
+      - 'miner/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/portability.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'armaxhash/**'
+      - 'internal/powjob/**'
+      - 'core/**'
+      - 'miner/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/portability.yml'
+  schedule:
+    - cron: '0 3 * * 1' # Weekly, Monday 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  hash-tests:
+    name: PoW hashing (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            runner: ubuntu-latest
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+          - name: windows-amd64
+            runner: windows-latest
+          - name: macos-arm64
+            runner: macos-latest
+    steps:
+      - name: Check out source code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Report platform
+        shell: bash
+        run: go version && go env GOOS GOARCH
+
+      - name: ArmaxHash and job hasher tests
+        shell: bash
+        run: go test -tags testhooks -count=1 -v ./armaxhash/... ./internal/powjob/...
+
+      - name: Core proof-of-work tests
+        shell: bash
+        run: go test -tags testhooks -count=1 -v -run 'ArmaxHash|PowLimit|CanonicalSevenFields|CalculateHash' ./core/
+
+      - name: Miner hashing tests
+        shell: bash
+        run: go test -tags testhooks -count=1 -v -run 'Hash|Nonce|Stratum' ./miner/
