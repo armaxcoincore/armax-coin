@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -725,6 +727,75 @@ func TestHashV2KnownAnswerVectors(t *testing.T) {
 				t.Fatalf("HashVersion(VersionV2) = %x, %v; want %x", viaVersion, err, got)
 			}
 		})
+	}
+}
+
+// TestSharedVectorFile checks testdata/vectors.json, the vector file shared
+// with scripts/armaxhash_reference.py and other implementations.
+func TestSharedVectorFile(t *testing.T) {
+	raw, err := os.ReadFile("testdata/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct {
+			Name      string `json:"name"`
+			Version   byte   `json:"version"`
+			NetworkID string `json:"network_id"`
+			HeaderHex string `json:"header_hex"`
+			DigestHex string `json:"digest_hex"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatalf("parse vectors.json: %v", err)
+	}
+
+	perVersion := map[byte]int{}
+	for _, v := range file.Vectors {
+		t.Run(v.Name, func(t *testing.T) {
+			header, err := hex.DecodeString(v.HeaderHex)
+			if err != nil {
+				t.Fatalf("header_hex: %v", err)
+			}
+			got, err := HashVersion(header, v.NetworkID, v.Version)
+			if err != nil {
+				t.Fatalf("HashVersion: %v", err)
+			}
+			if String(got) != v.DigestHex {
+				t.Fatalf("vector mismatch:\n got:  %s\n want: %s", String(got), v.DigestHex)
+			}
+		})
+		perVersion[v.Version]++
+	}
+	if perVersion[VersionV1] == 0 || perVersion[VersionV2] == 0 {
+		t.Fatalf("vectors.json must cover both versions, got %v", perVersion)
+	}
+}
+
+func TestHashV2DoesNotAllocate(t *testing.T) {
+	// Mining calls these once per nonce; an allocation here costs hash rate.
+	header := []byte(fmt.Sprintf("%d:%d:%s:%s:%s:%d:%s",
+		benchCanonicalIndex, benchCanonicalTimestamp, benchCanonicalPrevHash,
+		benchCanonicalMerkleRoot, benchCanonicalMiner, 10000000, benchCanonicalTarget))
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _ = HashV2(header, benchCanonicalNetID)
+	}); allocs != 0 {
+		t.Fatalf("HashV2 on a canonical header: %.1f allocs/op, want 0", allocs)
+	}
+
+	prefix := []byte(fmt.Sprintf("%d:%d:%s:%s:%s:",
+		benchCanonicalIndex, benchCanonicalTimestamp, benchCanonicalPrevHash,
+		benchCanonicalMerkleRoot, benchCanonicalMiner))
+	jh, err := NewV2JobHasher(benchCanonicalNetID, prefix, []byte(":"+benchCanonicalTarget))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := int64(10000000)
+	if allocs := testing.AllocsPerRun(100, func() {
+		nonce++
+		_ = jh.HashNonce(nonce)
+	}); allocs != 0 {
+		t.Fatalf("V2JobHasher.HashNonce: %.1f allocs/op, want 0", allocs)
 	}
 }
 
