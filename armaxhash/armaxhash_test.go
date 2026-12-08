@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -632,6 +633,523 @@ func BenchmarkV2JobHasherCanonicalParallel(b *testing.B) {
 		for pb.Next() {
 			nonce++
 			_ = jh.HashNonce(nonce)
+		}
+	})
+}
+
+const testNetID = "ARMX-TESTNET-1"
+
+// canonicalTestHeader is the seven-field canonical header used by the v1
+// golden vectors, so v1 and v2 are pinned on the same bytes.
+var canonicalTestHeader = []byte("1:1710000100:0000000dc84202e63a340a2439625fbf9cea5cb7b84119f93d52cff39f63a68b:808a4007681dd123133bfe106b101d251ff0d2d023f600384394673bfc03768d:armx1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqplwcdd:12345:0000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+
+// referenceHashV1 rebuilds ArmaxHash v1 from the documented byte layout with
+// literal parameters. A change to the package constants, domain string, or
+// field order makes the package disagree with this reference.
+func referenceHashV1(header []byte, networkID string) [OutputSize]byte {
+	in := []byte("ARMX-POW\x00")
+	in = append(in, 1, byte(len(networkID)))
+	in = append(in, networkID...)
+	in = append(in, header...)
+	d := blake2b.Sum512(in)
+	prehash, salt := d[:32], d[32:48]
+	argonDigest := argon2.IDKey(prehash, salt, 2, 2048, 1, 32)
+	final := make([]byte, 0, 64)
+	final = append(final, prehash...)
+	final = append(final, argonDigest...)
+	return blake2b.Sum256(final)
+}
+
+// referenceHashV2 rebuilds ArmaxHash v2 from the documented byte layout.
+func referenceHashV2(header []byte, networkID string) [OutputSize]byte {
+	in := []byte("ARMX-POW-V2\x00")
+	in = append(in, 2, byte(len(networkID)))
+	in = append(in, networkID...)
+	in = append(in, header...)
+	d1 := blake2b.Sum512(in)
+	return blake2b.Sum256(d1[:])
+}
+
+// patternHeader returns n deterministic, non-repeating-looking bytes.
+func patternHeader(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*7 + 3)
+	}
+	return b
+}
+
+type versionHasher struct {
+	name string
+	hash func(header []byte, networkID string) ([OutputSize]byte, error)
+	ref  func(header []byte, networkID string) [OutputSize]byte
+}
+
+var bothVersions = []versionHasher{
+	{name: "v1", hash: Hash, ref: referenceHashV1},
+	{name: "v2", hash: HashV2, ref: referenceHashV2},
+}
+
+func TestHashV2KnownAnswerVectors(t *testing.T) {
+	// Expected digests were computed outside Go with Python's hashlib BLAKE2b
+	// from the documented v2 layout, not with this package.
+	benchHeader := []byte(fmt.Sprintf("%d:%d:%s:%s:%s:%d:%s",
+		benchCanonicalIndex, benchCanonicalTimestamp, benchCanonicalPrevHash,
+		benchCanonicalMerkleRoot, benchCanonicalMiner, 10000000, benchCanonicalTarget))
+
+	tests := []struct {
+		name   string
+		header []byte
+		netID  string
+		want   string
+	}{
+		{"mainnet canonical header", canonicalTestHeader, "ARMX-MAINNET-1", "741d7d6a214407277615cc209886ec61dcccedccc90410e5e35d2f362cf53217"},
+		{"testnet canonical header", canonicalTestHeader, "ARMX-TESTNET-1", "f4636eb5181bfe10ed0df22f0eef45a1a1bba2cd28a5603e248007e537c7e2be"},
+		{"regtest canonical header", canonicalTestHeader, "ARMX-REGTEST-1", "31c0bc23f9d898c526f30c0fa4b024178bcfce7177caa8c39efa0a8f3bb2d187"},
+		{"testnet height 13052 header", benchHeader, "ARMX-TESTNET-1", "ca6c38f1d6ff8b94017b0ffdc7e025d1f14c89d5c5cb3036768228797bbde9f0"},
+		{"short header", []byte("armax-v2-test-block-header-data-12345"), "ARMX-TESTNET-1", "66294568be9532cec371e711fd7ae3333d6923dd79cceaa167bdbebbc1e4cdfc"},
+		{"single zero byte", []byte{0x00}, "ARMX-TESTNET-1", "305398f88a1ffdcc81ddde20a04613c85aefc73ed6888c583e3fa68b42fc80fa"},
+		{"640-byte header past the stack buffer", bytes.Repeat([]byte("0123456789abcdef"), 40), "ARMX-TESTNET-1", "753ebfee79d7338b8903aab7eb9425eabc584c4f83069eb312fe6b21d24542cf"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := HashV2(tc.header, tc.netID)
+			if err != nil {
+				t.Fatalf("HashV2: %v", err)
+			}
+			if gotHex := hex.EncodeToString(got[:]); gotHex != tc.want {
+				t.Fatalf("vector mismatch:\n got:  %s\n want: %s", gotHex, tc.want)
+			}
+			viaVersion, err := HashVersion(tc.header, tc.netID, VersionV2)
+			if err != nil || viaVersion != got {
+				t.Fatalf("HashVersion(VersionV2) = %x, %v; want %x", viaVersion, err, got)
+			}
+		})
+	}
+}
+
+func TestHashVersionsProduceDistinctDigests(t *testing.T) {
+	header := []byte("same-header-for-both-algorithm-versions")
+	v1, err := HashVersion(header, testNetID, VersionV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := HashVersion(header, testNetID, VersionV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v1 == v2 {
+		t.Fatal("v1 and v2 produced the same digest for the same input")
+	}
+}
+
+func TestNetworkIDLengthPrefixPreventsAmbiguity(t *testing.T) {
+	// Both pairs concatenate to the same bytes; only the network ID length
+	// byte keeps them apart.
+	netA, headerA := "ARMX-TESTNET-1", []byte("Xblock-header")
+	netB, headerB := "ARMX-TESTNET-1X", []byte("block-header")
+	if netA+string(headerA) != netB+string(headerB) {
+		t.Fatal("test inputs must concatenate to the same bytes")
+	}
+	for _, v := range bothVersions {
+		t.Run(v.name, func(t *testing.T) {
+			a, err := v.hash(headerA, netA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := v.hash(headerB, netB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a == b {
+				t.Fatal("network ID / header boundary is ambiguous")
+			}
+		})
+	}
+}
+
+func TestHashInputLengthBoundaries(t *testing.T) {
+	// Lengths cover BLAKE2b block edges (64/128), the 512-byte stack buffer
+	// edge (v2 overhead with a 14-byte network ID is 28 bytes, so 484/485;
+	// v1 overhead is 25 bytes, so 487/488), and the 1 MiB header limit.
+	lengths := []int{1, 31, 32, 63, 64, 65, 127, 128, 483, 484, 485, 486, 487, 488, 489,
+		511, 512, 513, 1 << 10, 64 << 10, MaxHeaderSize}
+	for _, n := range lengths {
+		header := patternHeader(n)
+		for _, v := range bothVersions {
+			t.Run(fmt.Sprintf("%s/%dB", v.name, n), func(t *testing.T) {
+				got, err := v.hash(header, testNetID)
+				if err != nil {
+					t.Fatalf("hash of %d bytes: %v", n, err)
+				}
+				if want := v.ref(header, testNetID); got != want {
+					t.Fatalf("digest differs from reference construction:\n got:  %x\n want: %x", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestHashRejectsInvalidInputsV2(t *testing.T) {
+	header := []byte("valid-header")
+	tests := []struct {
+		name    string
+		header  []byte
+		netID   string
+		wantErr error
+	}{
+		{"nil header", nil, testNetID, ErrEmptyHeader},
+		{"empty header", []byte{}, testNetID, ErrEmptyHeader},
+		{"header over limit", make([]byte, MaxHeaderSize+1), testNetID, ErrHeaderTooLarge},
+		{"empty network ID", header, "", ErrInvalidNet},
+		{"256-byte network ID", header, strings.Repeat("n", 256), ErrInvalidNet},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := HashV2(tc.header, tc.netID)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("HashV2 error = %v, want %v", err, tc.wantErr)
+			}
+			if got != ([OutputSize]byte{}) {
+				t.Fatalf("HashV2 returned a non-zero digest on error: %x", got)
+			}
+			if _, err := HashVersion(tc.header, tc.netID, VersionV2); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("HashVersion(VersionV2) error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestNetworkIDMaxLengthAccepted(t *testing.T) {
+	netID := strings.Repeat("n", 255)
+	header := []byte("header-with-longest-network-id")
+	for _, v := range bothVersions {
+		t.Run(v.name, func(t *testing.T) {
+			got, err := v.hash(header, netID)
+			if err != nil {
+				t.Fatalf("255-byte network ID rejected: %v", err)
+			}
+			if want := v.ref(header, netID); got != want {
+				t.Fatalf("digest differs from reference: got %x want %x", got, want)
+			}
+		})
+	}
+
+	prefix, suffix := []byte("prefix:"), []byte(":suffix")
+	jh, err := NewV2JobHasher(netID, prefix, suffix)
+	if err != nil {
+		t.Fatalf("NewV2JobHasher with 255-byte network ID: %v", err)
+	}
+	want, err := HashV2([]byte("prefix:7:suffix"), netID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := jh.HashNonce(7); got != want {
+		t.Fatalf("V2JobHasher differs from HashV2: got %x want %x", got, want)
+	}
+}
+
+func TestFirstAndLastByteMutationChangesDigest(t *testing.T) {
+	base := patternHeader(128)
+	first := append([]byte(nil), base...)
+	first[0] ^= 0x01
+	last := append([]byte(nil), base...)
+	last[len(last)-1] ^= 0x01
+
+	for _, v := range bothVersions {
+		t.Run(v.name, func(t *testing.T) {
+			seen := make(map[[OutputSize]byte]string)
+			for _, in := range []struct {
+				name   string
+				header []byte
+			}{{"base", base}, {"first byte flipped", first}, {"last byte flipped", last}} {
+				d, err := v.hash(in.header, testNetID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if prev, ok := seen[d]; ok {
+					t.Fatalf("%q and %q produced the same digest", prev, in.name)
+				}
+				seen[d] = in.name
+			}
+		})
+	}
+}
+
+func TestSingleBitFlipChangesDigest(t *testing.T) {
+	base := patternHeader(64)
+
+	// v2 is cheap: flip every bit of the header.
+	baseV2, err := HashV2(base, testNetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[[OutputSize]byte]int{baseV2: -1}
+	for bit := 0; bit < len(base)*8; bit++ {
+		h := append([]byte(nil), base...)
+		h[bit/8] ^= 1 << (bit % 8)
+		d, err := HashV2(h, testNetID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if prev, ok := seen[d]; ok {
+			t.Fatalf("v2: flipping bit %d collides with bit %d", bit, prev)
+		}
+		seen[d] = bit
+	}
+
+	// v1 runs Argon2id per call, so sample bits at byte and block edges.
+	baseV1, err := Hash(base, testNetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bit := range []int{0, 7, 8, 255, 256, 511} {
+		h := append([]byte(nil), base...)
+		h[bit/8] ^= 1 << (bit % 8)
+		d, err := Hash(h, testNetID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d == baseV1 {
+			t.Fatalf("v1: flipping bit %d did not change the digest", bit)
+		}
+	}
+}
+
+func TestDigestStringIsLowercaseHex(t *testing.T) {
+	d, err := HashV2(canonicalTestHeader, testNetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "f4636eb5181bfe10ed0df22f0eef45a1a1bba2cd28a5603e248007e537c7e2be"
+	if got := String(d); got != want {
+		t.Fatalf("String = %s, want %s", got, want)
+	}
+
+	var ones [OutputSize]byte
+	for i := range ones {
+		ones[i] = 0xff
+	}
+	for _, digest := range [][OutputSize]byte{{}, ones, d} {
+		s := String(digest)
+		if len(s) != 2*OutputSize {
+			t.Fatalf("String length = %d, want %d", len(s), 2*OutputSize)
+		}
+		if s != strings.ToLower(s) {
+			t.Fatalf("String is not lowercase: %s", s)
+		}
+		raw, err := hex.DecodeString(s)
+		if err != nil || !bytes.Equal(raw, digest[:]) {
+			t.Fatalf("String does not round-trip: %s (%v)", s, err)
+		}
+	}
+}
+
+func TestConcurrentHashingMatchesSerial(t *testing.T) {
+	const headers = 12
+	const workers = 4
+	prefix, suffix := []byte("job-prefix:"), []byte(":job-suffix")
+
+	inputs := make([][]byte, headers)
+	serialV1 := make([][OutputSize]byte, headers)
+	serialV2 := make([][OutputSize]byte, headers)
+	serialJob := make([][OutputSize]byte, headers)
+	for i := range inputs {
+		inputs[i] = []byte(fmt.Sprintf("concurrent-serial-header-%d", i))
+		var err error
+		if serialV1[i], err = Hash(inputs[i], testNetID); err != nil {
+			t.Fatal(err)
+		}
+		if serialV2[i], err = HashV2(inputs[i], testNetID); err != nil {
+			t.Fatal(err)
+		}
+		jobHeader := append(append(append([]byte(nil), prefix...), strconv.Itoa(i)...), suffix...)
+		if serialJob[i], err = HashV2(jobHeader, testNetID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			jh, err := NewV2JobHasher(testNetID, prefix, suffix)
+			if err != nil {
+				t.Errorf("worker %d: NewV2JobHasher: %v", w, err)
+				return
+			}
+			for k := 0; k < headers; k++ {
+				i := (k + w) % headers // workers start at different headers
+				if d, err := Hash(inputs[i], testNetID); err != nil || d != serialV1[i] {
+					t.Errorf("worker %d header %d: v1 = %x, %v; want %x", w, i, d, err, serialV1[i])
+				}
+				if d, err := HashV2(inputs[i], testNetID); err != nil || d != serialV2[i] {
+					t.Errorf("worker %d header %d: v2 = %x, %v; want %x", w, i, d, err, serialV2[i])
+				}
+				if d := jh.HashNonce(int64(i)); d != serialJob[i] {
+					t.Errorf("worker %d nonce %d: job hasher = %x; want %x", w, i, d, serialJob[i])
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
+func TestHashDoesNotWriteCallerBuffer(t *testing.T) {
+	// The header shares its backing array with spare capacity; an append
+	// inside the hasher must not write into it.
+	backing := bytes.Repeat([]byte{0xaa}, 128)
+	header := backing[:64:128]
+	for i := range header {
+		header[i] = byte(i)
+	}
+	snapshot := append([]byte(nil), backing...)
+
+	for _, v := range bothVersions {
+		got, err := v.hash(header, testNetID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(backing, snapshot) {
+			t.Fatalf("%s modified the caller's buffer", v.name)
+		}
+		if want := v.ref(append([]byte(nil), header...), testNetID); got != want {
+			t.Fatalf("%s digest differs for a shared buffer: got %x want %x", v.name, got, want)
+		}
+	}
+
+	prefix, suffix := []byte("prefix:"), []byte(":suffix")
+	jh, err := NewV2JobHasher(testNetID, prefix, suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix[0], suffix[0] = 'X', 'X'
+	want, err := HashV2([]byte("prefix:9:suffix"), testNetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := jh.HashNonce(9); got != want {
+		t.Fatal("V2JobHasher kept a reference to the caller's prefix or suffix")
+	}
+}
+
+func TestV2JobHasherNonceExtremes(t *testing.T) {
+	suffix := []byte(":" + benchCanonicalTarget)
+	nonces := []int64{math.MinInt64, math.MinInt64 + 1, -1, 0, 1, math.MaxInt64 - 1, math.MaxInt64}
+
+	// Prefix sizes move the hasher from its 768-byte inline buffer to a heap
+	// buffer (above a 651-byte prefix here: 28 + prefix + 24 + 65 > 768), grow
+	// the heap buffer, then shrink the prefix while the heap buffer is reused.
+	prefixSizes := []int{40, 600, 651, 652, 2000, 40}
+
+	jh, err := NewV2JobHasher(testNetID, patternHeader(prefixSizes[0]), suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for step, size := range prefixSizes {
+		prefix := patternHeader(size)
+		if step > 0 {
+			if err := jh.UpdatePrefix(prefix); err != nil {
+				t.Fatalf("UpdatePrefix(%d bytes): %v", size, err)
+			}
+		}
+		for _, nonce := range nonces {
+			header := append(append(append([]byte(nil), prefix...), strconv.FormatInt(nonce, 10)...), suffix...)
+			want, err := HashV2(header, testNetID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := jh.HashNonce(nonce); got != want {
+				t.Fatalf("prefix %d bytes, nonce %d: got %x want %x", size, nonce, got, want)
+			}
+		}
+	}
+}
+
+func TestV2JobHasherLeavesRoomForLongestNonce(t *testing.T) {
+	// "-9223372036854775808" is 20 bytes; prefix+suffix may use the rest.
+	limit := MaxHeaderSize - len(strconv.FormatInt(math.MinInt64, 10))
+	suffix := []byte(":suffix")
+
+	jh, err := NewV2JobHasher(testNetID, make([]byte, limit-len(suffix)), suffix)
+	if err != nil {
+		t.Fatalf("prefix+suffix of %d bytes rejected: %v", limit, err)
+	}
+	header := append(append(make([]byte, limit-len(suffix)), strconv.FormatInt(math.MinInt64, 10)...), suffix...)
+	if len(header) != MaxHeaderSize {
+		t.Fatalf("test header is %d bytes, want %d", len(header), MaxHeaderSize)
+	}
+	want, err := HashV2(header, testNetID)
+	if err != nil {
+		t.Fatalf("HashV2 rejected the longest job header: %v", err)
+	}
+	if got := jh.HashNonce(math.MinInt64); got != want {
+		t.Fatalf("job hasher = %x, HashV2 = %x", got, want)
+	}
+
+	if _, err := NewV2JobHasher(testNetID, make([]byte, limit-len(suffix)+1), suffix); !errors.Is(err, ErrHeaderTooLarge) {
+		t.Fatalf("NewV2JobHasher one byte over: error = %v, want ErrHeaderTooLarge", err)
+	}
+	if err := jh.UpdatePrefix(make([]byte, limit-len(suffix)+1)); !errors.Is(err, ErrHeaderTooLarge) {
+		t.Fatalf("UpdatePrefix one byte over: error = %v, want ErrHeaderTooLarge", err)
+	}
+}
+
+func FuzzHashV2MatchesReference(f *testing.F) {
+	f.Add([]byte("header"), testNetID)
+	f.Add([]byte{}, testNetID)
+	f.Add([]byte{0x00}, "")
+	f.Add(patternHeader(485), "ARMX-MAINNET-1")
+	f.Add(bytes.Repeat([]byte{0xff}, 600), strings.Repeat("n", 255))
+	f.Add(canonicalTestHeader, strings.Repeat("n", 256))
+	f.Fuzz(func(t *testing.T, header []byte, netID string) {
+		got, err := HashV2(header, netID)
+		valid := len(header) > 0 && len(header) <= MaxHeaderSize && len(netID) > 0 && len(netID) <= 255
+		if !valid {
+			if err == nil {
+				t.Fatalf("invalid input accepted: header %d bytes, network ID %d bytes", len(header), len(netID))
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("valid input rejected: %v", err)
+		}
+		if want := referenceHashV2(header, netID); got != want {
+			t.Fatalf("digest differs from reference: got %x want %x", got, want)
+		}
+	})
+}
+
+func FuzzHashVersionNoPanic(f *testing.F) {
+	for _, version := range []byte{0, VersionV1, VersionV2, 3, 255} {
+		f.Add([]byte("header"), testNetID, version)
+	}
+	f.Add([]byte{}, "", VersionV1)
+	f.Fuzz(func(t *testing.T, header []byte, netID string, version byte) {
+		_, err := HashVersion(header, netID, version)
+		if version != VersionV1 && version != VersionV2 && !errors.Is(err, ErrInvalidVer) {
+			t.Fatalf("version %d: error = %v, want ErrInvalidVer", version, err)
+		}
+	})
+}
+
+func FuzzV2JobHasherMatchesHashV2(f *testing.F) {
+	f.Add(testNetID, []byte("prefix:"), []byte(":suffix"), int64(0))
+	f.Add("ARMX-MAINNET-1", patternHeader(800), []byte{}, int64(math.MinInt64))
+	f.Add(strings.Repeat("n", 255), []byte{}, patternHeader(100), int64(math.MaxInt64))
+	f.Fuzz(func(t *testing.T, netID string, prefix, suffix []byte, nonce int64) {
+		jh, err := NewV2JobHasher(netID, prefix, suffix)
+		if err != nil {
+			return
+		}
+		header := append(append(append([]byte(nil), prefix...), strconv.FormatInt(nonce, 10)...), suffix...)
+		want, err := HashV2(header, netID)
+		if err != nil {
+			t.Fatalf("job hasher accepted a header that HashV2 rejects (%d bytes): %v", len(header), err)
+		}
+		if got := jh.HashNonce(nonce); got != want {
+			t.Fatalf("job hasher = %x, HashV2 = %x", got, want)
 		}
 	})
 }
