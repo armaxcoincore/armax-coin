@@ -267,14 +267,19 @@ type V2JobHasher struct {
 	heapBuf   []byte
 }
 
+// maxNonceDigits is the longest decimal int64, "-9223372036854775808".
+const maxNonceDigits = 20
+
 // NewV2JobHasher initializes a reusable single-buffer ArmaxHash v2 hasher for a job
 // whose serialized header matches prefixBytes + strconv.AppendInt(nonce) + suffixBytes.
+// The prefix and suffix leave room for the longest nonce, so every header the job
+// hasher can produce is also accepted by HashV2.
 func NewV2JobHasher(networkID string, prefixBytes, suffixBytes []byte) (V2JobHasher, error) {
 	var h V2JobHasher
 	if len(networkID) == 0 || len(networkID) > 255 {
 		return h, ErrInvalidNet
 	}
-	if len(prefixBytes)+len(suffixBytes) > MaxHeaderSize {
+	if len(prefixBytes)+len(suffixBytes) > MaxHeaderSize-maxNonceDigits {
 		return h, ErrHeaderTooLarge
 	}
 	const domainV2 = "ARMX-POW-V2\x00"
@@ -305,7 +310,7 @@ func NewV2JobHasher(networkID string, prefixBytes, suffixBytes []byte) (V2JobHas
 
 // UpdatePrefix refreshes the header prefix (before the nonce) without reallocating when possible.
 func (h *V2JobHasher) UpdatePrefix(prefixBytes []byte) error {
-	if len(prefixBytes)+len(h.suffix) > MaxHeaderSize {
+	if len(prefixBytes)+len(h.suffix) > MaxHeaderSize-maxNonceDigits {
 		return ErrHeaderTooLarge
 	}
 	needed := h.staticEnd + len(prefixBytes) + 24 + len(h.suffix)

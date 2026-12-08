@@ -1067,6 +1067,35 @@ func TestV2JobHasherNonceExtremes(t *testing.T) {
 	}
 }
 
+func TestV2JobHasherLeavesRoomForLongestNonce(t *testing.T) {
+	// "-9223372036854775808" is 20 bytes; prefix+suffix may use the rest.
+	limit := MaxHeaderSize - len(strconv.FormatInt(math.MinInt64, 10))
+	suffix := []byte(":suffix")
+
+	jh, err := NewV2JobHasher(testNetID, make([]byte, limit-len(suffix)), suffix)
+	if err != nil {
+		t.Fatalf("prefix+suffix of %d bytes rejected: %v", limit, err)
+	}
+	header := append(append(make([]byte, limit-len(suffix)), strconv.FormatInt(math.MinInt64, 10)...), suffix...)
+	if len(header) != MaxHeaderSize {
+		t.Fatalf("test header is %d bytes, want %d", len(header), MaxHeaderSize)
+	}
+	want, err := HashV2(header, testNetID)
+	if err != nil {
+		t.Fatalf("HashV2 rejected the longest job header: %v", err)
+	}
+	if got := jh.HashNonce(math.MinInt64); got != want {
+		t.Fatalf("job hasher = %x, HashV2 = %x", got, want)
+	}
+
+	if _, err := NewV2JobHasher(testNetID, make([]byte, limit-len(suffix)+1), suffix); !errors.Is(err, ErrHeaderTooLarge) {
+		t.Fatalf("NewV2JobHasher one byte over: error = %v, want ErrHeaderTooLarge", err)
+	}
+	if err := jh.UpdatePrefix(make([]byte, limit-len(suffix)+1)); !errors.Is(err, ErrHeaderTooLarge) {
+		t.Fatalf("UpdatePrefix one byte over: error = %v, want ErrHeaderTooLarge", err)
+	}
+}
+
 func FuzzHashV2MatchesReference(f *testing.F) {
 	f.Add([]byte("header"), testNetID)
 	f.Add([]byte{}, testNetID)
@@ -1115,12 +1144,9 @@ func FuzzV2JobHasherMatchesHashV2(f *testing.F) {
 			return
 		}
 		header := append(append(append([]byte(nil), prefix...), strconv.FormatInt(nonce, 10)...), suffix...)
-		if len(header) > MaxHeaderSize {
-			return // HashV2 rejects it; the job hasher only bounds prefix+suffix
-		}
 		want, err := HashV2(header, netID)
 		if err != nil {
-			t.Fatalf("HashV2: %v", err)
+			t.Fatalf("job hasher accepted a header that HashV2 rejects (%d bytes): %v", len(header), err)
 		}
 		if got := jh.HashNonce(nonce); got != want {
 			t.Fatalf("job hasher = %x, HashV2 = %x", got, want)
