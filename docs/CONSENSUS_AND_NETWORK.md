@@ -77,6 +77,20 @@ On the public testnet, PoW consensus evolves across three distinct height eras t
   - **Microsecond Verification:** Blocks verify in microseconds on commodity processors.
   - **Memory Hardness:** **ArmaxHash v2 is NOT memory-hard.** It is computationally intensive and designed for commodity CPU execution, but does not saturate DRAM. Resistance to specialized hardware (ASIC/FPGA) or high-end GPU acceleration has not been evaluated.
 
+#### ArmaxHash Test Vectors
+Known-answer vectors for both versions are in [`armaxhash/testdata/vectors.json`](../armaxhash/testdata/vectors.json) (exact header bytes as hex, Network ID, version, and digest). The Go tests and the standalone Python reference [`scripts/armaxhash_reference.py`](../scripts/armaxhash_reference.py) both check this file. The Python script follows the formulas above without using the Go code: v2 needs only the standard library, v1 also needs `argon2-cffi`.
+
+Canonical header used below (277 bytes, ASCII):
+`1:1710000100:0000000dc84202e63a340a2439625fbf9cea5cb7b84119f93d52cff39f63a68b:808a4007681dd123133bfe106b101d251ff0d2d023f600384394673bfc03768d:armx1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqplwcdd:12345:0000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff`
+
+| Network ID | ArmaxHash v1 | ArmaxHash v2 |
+|---|---|---|
+| `ARMX-MAINNET-1` | `67a90bb986f7a6e1bf32c4f178956aea138aef97a55654364caef74d33151355` | `741d7d6a214407277615cc209886ec61dcccedccc90410e5e35d2f362cf53217` |
+| `ARMX-TESTNET-1` | `53db64a3ae40c2ca99a4ba88c6eaa16a59b00bcee67ab8938282ec5038b50b85` | `f4636eb5181bfe10ed0df22f0eef45a1a1bba2cd28a5603e248007e537c7e2be` |
+| `ARMX-REGTEST-1` | `f4dd187e00eb9e199b08dfaeaf0402bec6cf3c6ecbb0d36275abcbfb464222f3` | `31c0bc23f9d898c526f30c0fa4b024178bcfce7177caa8c39efa0a8f3bb2d187` |
+
+These vectors pin the hash function only. Which version applies at a given height is set by the network profile (Era 2 and Era 3 above).
+
 ### 2.2 Mainnet Profile (`ARMX-MAINNET-1` — Locked Provisional Staging)
 
 In `core/network.go`, `core.MainnetLaunched` remains strictly `false` (invoking `-network mainnet` fails closed across all binaries). The current `MainnetProfile` uses a **Double-SHA256 (`SHA-256d`)** Genesis `#0` (`GenesisHash = "0ffbf057..."`, burn address under the Mainnet `ax` prefix) and holds a **provisional pre-launch staging configuration** for isolated `-local-mainnet` dry runs — **it is not a finalized Mainnet launch specification and remains subject to revision prior to official Mainnet launch freeze**:

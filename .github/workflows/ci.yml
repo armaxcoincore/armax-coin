@@ -69,6 +69,9 @@ jobs:
       - name: Run Tests with Race Detector
         run: go test -tags testhooks -v -race -count=1 ./...
 
+      - name: ArmaxHash Python Reference Vectors
+        run: python3 scripts/armaxhash_reference.py
+
       - name: Personal Data Hygiene Check [L4-10-b]
         run: go test -v -run TestNoPersonalDataInTree .
 
