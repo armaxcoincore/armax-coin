@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.0.14] - TBD
+
+Rolling compatible with `v1.0.10`–`v1.0.13` on `ARMX-TESTNET-1`. No consensus rules, Genesis data, network IDs, or activation heights change; `core.MainnetLaunched` stays `false`. Details: [`docs/releases/v1.0.14.md`](docs/releases/v1.0.14.md).
+
+### Added
+- **Offline Store Compaction (`core/store_compact.go`, `main.go` — PR `#76`):** `-store-compact` (with `-store-compact-backup`, default `true`) packs a stopped node's `blockchain.db` into a new file, checks bucket key counts and the tip height, and swaps it in with a backup. `-store-rewrite` now compacts after rewriting.
+- **Keystore Format Version 2 (`wallet/` — PR `#56`):** New and re-encrypted keystores bind version, network, address, public key, cipher, and KDF parameters to the sealed seed as AES-GCM associated data. Version 1 keystores still unlock and are never rewritten automatically.
+- **Network Badge in Send Confirmations (`core/`, `cli/armsend/`, `cli/armwallet/`, `gui/` — PR `#52`):** Send summaries show the network (`MAINNET`, `TESTNET`, `REGTEST`, `SOAK`) and ticker next to every amount; the GUI asks for confirmation before signing and broadcasting.
+- **Seed TLS Identity Check (`scripts/check-seed.sh`, `scripts/p2ptlsprobe/` — PR `#60`):** Prints the seed's key type, SPKI SHA-256 fingerprint, and negotiated key exchange, with a Go probe when OpenSSL older than 3.5 cannot handshake.
+- **ArmaxHash Vectors & Portability CI (`armaxhash/`, `scripts/armaxhash_reference.py`, `.github/workflows/portability.yml` — PR `#77`, `#78`, `#79`):** v2 known-answer vectors, boundary, mutation, concurrency, and fuzz tests; a shared `vectors.json` (4 v1, 7 v2) recomputed by an independent Python reference in CI; and the proof-of-work tests on Linux amd64/arm64, Windows, and macOS.
+- **Handshake Size Test (`node/p2p_handshake_size_test.go` — PR `#59`):** Records about `4 KB` (Testnet P-256) and about `21 KB` (Mainnet ML-DSA-65 with client certificate) per TLS handshake.
+
+### Changed
+- **Releases Published as Latest (`.github/workflows/release.yml`, `docs/RELEASE.md` — PR `#50`):** From `v1.0.14`, GitHub Releases are marked Latest instead of Pre-release, and a tag whose commit is not on `main` is refused. This does not launch Mainnet; Testnet coins remain `tARMX`.
+- **Store Size (`core/` — PR `#76`):** Undo records outside the `1,440`-block retention window are pruned (an existing backlog is removed once on startup), append-only buckets fill pages to `90%`, and record compression is on by default (`-store-compression=false`, `"store_compression": false`, or `ARMX_STORE_COMPRESSION=0` disables it).
+- **Difficulty Display (`core/`, `node/`, `miner/`, `main.go`, `gui/` — PR `#75`):** Logs, CLI output, and the GUI show expected hashes per block with an SI suffix (for example `Diff: 275.28 G`). Scripts that parse `diff: <number>` need adjusting; the RPC `difficulty` field keeps the bucket value, and `difficulty_hashes` / `difficulty_formatted` carry the new figure.
+- **`-noseeds` Keeps Explicit Peers (`main.go` — PR `#51`):** Peers given with `-peers` are no longer cleared.
+- **Module Boundaries (`node/rpc_routes.go`, `internal/rpcauth/`, `internal/powjob/`, `core/` — PR `#69`, `#72`, `#73`, `#74`):** RPC routes served from one table pinned by a contract test, the cookie path moved to `internal/rpcauth` (the miner no longer links `node`), shared PoW job hashing in `internal/powjob`, and a private active network profile.
+- **ASERT Comments (`core/asert.go` — PR `#62`):** Corrected the linear coefficient comment and documented the timestamp model (comment only).
+- **`armreconcile` Treasury Constant (`cli/armreconcile/` — PR `#61`):** Uses `core.TreasuryRewardSignature` (same value).
+
+### Removed
+- **`-armaxhash-height` Flag (`main.go`, `miner/` — PR `#51`):** Removed from `armcoind` and `armminer`; passing it fails as an unknown flag. Mainnet ignores PoW schedule overrides; Regtest keeps `ARMX_ARMAXHASH_HEIGHT`.
+
+### Fixed
+- **Chain Read-Lock Re-Entry Deadlock (`core/`, `node/p2p.go` — PR `#48`):** Orphan and `GET_FORKPOINT` lookups no longer take the read lock twice while a writer waits.
+- **Ban/Whitelist Lock Deadlock (`node/` — PR `#49`):** A node with both `bans.json` and `whitelist.json` no longer blocks at startup or on whitelist edits.
+- **Store Lifecycle, Query Locking & Shutdown Save (`core/` — PR `#67`):** Lookups never reopen the store after `Close`, balance and nonce queries are consistent with block commits, and a clean shutdown skips the full rewrite when the store is current.
+- **Sync & Push Workers (`node/` — PR `#66`, `#68`):** Shutdown waits for every sync and chain push; fork sync batches grow until they outweigh the local chain, fixing stalls on forks of large blocks.
+- **Cross-Network Chain Replay (`core/` — PR `#70`):** `IsChainValid` applies the rules of the chain's own network.
+- **Stratum Nonce Partitions & `ntime` (`miner/` — PR `#54`):** Disjoint partitions per `extraNonce1`, hexadecimal-only `ntime`, and a plaintext TCP warning.
+- **Experimental HTLC Lock Times (`core/htlc_experimental.go` — PR `#58`):** Height and timestamp locks are checked in their own domains; HTLC stays rejected by consensus.
+- **V2 Job Hasher Size Limit (`armaxhash/` — PR `#77`):** Every header the job hasher builds now fits `HashV2`'s limit.
+- **Soak Test Address (`node/soak_test.go` — PR `#57`):** Pays blocks to the Soak network's burn address.
+
+### Security
+- **RPC Credential Transport (`internal/rpcauth/`, `miner/`, `cli/`, `gui/`, `main.go` — PR `#51`):** Credentials are sent only over `https://` or to a loopback daemon; cleartext requests to remote hosts are refused before dialing.
+- **Keystore Metadata & Passphrase Policy (`wallet/`, `cli/armwallet/` — PR `#53`, `#56`):** Keystores missing their address or public key are refused before the passphrase is used; `armwallet` create and restore require at least 12 characters and refuse the legacy default; version 2 keystores authenticate their metadata.
+- **Relay Policy Binding (`core/`, `node/p2p.go` — PR `#64`):** Rejected-block caching and orphan admission are bound to the header and witness; orphan transactions face the mempool size and fee floor.
+- **Inbound TLS Identity Gate (`node/` — PR `#65`):** Pinned addresses must present a pinned identity; Mainnet requires client certificates.
+- **Bounded Fork Staging & Gossip (`node/` — PR `#66`, `#68`):** `PUSH_BLOCKS` staging limited by reorganization depth, sender IP, and a `64 MiB` budget; chain pushes and relay sends are capped.
+- **RPC Server (`node/` — PR `#63`):** Chain reads under the read lock, loopback credentials during a lockout, a `16 KiB` header cap, at most eight resolved `/peers` addresses, and per-instance auth and mining state.
+- **Canonical Binary Decoding (`core/` — PR `#71`):** Decoders accept only canonical `TxBinaryV1` / `BlockBinaryV1` encodings.
+- **GUI Redaction (`gui/privacy_sanitizer.go` — PR `#55`):** More IP and path forms are redacted, and only default seeds are labelled "DNS Seed".
+
 ## [v1.0.13] - 2026-11-28
 
 ### Added
