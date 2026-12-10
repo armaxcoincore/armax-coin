@@ -4,7 +4,7 @@
 
 **Target Release:** Armaxcoin v1.0.14 — Node Reliability (Deadlocks, Workers & Fork Sync), P2P/TLS/RPC Hardening, Storage Size Reduction, Keystore v2 & Network-Aware Sends, Module-Boundary Refactors, and ArmaxHash Vectors & Portability CI
 
-**Release Date:** TBD (set when the `v1.0.14` tag is created)
+**Release Date:** 2026-12-12
 
 **Status:** Active Testnet Release, published on GitHub as **Latest** (100% rolling P2P & consensus backward compatible with `v1.0.10`–`v1.0.13` on `ARMX-TESTNET-1`; zero hard forks; `MainnetLaunched = false` — a Latest Testnet release does not launch Mainnet, and `tARMX` has no market value)
 

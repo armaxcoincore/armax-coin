@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [v1.0.14] - TBD
+## [v1.0.14] - 2026-12-12
 
 Rolling compatible with `v1.0.10`–`v1.0.13` on `ARMX-TESTNET-1`. No consensus rules, Genesis data, network IDs, or activation heights change; `core.MainnetLaunched` stays `false`. Details: [`docs/releases/v1.0.14.md`](docs/releases/v1.0.14.md).
 

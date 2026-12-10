@@ -59,7 +59,7 @@ Get-Content .\SHA256SUMS | Select-String "armax-v1.0.14-windows-amd64.zip"
 
 ## 5. Official Release Status
 
-- **Current Release (`v1.0.14`):** **Active Public Testnet Release** (first release published as **Latest**)
+- **Current Release (`v1.0.14` — 2026-12-12):** **Active Public Testnet Release** (first release published as **Latest**)
   - **Release Notes:** [`docs/releases/v1.0.14.md`](releases/v1.0.14.md)
   - **Status:** Chain read-lock and ban/whitelist deadlock fixes, tracked sync/push workers and bounded gossip, bounded `PUSH_BLOCKS` staging and fork sync batches, RPC credentials only over `https://` or loopback, pinned inbound TLS identities, RPC route table and per-instance state, undo pruning + `-store-compact` + default record compression, keystore format version 2, network-aware send confirmations, Stratum nonce/`ntime` fixes, difficulty as expected hashes, canonical binary decoding, and ArmaxHash vectors with a Python reference and portability CI
   - **Target Architectures:**
