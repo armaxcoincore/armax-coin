@@ -31,7 +31,7 @@ Please check the options that are relevant:
 
 ## Quality & Verification Checklist
 *(Skip Go build/race items for docs-only PRs; CI also runs full checks automatically)*
-- [ ] Code compiles cleanly on Go 1.27.4+ (`go build ./...`).
+- [ ] Code compiles cleanly on Go 1.27.5+ (`go build ./...`).
 - [ ] Relevant unit/integration tests pass locally (`go test -tags testhooks -race ./...`).
 - [ ] Added unit or integration test cases covering new code behavior (if applicable).
 - [ ] Code/docs follow existing conventions (`go fmt` / valid Markdown links) with clean commit messages (`Signed-off-by` DCO).
