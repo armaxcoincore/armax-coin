@@ -149,7 +149,7 @@ Get-Content .\SHA256SUMS | Select-String "armax-v1.0.14-windows-amd64.zip"
 
 [b]Prerequisites:[/b]
 [list]
-[*] [b]Go Compiler:[/b] Go 1.27.4 or higher (required for native [tt]crypto/mldsa[/tt] standard library package and security remediation)
+[*] [b]Go Compiler:[/b] Go 1.27.5 or higher (required for native [tt]crypto/mldsa[/tt] standard library package and security remediation)
 [*] [b]Git[/b]
 [/list]
 

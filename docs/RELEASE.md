@@ -4,7 +4,7 @@
 
 Armaxcoin implements post-quantum cryptography conforming to NIST FIPS 204 (ML-DSA-65). It utilizes the standard library package `crypto/mldsa`.
 
-- **Minimum Required Go Version:** **Go 1.27+** (build releases with **Go 1.27.4 or newer**: earlier 1.27.x toolchains are affected by `GO-2026-6809` and `GO-2026-6859`). `go.mod` declares `go 1.27.0` and `toolchain go1.27.4`.
+- **Minimum Required Go Version:** **Go 1.27+** (build releases with **Go 1.27.5 or newer**: earlier 1.27.x toolchains are affected by `GO-2026-6809`, `GO-2026-6859`, `GO-2026-7038`, `GO-2026-7049`, `GO-2026-7051`, or `GO-2026-7052`). `go.mod` declares `go 1.27.0` and `toolchain go1.27.5`.
 - **CGO Requirement:** `CGO_ENABLED=0` for pure Go deterministic cross-platform compilation of all 5 binaries (`armcoind`, `armminer`, `armsend`, `armwallet`, and `armgui`).
 - **Platform Architecture Support:**
   - `linux/amd64` (Standard x86_64 servers and desktops)
@@ -151,7 +151,7 @@ Get-Content .\SHA256SUMS | Select-String "armax-v1.0.14-windows-amd64.zip"
 This checklist defines the formal verification gates required before tagging, packaging, and publishing an official release of `armax-coin`:
 
 ### 6.1 Codebase & Toolchain Verification
-- [x] **Go Toolchain:** Verified building with Go 1.27.4+ (`go version`).
+- [x] **Go Toolchain:** Verified building with Go 1.27.5+ (`go version`).
 - [ ] **Deterministic Formatting:** `gofmt -l .` reports zero unformatted files *(4 whitespace-only constant/comment files deferred to `v1.0.14` to keep the release merge stack conflict-free)*.
 - [x] **Go Vet Analysis:** `go vet ./...` and `go vet -tags testhooks ./...` pass with 0 errors.
 - [x] **Static Analysis:** `staticcheck -tags testhooks ./...` passes repository-wide with 0 diagnostics.

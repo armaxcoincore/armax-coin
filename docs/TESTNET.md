@@ -50,7 +50,7 @@ The Armaxcoin Public Testnet (`ARMX-TESTNET-1`) operates under isolated network 
   - 2 GB RAM (4 GB recommended if running both node and miner)
   - 10 GB free disk space (SSD recommended)
 - **Toolchain (if building from source):**
-  - **Go 1.27.4 or higher** (required for `crypto/mldsa` and `GO-2026-6859` remediation)
+  - **Go 1.27.5 or higher** (required for `crypto/mldsa` and standard-library security fixes; `go.mod` pins `toolchain go1.27.5`)
   - Git
 
 ### Step 1: Clone and Build

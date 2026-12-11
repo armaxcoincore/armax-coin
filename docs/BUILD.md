@@ -6,7 +6,7 @@ This document describes the compilation process, toolchain requirements, cross-c
 
 ## 1. Prerequisites
 
-- **Go Toolchain:** Go `1.27` or higher is required; use **`1.27.4`** or newer (remediates `GO-2026-6809` and `GO-2026-6859`). `go.mod` pins `go 1.27.0` and `toolchain go1.27.4`.
+- **Go Toolchain:** Go `1.27` or higher is required; use **`1.27.5`** or newer (remediates `GO-2026-6809`, `GO-2026-6859`, `GO-2026-7038`, `GO-2026-7049`, `GO-2026-7051`, and `GO-2026-7052`). `go.mod` pins `go 1.27.0` and `toolchain go1.27.5`.
   - Reason: Armaxcoin relies on the Go standard library package `crypto/mldsa` (implementing NIST FIPS 204 Module-Lattice-Based Digital Signature Algorithm ML-DSA-65).
   - Check your compiler version:
     ```bash

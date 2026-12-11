@@ -21,7 +21,7 @@
 4. **Wallet, CLI, GUI & Miner (`wallet/`, `cli/`, `gui/`, `miner/` — PR `#52`–`#56`, `#75`):**
    - Keystore version 2 with authenticated metadata (earlier releases cannot open it), stricter keystore checks and passphrase policy in `armwallet`, network badge and ticker in every send confirmation, integer-only amount display, Stratum nonce partition and `ntime` fixes, more GUI redaction, and difficulty shown as expected hashes per block.
 5. **Core Correctness, Refactors & Verification (`core/`, `armaxhash/`, `internal/`, `.github/` — PR `#50`, `#57`, `#58`, `#61`, `#62`, `#69`–`#74`, `#77`–`#79`):**
-   - Cross-network chain replay, canonical-only binary decoding, experimental HTLC lock-time guardrails, an RPC route table, `internal/rpcauth` and `internal/powjob`, a private network profile, ArmaxHash known-answer vectors with an independent Python reference, portability CI on four platforms, and releases published as Latest from tags on `main`.
+   - Cross-network chain replay, canonical-only binary decoding, experimental HTLC lock-time guardrails, an RPC route table, `internal/rpcauth` and `internal/powjob`, a private network profile, ArmaxHash known-answer vectors with an independent Python reference, portability CI on four platforms, releases published as Latest from tags on `main`, and the Go `1.27.5` toolchain (fixes `GO-2026-7038`, `GO-2026-7049`, `GO-2026-7051`, and `GO-2026-7052`).
 
 **Upgrade notes:** the `-armaxhash-height` flag is removed; keystores written by `v1.0.14` need the recovery mnemonic to go back to `v1.0.13`; log lines show difficulty in a new format. See [§3 of the release notes](v1.0.14.md#3-upgrading-from-v1013-to-v1014).
 

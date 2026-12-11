@@ -51,6 +51,7 @@ Rolling compatible with `v1.0.10`–`v1.0.13` on `ARMX-TESTNET-1`. No consensus 
 - **RPC Server (`node/` — PR `#63`):** Chain reads under the read lock, loopback credentials during a lockout, a `16 KiB` header cap, at most eight resolved `/peers` addresses, and per-instance auth and mining state.
 - **Canonical Binary Decoding (`core/` — PR `#71`):** Decoders accept only canonical `TxBinaryV1` / `BlockBinaryV1` encodings.
 - **GUI Redaction (`gui/privacy_sanitizer.go` — PR `#55`):** More IP and path forms are redacted, and only default seeds are labelled "DNS Seed".
+- **Go Toolchain `go1.27.5` (`go.mod`):** Release binaries are built with Go `1.27.5`, which fixes the standard-library issues `GO-2026-7038` (`encoding/json`), `GO-2026-7049` and `GO-2026-7051` (`net/http`), and `GO-2026-7052` (`net/http/httputil`) reported by `govulncheck` against `go1.27.4`.
 
 ## [v1.0.13] - 2026-11-28
 

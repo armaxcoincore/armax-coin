@@ -1,7 +1,7 @@
 # Armaxcoin (`armax-coin`)
 
 **Canonical Repository:** [github.com/armaxcoincore/armax-coin](https://github.com/armaxcoincore/armax-coin)  
-**Current Release:** `v1.0.14` (Node Reliability & Fork Sync, P2P/TLS/RPC Hardening, Storage Size Reduction, Keystore v2 & Network-Aware Sends, Module-Boundary Refactors, ArmaxHash Vectors & Portability CI, Go `1.27.4`; Rolling Compatible with `v1.0.10`–`v1.0.13`)
+**Current Release:** `v1.0.14` (Node Reliability & Fork Sync, P2P/TLS/RPC Hardening, Storage Size Reduction, Keystore v2 & Network-Aware Sends, Module-Boundary Refactors, ArmaxHash Vectors & Portability CI, Go `1.27.5`; Rolling Compatible with `v1.0.10`–`v1.0.13`)
 **Go Module:** `github.com/armaxcoincore/armax-coin`
 
 Armaxcoin is an open-source, experimental Layer-1 Proof-of-Work (PoW) cryptocurrency engineered for post-quantum transaction security (NIST FIPS 204, ML-DSA-65), accessibility, and high performance across commodity personal computers and ARM-based devices (Armbian, Raspberry Pi 4/5, Orange Pi).
