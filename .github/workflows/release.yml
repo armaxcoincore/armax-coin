@@ -130,8 +130,8 @@ jobs:
 
       - name: Fuzz untrusted parsers
         run: |
-          go test ./core -run='^$' -fuzz=FuzzTransactionParser -fuzztime=20s
-          go test ./node -run='^$' -fuzz=FuzzP2PMessageParser -fuzztime=20s
+          go test -tags testhooks ./core -run='^$' -fuzz=FuzzTransactionParser -fuzztime=20s
+          go test -tags testhooks ./node -run='^$' -fuzz=FuzzP2PMessageParser -fuzztime=20s
 
   build:
     name: Build Multi-Architecture Binaries
