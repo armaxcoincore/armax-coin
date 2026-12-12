@@ -1,19 +1,20 @@
 [center]
 [size=24pt][b]ARMAXCOIN TESTNET (tARMX)[/b][/size]
 [size=14pt][b]Proof-of-Work Layer-1 Blockchain with Post-Quantum Signatures (NIST FIPS 204, ML-DSA-65)[/b][/size]
-[size=12pt][b]Experimental Public Open Testnet Release Announcement (v1.0.13)[/b][/size]
+[size=12pt][b]Experimental Public Open Testnet Release Announcement (v1.0.14)[/b][/size]
 [/center]
 
 [hr]
 
-[b]Release Highlights & Active Consensus Milestones (v1.0.13 / v1.0.12 / v1.0.11 / v1.0.10 / v1.0.9):[/b]
+[b]Release Highlights & Active Consensus Milestones (v1.0.14 / v1.0.13 / v1.0.12 / v1.0.11 / v1.0.10 / v1.0.9):[/b]
 [list]
+[*] [b]v1.0.14 Node Reliability, P2P/TLS/RPC Hardening, Storage Size Reduction & Keystore v2:[/b] Fixes two node deadlocks (chain read-lock re-entry, ban/whitelist locks), makes shutdown wait for every sync and push worker, bounds [tt]PUSH_BLOCKS[/tt] staging and lets fork sync batches grow until they outweigh the local chain, sends RPC credentials only over [tt]https://[/tt] or loopback, checks inbound TLS identities against pins, prunes old undo records with an offline [tt]-store-compact[/tt] command and compression on by default, introduces keystore format version 2 with authenticated metadata, shows the network badge in every send confirmation, displays difficulty as expected hashes per block, and pins ArmaxHash with known-answer vectors checked by an independent Python reference on four platforms. First release published on GitHub as [b]Latest[/b]; this does not launch Mainnet.
 [*] [b]v1.0.13 P2P DoS & Slot Isolation, Consensus/Storage Integrity & Security Hardening:[/b] Enforces separate [tt]38[/tt] inbound / [tt]12[/tt] outbound P2P slot limits with non-seed LRU eviction, [tt]8 MiB[/tt] packet / [tt]32 MiB[/tt] large-frame lease budgets, strict per-[tt]SeedHost[/tt] TLS pin matching, fail-closed [tt]p2ptls.pem[/tt] & TLS 1.3 SPKI validation, unified 3-tier clock-skew parity, full pre-snapshot block & per-account snapshot verification, ML-DSA-65 key/seed zeroization, atomic [tt]0600[/tt] wallet/GUI/miner hardening, and reproducible build flags—while preserving [b]100% rolling compatibility[/b] with [tt]v1.0.10[/tt]–[tt]v1.0.12[/tt] on [tt]ARMX-TESTNET-1[/tt].
 [*] [b]v1.0.12 Desktop Wallet GUI v2 ("Waiting for Sync"), Sync Gate, Multi-Thread CPU Optimization & Go 1.27.4:[/b] Delivers a standalone pure-Go Windows WebView2 window ([tt]armgui.exe[/tt]) with [b]Minimize-to-System-Tray[/b], Dark & Light [tt]armax_explorer[/tt] themes, 1-click embedded daemon auto-start, Multi-Wallet switcher, local [tt]bbolt[/tt] paged transaction cache, ML-DSA-65 fee estimator, [b]CPU Miner[/b] tab with [b]"Waiting for Sync"[/b] anti-ban protection, WSL [tt]~/.config/ArmaxCoin[/tt] fallback + browser interop, an [b]HTTP 503[/b] node pre-sync gate preventing unsynced public-node IP bans, deterministic [tt]POST /mine/stop[/tt] cancellation, integrated multi-thread CPU optimization ([tt]armaxhash.V2JobHasher[/tt] inline prefix cache, 64-byte padded worker slots, physical-core default), encrypted Stratum TLS ([tt]stratum+ssl://[/tt]), additive Node RPC telemetry, and Go [tt]1.27.4[/tt] security updates ([tt]GO-2026-6859[/tt]).
 [*] [b]Block 20,000 Unified Activation (v1.0.11+ — Active):[/b] Enforces the C6 10-minute future block timestamp limit ([tt]FutureTimestampLimitActivationHeight = 20000[/tt] with adaptive 5s inherited-tip / 30s local-clock miner margins) and canonical binary block/transaction size accounting ([tt]BlockBinarySizeActivationHeight = 20000[/tt] on Testnet, [tt]0[/tt] on Mainnet), expanding 2 MB block capacity from 185 to [b]375 regular ML-DSA-65 user transactions[/b] (+1 coinbase = 376 total).
 [*] [b]Block 13,335 Activation (v1.0.10 — Armax-ASERT-AW DAA, Active):[/b] Activates the canonical pure integer [tt]aserti3-2d[/tt] difficulty adjustment algorithm ([tt]ASERTActivationHeight = 13335[/tt]), anchored to Block #13,334 with Anti-Poisoning fallback (DA-03), 4-hour surge cap ([tt]14400s[/tt]), TEDR Boost ([tt]7200s[/tt]), and bounded drift cache pruning ([tt]10,000 -> 2,048[/tt]).
 [*] [b]Block 13,293 Activation (v1.0.9 — Anti-Stall TEDR, Active):[/b] Activates Testnet Anti-Stall Emergency Difficulty Adjustment ([tt]AntiStallActivationHeight = 13293[/tt]) under Model 3 Synthetic Target Normalization.
-[*] [b]Operator & User Action:[/b] Full nodes, miners, and wallet users can upgrade cleanly from [b]v1.0.10–v1.0.12[/b] to [b]v1.0.13[/b] while keeping system clocks NTP-synchronized ([tt]timedatectl set-ntp true[/tt] / [tt]w32tm /resync[/tt]).
+[*] [b]Operator & User Action:[/b] Full nodes, miners, and wallet users can upgrade cleanly from [b]v1.0.10–v1.0.13[/b] to [b]v1.0.14[/b] while keeping system clocks NTP-synchronized ([tt]timedatectl set-ntp true[/tt] / [tt]w32tm /resync[/tt]). Keystores written by v1.0.14 cannot be opened by older releases, so keep your recovery mnemonic before any rollback; the [tt]-armaxhash-height[/tt] flag has been removed.
 [/list]
 
 [b]Official Links:[/b]
@@ -23,7 +24,8 @@
 [*] [b]Testnet Mining Pool:[/b] [url=https://pool.armax-coin.cloud]https://pool.armax-coin.cloud[/url]
 [*] [b]Source Code Repository:[/b] [url=https://github.com/armaxcoincore/armax-coin]https://github.com/armaxcoincore/armax-coin[/url]
 [*] [b]Releases & Assets:[/b] [url=https://github.com/armaxcoincore/armax-coin/releases]https://github.com/armaxcoincore/armax-coin/releases[/url]
-[*] [b]Git Tag Reference:[/b] [url=https://github.com/armaxcoincore/armax-coin/tree/v1.0.13]refs/tags/v1.0.13[/url]
+[*] [b]Git Tag Reference:[/b] [url=https://github.com/armaxcoincore/armax-coin/tree/v1.0.14]refs/tags/v1.0.14[/url]
+[*] [b]v1.0.14 Release Notes:[/b] [url=https://github.com/armaxcoincore/armax-coin/blob/main/docs/releases/v1.0.14.md]docs/releases/v1.0.14.md[/url]
 [*] [b]v1.0.13 Release Notes:[/b] [url=https://github.com/armaxcoincore/armax-coin/blob/main/docs/releases/v1.0.13.md]docs/releases/v1.0.13.md[/url]
 [*] [b]v1.0.12 Release Notes:[/b] [url=https://github.com/armaxcoincore/armax-coin/blob/main/docs/releases/v1.0.12.md]docs/releases/v1.0.12.md[/url]
 [*] [b]v1.0.11 Release Notes:[/b] [url=https://github.com/armaxcoincore/armax-coin/blob/main/docs/releases/v1.0.11.md]docs/releases/v1.0.11.md[/url]
@@ -134,10 +136,10 @@ sha256sum --check --ignore-missing SHA256SUMS
 [*] [b]Verification Commands (Windows PowerShell):[/b]
 [code]
 # Compute SHA-256 hash of archive
-Get-FileHash -Algorithm SHA256 .\armax-v1.0.13-windows-amd64.zip
+Get-FileHash -Algorithm SHA256 .\armax-v1.0.14-windows-amd64.zip
 
 # Match against published SHA256SUMS manifest
-Get-Content .\SHA256SUMS | Select-String "armax-v1.0.13-windows-amd64.zip"
+Get-Content .\SHA256SUMS | Select-String "armax-v1.0.14-windows-amd64.zip"
 [/code]
 [/list]
 
@@ -147,7 +149,7 @@ Get-Content .\SHA256SUMS | Select-String "armax-v1.0.13-windows-amd64.zip"
 
 [b]Prerequisites:[/b]
 [list]
-[*] [b]Go Compiler:[/b] Go 1.27.4 or higher (required for native [tt]crypto/mldsa[/tt] standard library package and security remediation)
+[*] [b]Go Compiler:[/b] Go 1.27.5 or higher (required for native [tt]crypto/mldsa[/tt] standard library package and security remediation)
 [*] [b]Git[/b]
 [/list]
 

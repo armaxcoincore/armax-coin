@@ -6,7 +6,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "v1.0.13",
+    [string]$Version = "v1.0.14",
     [string]$OutputDir = "release_assets"
 )
 

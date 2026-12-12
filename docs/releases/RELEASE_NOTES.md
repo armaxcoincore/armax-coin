@@ -1,5 +1,32 @@
 # Armaxcoin Release Notes
 
+## Armaxcoin v1.0.14
+
+**Target Release:** Armaxcoin v1.0.14 — Node Reliability (Deadlocks, Workers & Fork Sync), P2P/TLS/RPC Hardening, Storage Size Reduction, Keystore v2 & Network-Aware Sends, Module-Boundary Refactors, and ArmaxHash Vectors & Portability CI
+
+**Release Date:** 2026-12-12
+
+**Status:** Active Testnet Release, published on GitHub as **Latest** (100% rolling P2P & consensus backward compatible with `v1.0.10`–`v1.0.13` on `ARMX-TESTNET-1`; zero hard forks; `MainnetLaunched = false` — a Latest Testnet release does not launch Mainnet, and `tARMX` has no market value)
+
+**Detailed Technical Specification:** [docs/releases/v1.0.14.md](v1.0.14.md)
+
+### Highlights
+
+1. **Node Reliability (`core/`, `node/` — PR `#48`, `#49`, `#66`, `#67`, `#68`):**
+   - Fixed two deadlocks (chain read-lock re-entry during orphan and fork-point lookups; ban/whitelist locks at startup), guarded the store handle against use after `Close`, locked balance and nonce queries against block commits, made shutdown wait for every sync and push worker, bounded gossip fan-out, and let fork sync batches grow until they outweigh the local chain.
+2. **P2P, TLS & RPC Hardening (`node/`, `internal/rpcauth/`, `scripts/` — PR `#51`, `#59`, `#60`, `#63`–`#66`):**
+   - RPC credentials only over `https://` or loopback; rejected-block caching and orphan admission bound to header and witness; pinned inbound TLS identities (client certificates required on Mainnet); bounded `PUSH_BLOCKS` staging; RPC reads under the chain lock with a `16 KiB` header cap and per-instance state; measured TLS handshake sizes and a TLS identity step in `check-seed.sh`.
+3. **Storage Size Reduction (`core/`, `main.go` — PR `#76`):**
+   - Undo records outside the retention window are pruned, append-only buckets fill their pages, `-store-compact` reclaims free pages offline, and record compression is on by default (readable by every version since `v1.0.7`).
+4. **Wallet, CLI, GUI & Miner (`wallet/`, `cli/`, `gui/`, `miner/` — PR `#52`–`#56`, `#75`):**
+   - Keystore version 2 with authenticated metadata (earlier releases cannot open it), stricter keystore checks and passphrase policy in `armwallet`, network badge and ticker in every send confirmation, integer-only amount display, Stratum nonce partition and `ntime` fixes, more GUI redaction, and difficulty shown as expected hashes per block.
+5. **Core Correctness, Refactors & Verification (`core/`, `armaxhash/`, `internal/`, `.github/` — PR `#50`, `#57`, `#58`, `#61`, `#62`, `#69`–`#74`, `#77`–`#79`):**
+   - Cross-network chain replay, canonical-only binary decoding, experimental HTLC lock-time guardrails, an RPC route table, `internal/rpcauth` and `internal/powjob`, a private network profile, ArmaxHash known-answer vectors with an independent Python reference, portability CI on four platforms, releases published as Latest from tags on `main`, and the Go `1.27.5` toolchain (fixes `GO-2026-7038`, `GO-2026-7049`, `GO-2026-7051`, and `GO-2026-7052`).
+
+**Upgrade notes:** the `-armaxhash-height` flag is removed; keystores written by `v1.0.14` need the recovery mnemonic to go back to `v1.0.13`; log lines show difficulty in a new format. See [§3 of the release notes](v1.0.14.md#3-upgrading-from-v1013-to-v1014).
+
+---
+
 ## Armaxcoin v1.0.13
 
 **Target Release:** Armaxcoin v1.0.13 — P2P DoS & Slot Isolation Hardening, Consensus/Storage Integrity, Wallet/Miner/GUI Security & Peer Privacy, `github.com/armaxcoincore/armax-coin` Migration, and Mainnet-Gated Multisig Custody, Treasury Split & Per-Network Addresses

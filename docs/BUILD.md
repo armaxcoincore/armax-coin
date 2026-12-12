@@ -6,7 +6,7 @@ This document describes the compilation process, toolchain requirements, cross-c
 
 ## 1. Prerequisites
 
-- **Go Toolchain:** Go `1.27` or higher is required; use **`1.27.4`** or newer (remediates `GO-2026-6809` and `GO-2026-6859`). `go.mod` pins `go 1.27.0` and `toolchain go1.27.4`.
+- **Go Toolchain:** Go `1.27` or higher is required; use **`1.27.5`** or newer (remediates `GO-2026-6809`, `GO-2026-6859`, `GO-2026-7038`, `GO-2026-7049`, `GO-2026-7051`, and `GO-2026-7052`). `go.mod` pins `go 1.27.0` and `toolchain go1.27.5`.
   - Reason: Armaxcoin relies on the Go standard library package `crypto/mldsa` (implementing NIST FIPS 204 Module-Lattice-Based Digital Signature Algorithm ML-DSA-65).
   - Check your compiler version:
     ```bash
@@ -47,7 +47,7 @@ go build -trimpath -o armwallet ./cli/armwallet
 # 5. Desktop GUI Wallet v2 & Node Explorer (armgui — pure Go CGO_ENABLED=0)
 # Uses embedded Microsoft Edge WebView2 + Shell_NotifyIconW system tray on Windows,
 # and local web server with browser interop + POSIX 0600 fallback on Linux/WSL/macOS.
-# MUST compile package directory './gui' to embed rsrc_windows_amd64.syso (manifest version 1.0.13.0 & icon).
+# MUST compile package directory './gui' to embed rsrc_windows_amd64.syso (manifest version 1.0.14.0 & icon).
 CGO_ENABLED=0 go build -trimpath -ldflags="-H=windowsgui" -o armgui.exe ./gui
 ```
 
@@ -88,7 +88,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buil
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/windows-amd64/armminer.exe ./miner
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/windows-amd64/armsend.exe ./cli/armsend
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/windows-amd64/armwallet.exe ./cli/armwallet
-# Package path './gui' links rsrc_windows_amd64.syso (manifest version 1.0.13.0 & icon) and dynamically loads WebView2Loader.dll at runtime
+# Package path './gui' links rsrc_windows_amd64.syso (manifest version 1.0.14.0 & icon) and dynamically loads WebView2Loader.dll at runtime
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid= -H windowsgui" -o dist/windows-amd64/armgui.exe ./gui
 cp gui/armgui.exe.manifest dist/windows-amd64/
 ```
