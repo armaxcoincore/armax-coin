@@ -4269,10 +4269,10 @@ func (p *PeerServer) startPeerDiscoveryGossip(cycle *serverCycle) {
 					default:
 					}
 
-					var peerList []string
-					b, _ := json.Marshal(resp.Payload)
-					if json.Unmarshal(b, &peerList) == nil {
-						p.ingestPeerAddresses(peerList, "", cycle.quitChan)
+					if b, perr := resp.PayloadBytes(); perr == nil {
+						if peerList, derr := decodeJSONArrayPrefix[string](b, maxInboundPeersPerMessage); derr == nil {
+							p.ingestPeerAddresses(peerList, "", cycle.quitChan)
+						}
 					}
 				}
 
@@ -4297,10 +4297,10 @@ func (p *PeerServer) startPeerDiscoveryGossip(cycle *serverCycle) {
 					default:
 					}
 
-					var discovered []DHTNodeInfo
-					b, _ := json.Marshal(dhtResp.Payload)
-					if json.Unmarshal(b, &discovered) == nil {
-						p.ingestDHTNodes(discovered, cycle.quitChan)
+					if b, perr := dhtResp.PayloadBytes(); perr == nil {
+						if discovered, derr := decodeJSONArrayPrefix[DHTNodeInfo](b, KademliaK); derr == nil {
+							p.ingestDHTNodes(discovered, cycle.quitChan)
+						}
 					}
 				}
 			}(peer, done)
@@ -5078,15 +5078,26 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 
 	switch msg.Type {
 	case "NEW_BLOCK":
-		var block core.Block
-		if len(msg.Payload) == 0 || json.Unmarshal(msg.Payload, &block) != nil {
+		if len(msg.Payload) == 0 {
+			return true
+		}
+		block, err := decodeBoundedBlock(msg.Payload)
+		if err != nil {
 			return true
 		}
 		p.ProcessIncomingBlock(block, sess.remoteIP, sess.remoteAddr)
 
 	case "PUSH_BLOCKS":
-		var pr BlockRangeResponse
-		if len(msg.Payload) == 0 || json.Unmarshal(msg.Payload, &pr) != nil {
+		if len(msg.Payload) == 0 {
+			return true
+		}
+		pr, err := decodeBlockRangeResponse(msg.Payload)
+		if err != nil {
+			if errors.Is(err, errJSONArrayTooLong) {
+				// Same penalty handlePushedBlocks applies to an oversized push.
+				p.AddBanScore(sess.remoteIP, 20)
+				return !p.IsBanned(sess.remoteIP)
+			}
 			return true
 		}
 		msg.Payload = nil
@@ -5147,6 +5158,9 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 
 	case "GET_BLOCK_RANGE":
 		var req BlockRangeRequest
+		if checkJSONArrayLimits(msg.Payload, maxRangeAcceptEncodings) != nil {
+			return true
+		}
 		if err := json.Unmarshal(msg.Payload, &req); err == nil && req.FromIndex >= 0 && req.ToIndex >= req.FromIndex {
 			if req.ToIndex-req.FromIndex >= SyncChunkSize {
 				req.ToIndex = req.FromIndex + SyncChunkSize - 1
@@ -5194,13 +5208,8 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 		}
 
 	case "GET_FORKPOINT":
-		var req ForkpointRequest
-		if err := json.Unmarshal(msg.Payload, &req); err == nil && len(req.Locators) > 0 {
-			// Bound max evaluated locators to 64 [T6]
-			if len(req.Locators) > 64 {
-				req.Locators = req.Locators[:64]
-			}
-
+		// Only the first maxForkpointLocators locators are decoded [T6].
+		if req, err := decodeForkpointRequest(msg.Payload); err == nil && len(req.Locators) > 0 {
 			p.Blockchain.Lock.RLock()
 			ancestorHeight := -1
 			var ancestorHash string
@@ -5275,12 +5284,11 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 		}
 
 	case "MEMPOOL_RESPONSE":
-		var txList []core.Transaction
-		if len(msg.Payload) > 0 && json.Unmarshal(msg.Payload, &txList) == nil {
-			// Bound max incoming txs per MEMPOOL_RESPONSE to 100 [T5]
-			if len(txList) > 100 {
-				txList = txList[:100]
-			}
+		if len(msg.Payload) == 0 {
+			return true
+		}
+		// Only the first maxMempoolResponseTxs entries are decoded [T5].
+		if txList, err := decodeJSONArrayPrefix[core.Transaction](msg.Payload, maxMempoolResponseTxs); err == nil {
 			for _, tx := range txList {
 				p.ProcessIncomingTx(tx, sess.remoteIP)
 			}
@@ -5323,8 +5331,7 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 		if sess.p2pTOFU && sess.pendingFingerprint == "" {
 			return true
 		}
-		var peerList []string
-		if json.Unmarshal(msg.Payload, &peerList) == nil {
+		if peerList, err := decodeJSONArrayPrefix[string](msg.Payload, maxInboundPeersPerMessage); err == nil {
 			p.ingestPeerAddresses(peerList, sess.remoteIP, sess.quitCh)
 		}
 
@@ -5363,8 +5370,7 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 		if sess.p2pTOFU && sess.pendingFingerprint == "" {
 			return true
 		}
-		var discovered []DHTNodeInfo
-		if err := json.Unmarshal(msg.Payload, &discovered); err == nil {
+		if discovered, err := decodeJSONArrayPrefix[DHTNodeInfo](msg.Payload, KademliaK); err == nil {
 			p.ingestDHTNodes(discovered, sess.quitCh)
 		}
 	}
@@ -6892,9 +6898,11 @@ func (p *PeerServer) SyncMempool() {
 			}()
 			resp, err := p.QueryPeer(peer, Message{NetworkID: p.GetNetworkID(), Type: "GET_MEMPOOL"}, 3*time.Second)
 			if err == nil && resp != nil && resp.Type == "MEMPOOL_RESPONSE" {
-				var txList []core.Transaction
-				b, marshalErr := json.Marshal(resp.Payload)
-				if marshalErr == nil && json.Unmarshal(b, &txList) == nil {
+				b, payloadErr := resp.PayloadBytes()
+				if payloadErr != nil {
+					return
+				}
+				if txList, err := decodeJSONArrayPrefix[core.Transaction](b, maxMempoolResponseTxs); err == nil {
 					for _, tx := range txList {
 						p.ProcessIncomingTx(tx, peer)
 					}
@@ -7662,7 +7670,8 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 					fetchFailed = true
 					break
 				}
-				if err := json.Unmarshal(chunkBytes, &br); err != nil {
+				br, err = decodeBlockRangeResponse(chunkBytes)
+				if err != nil {
 					core.LogWarn(
 						core.LogCategorySync,
 						"Failed to unmarshal block range response into struct peer=%s from=%d to=%d err=%v",
@@ -7671,8 +7680,13 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 					fetchFailed = true
 					break
 				}
-				if err := br.expandBlocks(); err != nil {
+				if err := p.expandSyncBlockRange(&br); err != nil {
 					core.LogWarn(core.LogCategorySync, "Bad compressed block range peer=%s from=%d to=%d err=%v", syncPeer, from, to, err)
+					fetchFailed = true
+					break
+				}
+				if len(br.Blocks) > SyncChunkSize {
+					core.LogWarn(core.LogCategorySync, "Oversized block range peer=%s from=%d to=%d blocks=%d", syncPeer, from, to, len(br.Blocks))
 					fetchFailed = true
 					break
 				}

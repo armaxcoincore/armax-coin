@@ -5,9 +5,11 @@ import (
 	"compress/flate"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
 )
@@ -69,6 +71,31 @@ func compressBlocks(blocks []core.Block) string {
 	return z
 }
 
+// syncInflateWait bounds how long a sync fetch waits for an inflate slot and lease.
+const syncInflateWait = 15 * time.Second
+
+// expandSyncBlockRange inflates a compressed sync response under the same
+// process-wide decompression slot and large-payload lease that PUSH_BLOCKS uses, so
+// concurrent sync fetches cannot inflate past the shared memory ceiling.
+func (p *PeerServer) expandSyncBlockRange(r *BlockRangeResponse) error {
+	if r.Z == "" && r.Enc == "" {
+		return nil
+	}
+	deadline := time.Now().Add(syncInflateWait)
+	quitCh := p.activeCycleQuitChan()
+	decompRel, ok := p.acquirePushDecompressSlot(deadline, quitCh)
+	if !ok {
+		return errors.New("no free block range decompression slot")
+	}
+	defer decompRel()
+	inflateRel, ok := p.acquireLargePayloadLease(MaxIncomingPacketSize, deadline, quitCh)
+	if !ok {
+		return errors.New("large payload budget exhausted")
+	}
+	defer inflateRel()
+	return r.expandBlocks()
+}
+
 // expandBlocks fills r.Blocks from a compressed response; plain responses are left untouched.
 func (r *BlockRangeResponse) expandBlocks() error {
 	if r.Z == "" && r.Enc == "" {
@@ -90,8 +117,8 @@ func (r *BlockRangeResponse) expandBlocks() error {
 	if len(plain) > maxInflatedRangeBytes {
 		return fmt.Errorf("compressed block range exceeds %d bytes inflated", maxInflatedRangeBytes)
 	}
-	var blocks []core.Block
-	if err := json.Unmarshal(plain, &blocks); err != nil {
+	blocks, err := decodeBoundedBlocks(plain)
+	if err != nil {
 		return fmt.Errorf("decode compressed block range: %w", err)
 	}
 	r.Blocks, r.Enc, r.Z = blocks, "", ""
