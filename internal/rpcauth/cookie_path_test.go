@@ -3,6 +3,7 @@ package rpcauth
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -37,5 +38,30 @@ func TestCookiePath_NetworkScopedUnderDataDir(t *testing.T) {
 	t.Setenv("ARMX_DATA_DIR", "")
 	if got, want := CookiePath("testnet"), filepath.Join("testnet", "armax.cookie"); got != want {
 		t.Errorf("CookiePath without ARMX_DATA_DIR = %q, want %q", got, want)
+	}
+}
+
+func TestCookiePathReadOnly_DoesNotCreateDirAndHandlesCase(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "nested")
+	t.Setenv("ARMX_DATA_DIR", dataDir)
+
+	got := CookiePathReadOnly("testnet")
+	want := filepath.Join(dataDir, "testnet", "armax.cookie")
+	if got != want {
+		t.Fatalf("CookiePathReadOnly = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("CookiePathReadOnly must not create missing directory, stat err = %v", err)
+	}
+
+	if runtime.GOOS == "windows" {
+		upperDir := filepath.Join(base, "TESTNET")
+		t.Setenv("ARMX_DATA_DIR", upperDir)
+		gotUpper := CookiePathReadOnly("testnet")
+		wantUpper := filepath.Join(upperDir, "armax.cookie")
+		if gotUpper != wantUpper {
+			t.Fatalf("CookiePathReadOnly(windows %q) = %q, want %q", upperDir, gotUpper, wantUpper)
+		}
 	}
 }

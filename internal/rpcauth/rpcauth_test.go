@@ -114,6 +114,15 @@ func TestCheckTransport_ErrorDoesNotEchoUserinfo(t *testing.T) {
 	}
 }
 
+func TestSanitizeURL(t *testing.T) {
+	if got, want := SanitizeURL("https://rpcuser:topsecret@127.0.0.1:19333"), "https://127.0.0.1:19333"; got != want {
+		t.Fatalf("SanitizeURL with userinfo = %q, want %q", got, want)
+	}
+	if got, want := SanitizeURL("http://127.0.0.1:19333"), "http://127.0.0.1:19333"; got != want {
+		t.Fatalf("SanitizeURL plain = %q, want %q", got, want)
+	}
+}
+
 func containsSecret(s, secret string) bool {
 	for i := 0; i+len(secret) <= len(s); i++ {
 		if s[i:i+len(secret)] == secret {
