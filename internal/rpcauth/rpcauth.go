@@ -13,15 +13,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
-// CookiePath returns the network-scoped armax.cookie path shared by the daemon and local clients:
-// <ARMX_DATA_DIR>/<network>/armax.cookie (or <network>/armax.cookie relative to the working
-// directory when ARMX_DATA_DIR is unset). A data directory already named after the network is used
-// as is. An empty netName means "mainnet". The directory is created with 0700 so the daemon can
-// write the cookie there.
-func CookiePath(netName string) string {
+func cookiePathForNetwork(netName string) string {
 	subDir := netName
 	if subDir == "" {
 		subDir = "mainnet"
@@ -29,12 +25,33 @@ func CookiePath(netName string) string {
 	targetDir := subDir
 	if envDir := os.Getenv("ARMX_DATA_DIR"); envDir != "" {
 		targetDir = envDir
-		if filepath.Base(envDir) != subDir {
+		base := filepath.Base(envDir)
+		sameNetworkDir := base == subDir
+		if runtime.GOOS == "windows" {
+			sameNetworkDir = strings.EqualFold(base, subDir)
+		}
+		if !sameNetworkDir {
 			targetDir = filepath.Join(envDir, subDir)
 		}
 	}
-	_ = os.MkdirAll(targetDir, 0700)
 	return filepath.Join(targetDir, "armax.cookie")
+}
+
+// CookiePathReadOnly returns the network-scoped armax.cookie path without creating missing
+// directories, so read-only clients do not leave empty directories on disk.
+func CookiePathReadOnly(netName string) string {
+	return cookiePathForNetwork(netName)
+}
+
+// CookiePath returns the network-scoped armax.cookie path shared by the daemon and local clients:
+// <ARMX_DATA_DIR>/<network>/armax.cookie (or <network>/armax.cookie relative to the working
+// directory when ARMX_DATA_DIR is unset). A data directory already named after the network is used
+// as is. An empty netName means "mainnet". The directory is created with 0700 so the daemon can
+// write the cookie there.
+func CookiePath(netName string) string {
+	p := CookiePathReadOnly(netName)
+	_ = os.MkdirAll(filepath.Dir(p), 0700)
+	return p
 }
 
 // MineKeyHeader is the HTTP header that carries the mining secret.
@@ -105,6 +122,12 @@ func SetMineKey(req *http.Request, key string) error {
 	}
 	req.Header.Set(MineKeyHeader, key)
 	return nil
+}
+
+// SanitizeURL drops any userinfo from a URL before it is logged or echoed in an error, so
+// embedded RPC passwords are never printed.
+func SanitizeURL(raw string) string {
+	return sanitize(raw)
 }
 
 // sanitize drops any userinfo from a URL before it is echoed in an error, so a password typed

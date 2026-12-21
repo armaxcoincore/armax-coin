@@ -30,6 +30,7 @@ import (
 
 	"github.com/armaxcoincore/armax-coin/armaxhash"
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/core/pqsig"
 	"github.com/armaxcoincore/armax-coin/internal/powjob"
 	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/wallet"
@@ -43,10 +44,6 @@ type MineResponse struct {
 	Status  string      `json:"status"`
 	Message string      `json:"message"`
 	Block   interface{} `json:"block"`
-}
-
-type LocalKeystore struct {
-	Address string `json:"address"`
 }
 
 type BlockTemplate struct {
@@ -210,9 +207,9 @@ func main() {
 	p2pPortNewPtr := flag.String("p2pport", "", "P2P port (overrides default)")
 	dataDirPtr := flag.String("datadir", "", "Custom data directory")
 	delayPtr := flag.Int("delay", 2000, "Delay between mining rounds in milliseconds")
-	keyPtr := flag.String("key", os.Getenv("ARMX_MINE_KEY"), "Mining secret key (X-Mine-Key header for remote node authorization)")
-	userPtr := flag.String("user", os.Getenv("ARMX_RPC_USER"), "RPC Basic Auth Username")
-	passPtr := flag.String("pass", os.Getenv("ARMX_RPC_PASSWORD"), "RPC Basic Auth Password")
+	keyPtr := flag.String("key", "", "Mining secret key (X-Mine-Key header for remote node authorization)")
+	userPtr := flag.String("user", "", "RPC Basic Auth Username (or Stratum worker address when -pool is used)")
+	passPtr := flag.String("pass", "", "RPC Basic Auth Password (or Stratum worker password when -pool is used)")
 	rpcUserPtr := flag.String("rpcuser", "", "RPC Basic Auth Username (alias for -user)")
 	rpcPasswordPtr := flag.String("rpcpassword", "", "RPC Basic Auth Password (alias for -pass)")
 	getMiningInfoPtr := flag.Bool("getmininginfo", false, "Display mining info, height, difficulty, hashrate from daemon and exit")
@@ -225,13 +222,6 @@ func main() {
 	infoPtr := flag.Bool("info", false, "Display active network profile configuration and exit [L3-8]")
 	versionPtr := flag.Bool("version", false, "Display software release version and exit [L4-4]")
 	flag.Parse()
-
-	if *rpcUserPtr != "" {
-		*userPtr = *rpcUserPtr
-	}
-	if *rpcPasswordPtr != "" {
-		*passPtr = *rpcPasswordPtr
-	}
 
 	if *versionPtr {
 		fmt.Printf("armminer v%s\n", core.Version)
@@ -246,18 +236,38 @@ func main() {
 	effRPCPort := *rpcPortPtr
 	effP2PPort := *p2pPortNewPtr
 
-	// Check deprecated flags with explicit warnings [L4-8]
+	var explicitKey, explicitUser, explicitPass, explicitRPCUser, explicitRPCPass bool
+	// Check deprecated flags and CLI secret flags with explicit warnings [L4-8]
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "port" {
+		switch f.Name {
+		case "port":
 			fmt.Println("[!] Warning: -port is deprecated, please use -rpcport instead")
 			if effRPCPort == "" {
 				effRPCPort = *portPtr
 			}
-		}
-		if f.Name == "p2p" {
+		case "p2p":
 			fmt.Println("[!] Warning: -p2p is deprecated, please use -p2pport instead")
 			if effP2PPort == "" {
 				effP2PPort = *p2pPortPtr
+			}
+		case "key":
+			explicitKey = true
+			if *keyPtr != "" {
+				fmt.Fprintln(os.Stderr, "[!] Warning: passing -key via CLI flag exposes secrets in process lists; prefer ARMX_MINE_KEY env var.")
+			}
+		case "user":
+			explicitUser = true
+		case "pass":
+			explicitPass = true
+			if *passPtr != "" {
+				fmt.Fprintln(os.Stderr, "[!] Warning: passing -pass via CLI flag exposes secrets in process lists; prefer ARMX_RPC_PASSWORD env var for RPC.")
+			}
+		case "rpcuser":
+			explicitRPCUser = true
+		case "rpcpassword":
+			explicitRPCPass = true
+			if *rpcPasswordPtr != "" {
+				fmt.Fprintln(os.Stderr, "[!] Warning: passing -rpcpassword via CLI flag exposes secrets in process lists; prefer ARMX_RPC_PASSWORD env var.")
 			}
 		}
 	})
@@ -350,9 +360,22 @@ func main() {
 		}
 	}
 
+	creds := resolveMinerCredentials(
+		isStratumMode,
+		*keyPtr, explicitKey,
+		*userPtr, explicitUser,
+		*passPtr, explicitPass,
+		*rpcUserPtr, explicitRPCUser,
+		*rpcPasswordPtr, explicitRPCPass,
+		cookieCandidatesForNetwork(core.GetActiveNetwork().Name),
+	)
+	if creds.cookiePath != "" {
+		fmt.Printf("[+] Loaded RPC authentication from %s\n", creds.cookiePath)
+	}
+
 	rawMinerInput := strings.TrimSpace(*minerAddrPtr)
-	if rawMinerInput == "" && isStratumMode && *userPtr != "" {
-		rawMinerInput = strings.TrimSpace(*userPtr)
+	if rawMinerInput == "" && isStratumMode && creds.stratumUser != "" {
+		rawMinerInput = strings.TrimSpace(creds.stratumUser)
 	}
 	minerAddress, parsedWorker := splitMinerWorker(rawMinerInput)
 	workerName := strings.TrimSpace(*workerPtr)
@@ -367,43 +390,11 @@ func main() {
 	// If miner address is not specified, attempt to read from isolated network wallet.json
 	if minerAddress == "" {
 		walletPath := wallet.GetDefaultWalletPathForNetwork(netChoice)
-		if fileData, err := os.ReadFile(walletPath); err == nil {
-			var ks LocalKeystore
-			if err := json.Unmarshal(fileData, &ks); err == nil && ks.Address != "" {
-				minerAddress = ks.Address
-				fmt.Printf("[+] Loaded miner address from %s: %s\n", walletPath, minerAddress)
-			}
-		}
-	}
-
-	// Auto-detect RPC cookie if no explicit user/pass/key provided
-	cookieAutoLoaded := false
-	if *keyPtr == "" && (*userPtr == "" || *passPtr == "") {
-		cookieCandidates := []string{
-			rpcauth.CookiePath(core.GetActiveNetwork().Name),
-			"armax.cookie",
-			filepath.Join(netChoice, "armax.cookie"),
-		}
-		if envDir := os.Getenv("ARMX_DATA_DIR"); envDir != "" {
-			// The daemon writes <ARMX_DATA_DIR>/<network>/armax.cookie unless the directory already ends in the network name.
-			cookieCandidates = append([]string{filepath.Join(envDir, "armax.cookie"), filepath.Join(envDir, netChoice, "armax.cookie")}, cookieCandidates...)
-		}
-		if execPath, err := os.Executable(); err == nil {
-			execDir := filepath.Dir(execPath)
-			cookieCandidates = append(cookieCandidates, filepath.Join(execDir, "armax.cookie"))
-			cookieCandidates = append(cookieCandidates, filepath.Join(execDir, netChoice, "armax.cookie"))
-		}
-		for _, cand := range cookieCandidates {
-			if data, err := os.ReadFile(cand); err == nil {
-				parts := strings.Split(strings.TrimSpace(string(data)), ":")
-				if len(parts) == 2 {
-					*userPtr = parts[0]
-					*passPtr = parts[1]
-					cookieAutoLoaded = true
-					fmt.Printf("[+] Loaded RPC authentication from %s\n", cand)
-					break
-				}
-			}
+		if addr, err := loadMinerAddressFromKeystore(walletPath); err == nil {
+			minerAddress = addr
+			fmt.Printf("[+] Loaded miner address from %s: %s\n", walletPath, minerAddress)
+		} else if !os.IsNotExist(err) {
+			fmt.Printf("[!] Ignoring invalid miner keystore %s: %v\n", walletPath, err)
 		}
 	}
 
@@ -425,7 +416,11 @@ func main() {
 	if len(parsedDaemons) == 0 {
 		parsedDaemons = []string{"http://127.0.0.1:" + activeNet.RPCPort}
 	}
-	if err := guardDaemonCredentials(parsedDaemons, &cookieAutoLoaded, keyPtr, userPtr, passPtr); err != nil {
+	if err := guardLocalMainnetEndpoints(*localMainnetPtr, parsedDaemons, parsedStratumPools); err != nil {
+		fmt.Printf("[-] %v\n", err)
+		os.Exit(1)
+	}
+	if err := guardDaemonCredentials(parsedDaemons, &creds.cookieAutoLoaded, &creds.mineKey, &creds.rpcUser, &creds.rpcPass); err != nil {
 		fmt.Printf("[-] %v\n", err)
 		os.Exit(1)
 	}
@@ -442,14 +437,15 @@ func main() {
 
 	if *getMiningInfoPtr {
 		activeDaemon := parsedDaemons[0]
+		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
 		req, _ := http.NewRequest("GET", activeDaemon+"/getmininginfo", nil)
-		if err := rpcauth.SetBasicAuth(req, *userPtr, *passPtr); err != nil {
+		if err := rpcauth.SetBasicAuth(req, creds.rpcUser, creds.rpcPass); err != nil {
 			fmt.Printf("[-] %v\n", err)
 			os.Exit(1)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			fmt.Printf("[-] Failed to query mining info from %s: %v\n", activeDaemon, err)
+			fmt.Printf("[-] Failed to query mining info from %s: %v\n", safeDaemon, err)
 			os.Exit(1)
 		}
 		defer resp.Body.Close()
@@ -459,7 +455,7 @@ func main() {
 		fmt.Println("==================================================")
 		fmt.Println("ARMAX MINING INFORMATION:")
 		fmt.Println("==================================================")
-		fmt.Printf("  Daemon Node       : %s\n", activeDaemon)
+		fmt.Printf("  Daemon Node       : %s\n", safeDaemon)
 		fmt.Printf("  Network Profile   : %s\n", strings.ToUpper(activeNet.Name))
 		fmt.Printf("  Block Height      : %v\n", info["blocks"])
 		fmt.Printf("  Mining Difficulty : %s\n", rpcDifficultyDisplay(info))
@@ -472,9 +468,10 @@ func main() {
 
 	if *getWorkInfoPtr {
 		activeDaemon := parsedDaemons[0]
-		tmpl, err := fetchBlockTemplate(client, activeDaemon, *keyPtr, *userPtr, *passPtr)
+		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
+		tmpl, err := fetchBlockTemplate(client, activeDaemon, creds.mineKey, creds.rpcUser, creds.rpcPass)
 		if err != nil {
-			fmt.Printf("[-] Failed to query block template from %s: %v\n", activeDaemon, err)
+			fmt.Printf("[-] Failed to query block template from %s: %v\n", safeDaemon, err)
 			os.Exit(1)
 		}
 		fmt.Println("==================================================")
@@ -499,14 +496,14 @@ func main() {
 		fmt.Printf("  Worker Threads    : %d CPU threads\n", numThreads)
 		if isStratumMode {
 			fmt.Printf("  Active Pool       : %s%s (Worker: %s)\n", stratumTCPPrefix(), parsedStratumPools[0], workerName)
-			if err := testStratumPoolConnection(parsedStratumPools[0], minerAddress, workerName, *passPtr); err != nil {
+			if err := testStratumPoolConnection(parsedStratumPools[0], minerAddress, workerName, creds.stratumPass); err != nil {
 				fmt.Printf("[-] Pool Auth Test  : FAILED (%v)\n", err)
 				os.Exit(1)
 			}
 			fmt.Println("  Pool Auth Test    : SUCCESS (Subscribed & Authorized)")
 		} else {
-			fmt.Printf("  Active Daemon     : %s\n", parsedDaemons[0])
-			tmpl, err := fetchBlockTemplate(client, parsedDaemons[0], *keyPtr, *userPtr, *passPtr)
+			fmt.Printf("  Active Daemon     : %s\n", rpcauth.SanitizeURL(parsedDaemons[0]))
+			tmpl, err := fetchBlockTemplate(client, parsedDaemons[0], creds.mineKey, creds.rpcUser, creds.rpcPass)
 			if err != nil {
 				fmt.Printf("[-] Daemon Work Test : FAILED (%v)\n", err)
 				os.Exit(1)
@@ -526,14 +523,15 @@ func main() {
 
 	if *mempoolPtr || *getMempoolInfoPtr {
 		activeDaemon := parsedDaemons[0]
+		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
 		req, _ := http.NewRequest("GET", activeDaemon+"/mempool", nil)
-		if err := rpcauth.SetBasicAuth(req, *userPtr, *passPtr); err != nil {
+		if err := rpcauth.SetBasicAuth(req, creds.rpcUser, creds.rpcPass); err != nil {
 			fmt.Printf("[-] %v\n", err)
 			os.Exit(1)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			fmt.Printf("[-] Failed to query mempool from %s: %v\n", activeDaemon, err)
+			fmt.Printf("[-] Failed to query mempool from %s: %v\n", safeDaemon, err)
 			os.Exit(1)
 		}
 		defer resp.Body.Close()
@@ -554,7 +552,7 @@ func main() {
 		fmt.Println("==================================================")
 		fmt.Println("ARMAX MINER - MEMPOOL QUEUE INSPECTION:")
 		fmt.Println("==================================================")
-		fmt.Printf("  Daemon Node       : %s\n", activeDaemon)
+		fmt.Printf("  Daemon Node       : %s\n", safeDaemon)
 		fmt.Printf("  Mempool Size      : %d transaction(s) pending\n", len(txs))
 		fmt.Printf("  Total Memory Size : %d bytes (%.2f KB)\n", totalBytes, float64(totalBytes)/1024.0)
 		fmt.Println("--------------------------------------------------")
@@ -592,11 +590,11 @@ func main() {
 		fmt.Printf("[+] Reward Address      : %s (Worker: %s)\n", minerAddress, workerName)
 		fmt.Printf("[+] Consensus Mode      : Stratum v1 Worker Session (%d worker threads)\n", numThreads)
 		fmt.Println("[+] Connecting Stratum consensus session...")
-		runStratumMiningLoop(stopChan, parsedStratumPools, minerAddress, workerName, *passPtr, numThreads, *statsIntervalPtr)
+		runStratumMiningLoop(stopChan, parsedStratumPools, minerAddress, workerName, creds.stratumPass, numThreads, *statsIntervalPtr)
 		return
 	}
 
-	fmt.Printf("[+] Active RPC Daemons: %v (Failover count: %d)\n", parsedDaemons, len(parsedDaemons))
+	fmt.Printf("[+] Active RPC Daemons: %v (Failover count: %d)\n", sanitizeURLs(parsedDaemons), len(parsedDaemons))
 	fmt.Printf("[+] Reward Address    : %s\n", minerAddress)
 	if *remotePtr {
 		fmt.Printf("[+] Mining Mode       : Remote Delegated (via daemon POST /mine)\n")
@@ -610,7 +608,7 @@ func main() {
 
 	// Branch: Delegated remote mining mode (POST /mine)
 	if *remotePtr {
-		runRemoteMiningLoop(stopChan, parsedDaemons, minerAddress, numThreads, *keyPtr, *userPtr, *passPtr, *delayPtr)
+		runRemoteMiningLoop(stopChan, parsedDaemons, minerAddress, numThreads, creds.mineKey, creds.rpcUser, creds.rpcPass, *delayPtr)
 		return
 	}
 
@@ -624,9 +622,10 @@ func main() {
 		}
 
 		activeDaemon := parsedDaemons[currentDaemonIdx]
+		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
 
 		// 1. Fetch block template from daemon
-		tmpl, err := fetchBlockTemplate(client, activeDaemon, *keyPtr, *userPtr, *passPtr)
+		tmpl, err := fetchBlockTemplate(client, activeDaemon, creds.mineKey, creds.rpcUser, creds.rpcPass)
 		if err != nil {
 			if errors.Is(err, errNodeSyncing) {
 				fmt.Printf("[%s] [*] %v — waiting 3s for blockchain sync...\n", time.Now().Format("15:04:05"), err)
@@ -638,11 +637,11 @@ func main() {
 				}
 				continue
 			}
-			fmt.Printf("[-] Failed to fetch block template from %s: %v\n", activeDaemon, err)
+			fmt.Printf("[-] Failed to fetch block template from %s: %v\n", safeDaemon, err)
 			waitDur := 3 * time.Second
 			if len(parsedDaemons) > 1 {
 				currentDaemonIdx = (currentDaemonIdx + 1) % len(parsedDaemons)
-				fmt.Printf("[ Auto-Failover] Switching to next node: %s\n", parsedDaemons[currentDaemonIdx])
+				fmt.Printf("[ Auto-Failover] Switching to next node: %s\n", rpcauth.SanitizeURL(parsedDaemons[currentDaemonIdx]))
 				waitDur = 1 * time.Second
 			}
 			select {
@@ -657,7 +656,7 @@ func main() {
 		// 2. Validate template & parse PoW target [MEDIUM-T4-05]
 		targetInt, tmplErr := validateMinedBlockTemplate(tmpl)
 		if tmplErr != nil {
-			fmt.Printf("[-] Rejecting malformed block template from %s: %v\n", activeDaemon, tmplErr)
+			fmt.Printf("[-] Rejecting malformed block template from %s: %v\n", safeDaemon, tmplErr)
 			waitDur := 3 * time.Second
 			if len(parsedDaemons) > 1 {
 				currentDaemonIdx = (currentDaemonIdx + 1) % len(parsedDaemons)
@@ -875,7 +874,7 @@ func main() {
 				case <-stopChan:
 					return
 				case <-pollTicker.C:
-					checkTmpl, err := fetchBlockTemplate(client, activeDaemon, *keyPtr, *userPtr, *passPtr)
+					checkTmpl, err := fetchBlockTemplate(client, activeDaemon, creds.mineKey, creds.rpcUser, creds.rpcPass)
 					if err == nil && checkTmpl != nil {
 						if checkTmpl.Height != tmpl.Height || checkTmpl.PreviousBlockHash != tmpl.PreviousBlockHash || checkTmpl.Target != tmpl.Target || checkTmpl.Difficulty != tmpl.Difficulty {
 							if checkTmpl.Target != tmpl.Target || checkTmpl.Difficulty != tmpl.Difficulty {
@@ -906,16 +905,16 @@ func main() {
 			fmt.Printf("[%s] [OK BLOCK SOLVED!] Height #%d | Hash: %s | Nonce: %d | Diff: %s\n",
 				timestamp, solvedBlock.Index, hashPrefix, solvedBlock.Nonce, core.FormatDifficulty(solvedBlock.GetTarget()))
 
-			res, err := submitSolvedBlock(client, activeDaemon, solvedBlock, *keyPtr, *userPtr, *passPtr)
+			res, err := submitSolvedBlock(client, activeDaemon, solvedBlock, creds.mineKey, creds.rpcUser, creds.rpcPass)
 			if err != nil {
 				fmt.Printf("[%s] [- STALE/ERROR] Submission notice from %s: %v\n",
-					time.Now().Format("15:04:05"), activeDaemon, err)
+					time.Now().Format("15:04:05"), safeDaemon, err)
 			} else if res.Status == "accepted" {
 				fmt.Printf("[%s] [OK ACCEPTED] Block #%d accepted by node %s | Hash: %s | Reward: %d %s\n",
-					time.Now().Format("15:04:05"), res.Height, activeDaemon, hashPrefix, tmpl.CoinbaseValue/core.CoinUnit, core.ActiveTicker())
+					time.Now().Format("15:04:05"), res.Height, safeDaemon, hashPrefix, tmpl.CoinbaseValue/core.CoinUnit, core.ActiveTicker())
 			} else {
 				fmt.Printf("[%s] [- REJECTED] Block #%d rejected by %s: %s\n",
-					time.Now().Format("15:04:05"), solvedBlock.Index, activeDaemon, res.Message)
+					time.Now().Format("15:04:05"), solvedBlock.Index, safeDaemon, res.Message)
 			}
 
 		case <-stopChan:
@@ -939,6 +938,187 @@ func main() {
 }
 
 var errNodeSyncing = errors.New("node is still synchronizing blockchain")
+
+const maxCookieFileBytes = 4096
+
+type resolvedMinerCredentials struct {
+	rpcUser          string
+	rpcPass          string
+	mineKey          string
+	cookieAutoLoaded bool
+	cookiePath       string
+	stratumUser      string
+	stratumPass      string
+}
+
+func cookieCandidatesForNetwork(netName string) []string {
+	if netName == "" {
+		netName = "mainnet"
+	}
+	candidates := []string{rpcauth.CookiePathReadOnly(netName)}
+	if execPath, err := os.Executable(); err == nil {
+		execDir := filepath.Dir(execPath)
+		candidates = append(candidates, filepath.Join(execDir, netName, "armax.cookie"))
+	}
+	return candidates
+}
+
+func readBoundedCookieFile(path string) (user, pass string, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxCookieFileBytes+1))
+	if err != nil || len(data) > maxCookieFileBytes {
+		return "", "", false
+	}
+	parts := strings.Split(strings.TrimSpace(string(data)), ":")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+// resolveMinerCredentials separates Stratum pool worker credentials from daemon RPC credentials
+// so local RPC cookies and RPC environment secrets are never forwarded to external mining pools.
+func resolveMinerCredentials(
+	isStratumMode bool,
+	keyFlag string, explicitKey bool,
+	userFlag string, explicitUser bool,
+	passFlag string, explicitPass bool,
+	rpcUserFlag string, explicitRPCUser bool,
+	rpcPassFlag string, explicitRPCPass bool,
+	cookieCandidates []string,
+) resolvedMinerCredentials {
+	var out resolvedMinerCredentials
+
+	if explicitKey {
+		out.mineKey = keyFlag
+	} else {
+		out.mineKey = os.Getenv("ARMX_MINE_KEY")
+	}
+
+	if explicitRPCUser {
+		out.rpcUser = rpcUserFlag
+	} else if explicitUser {
+		out.rpcUser = userFlag
+	} else {
+		out.rpcUser = os.Getenv("ARMX_RPC_USER")
+	}
+
+	if explicitRPCPass {
+		out.rpcPass = rpcPassFlag
+	} else if explicitPass {
+		out.rpcPass = passFlag
+	} else {
+		out.rpcPass = os.Getenv("ARMX_RPC_PASSWORD")
+	}
+
+	if explicitUser {
+		out.stratumUser = userFlag
+	}
+	if explicitPass {
+		out.stratumPass = passFlag
+	}
+
+	if !isStratumMode && out.mineKey == "" && (out.rpcUser == "" || out.rpcPass == "") {
+		for _, cand := range cookieCandidates {
+			if u, p, ok := readBoundedCookieFile(cand); ok {
+				out.rpcUser = u
+				out.rpcPass = p
+				out.cookieAutoLoaded = true
+				out.cookiePath = cand
+				break
+			}
+		}
+	}
+
+	return out
+}
+
+func loadMinerAddressFromKeystore(walletPath string) (string, error) {
+	f, err := os.Open(walletPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, wallet.MaxKeystoreFileSize+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) > wallet.MaxKeystoreFileSize {
+		return "", fmt.Errorf("keystore file exceeds %d bytes", wallet.MaxKeystoreFileSize)
+	}
+	var ks wallet.KeystoreFile
+	if err := json.Unmarshal(data, &ks); err != nil {
+		return "", err
+	}
+	if ks.Network != "" && ks.Network != core.NetworkID() {
+		return "", fmt.Errorf("keystore belongs to network %q, active network is %q", ks.Network, core.NetworkID())
+	}
+	if !core.ValidateAddress(ks.Address) {
+		return "", fmt.Errorf("keystore address %q is invalid for active network %s", ks.Address, core.NetworkID())
+	}
+	if ks.Version >= 2 && ks.PublicKey == "" {
+		return "", errors.New("v2 keystore is missing public_key metadata")
+	}
+	if ks.PublicKey != "" {
+		pubBytes, err := hex.DecodeString(ks.PublicKey)
+		if err != nil {
+			return "", fmt.Errorf("invalid keystore public_key hex: %w", err)
+		}
+		derived, err := core.PubToAddress(pqsig.SigAlgMLDSA65, pubBytes)
+		if err != nil || derived != ks.Address {
+			return "", errors.New("keystore public_key does not match its address")
+		}
+	}
+	return ks.Address, nil
+}
+
+func stratumPoolHost(endpoint string) string {
+	trimmed := strings.TrimSpace(endpoint)
+	if pref, ok := stratumTLSPrefix(trimmed); ok {
+		trimmed = trimmed[len(pref):]
+	} else {
+		lower := strings.ToLower(trimmed)
+		for _, pref := range []string{stratumTCPPrefix(), stratumSchemePrefix(), "tcp://"} {
+			if strings.HasPrefix(lower, pref) {
+				trimmed = trimmed[len(pref):]
+				break
+			}
+		}
+	}
+	if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		return host
+	}
+	return trimmed
+}
+
+func guardLocalMainnetEndpoints(localMainnet bool, daemons, pools []string) error {
+	if !localMainnet {
+		return nil
+	}
+	for _, d := range daemons {
+		if !rpcauth.IsLoopbackURL(d) {
+			return fmt.Errorf("-local-mainnet requires loopback -daemon endpoints (got %q)", rpcauth.SanitizeURL(d))
+		}
+	}
+	for _, p := range pools {
+		if !rpcauth.IsLoopbackHost(stratumPoolHost(p)) {
+			return fmt.Errorf("-local-mainnet requires loopback -pool/-stratum endpoints (got %q)", p)
+		}
+	}
+	return nil
+}
+
+func sanitizeURLs(urls []string) []string {
+	out := make([]string, len(urls))
+	for i, u := range urls {
+		out[i] = rpcauth.SanitizeURL(u)
+	}
+	return out
+}
 
 // guardDaemonCredentials enforces the credential transport rule before any request is sent.
 // A cookie loaded automatically from the local data directory belongs to the local daemon, so it
@@ -1068,6 +1248,7 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 		}
 
 		activeDaemon := parsedDaemons[currentDaemonIdx]
+		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
 		mineURL := fmt.Sprintf("%s/mine", activeDaemon)
 
 		payload := map[string]interface{}{
@@ -1108,7 +1289,7 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 		}
 
 		timestamp := time.Now().Format("15:04:05")
-		fmt.Printf("[%s] [*] Requesting block mining from %s (reward -> %s...)\n", timestamp, activeDaemon, minerAddress[:12])
+		fmt.Printf("[%s] [*] Requesting block mining from %s (reward -> %s...)\n", timestamp, safeDaemon, minerAddress[:12])
 
 		waitDone := make(chan struct{})
 		go func() {
@@ -1136,11 +1317,11 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
 				return
 			}
-			fmt.Printf("[-] Daemon node %s is unreachable: %v\n", activeDaemon, err)
+			fmt.Printf("[-] Daemon node %s is unreachable: %v\n", safeDaemon, err)
 			waitDur := 5 * time.Second
 			if len(parsedDaemons) > 1 {
 				currentDaemonIdx = (currentDaemonIdx + 1) % len(parsedDaemons)
-				fmt.Printf("[ Auto-Failover] Redirecting mining to healthy node: %s\n", parsedDaemons[currentDaemonIdx])
+				fmt.Printf("[ Auto-Failover] Redirecting mining to healthy node: %s\n", rpcauth.SanitizeURL(parsedDaemons[currentDaemonIdx]))
 				waitDur = 1 * time.Second
 			} else {
 				fmt.Println("[-] Retrying in 5 seconds...")
@@ -1165,14 +1346,14 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 
 		if resp.StatusCode == http.StatusOK && result.Status == "success" {
 			timestamp := time.Now().Format("15:04:05")
-			fmt.Printf("[%s] [OK] Block mined on %s! Reward to: %s...\n", timestamp, activeDaemon, minerAddress[:12])
+			fmt.Printf("[%s] [OK] Block mined on %s! Reward to: %s...\n", timestamp, safeDaemon, minerAddress[:12])
 		} else if resp.StatusCode == http.StatusServiceUnavailable {
 			timestamp := time.Now().Format("15:04:05")
 			msg := result.Message
 			if msg == "" {
 				msg = "Node is still synchronizing blocks"
 			}
-			fmt.Printf("[%s] [*] Waiting for sync on %s: %s\n", timestamp, activeDaemon, msg)
+			fmt.Printf("[%s] [*] Waiting for sync on %s: %s\n", timestamp, safeDaemon, msg)
 			select {
 			case <-loopCtx.Done():
 				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
@@ -1182,9 +1363,9 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 			continue
 		} else {
 			if result.Message != "" {
-				fmt.Printf("[-] Mining notice from %s (HTTP %d): %s\n", activeDaemon, resp.StatusCode, result.Message)
+				fmt.Printf("[-] Mining notice from %s (HTTP %d): %s\n", safeDaemon, resp.StatusCode, result.Message)
 			} else {
-				fmt.Printf("[-] Mining request rejected by %s (HTTP %d)\n", activeDaemon, resp.StatusCode)
+				fmt.Printf("[-] Mining request rejected by %s (HTTP %d)\n", safeDaemon, resp.StatusCode)
 			}
 		}
 
