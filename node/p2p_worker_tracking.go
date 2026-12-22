@@ -31,6 +31,30 @@ func (p *PeerServer) goTracked(fn func()) bool {
 	return true
 }
 
+// triggerCatchUpSync starts a catch-up sync with the sender of a block this node cannot attach to
+// its tip, unless a sync with that host was started within the cooldown [T3].
+func (p *PeerServer) triggerCatchUpSync(remoteIP, remoteAddr string) {
+	host := remoteIP
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil && h != "" {
+		host = h
+	}
+	if p.canTriggerSync(host) {
+		p.launchCatchUpSync(host, p.dialablePeersOnHost(host))
+	}
+}
+
+// dialablePeersOnHost returns the dialable peers whose address is on host. Hosts are compared after
+// splitting off the port, because an IPv6 peer is stored as "[ip]:port" while host is a bare "ip".
+func (p *PeerServer) dialablePeersOnHost(host string) []string {
+	var matching []string
+	for _, peer := range p.GetDialablePeers() {
+		if extractHost(peer) == host {
+			matching = append(matching, peer)
+		}
+	}
+	return matching
+}
+
 // launchCatchUpSync starts the tracked catch-up sync for a block from host: a direct chain sync
 // with the single known peer on that host, a best-peer round when several peers share it, or a
 // dial to host on our own P2P port when none is known.

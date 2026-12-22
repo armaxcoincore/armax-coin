@@ -1551,7 +1551,7 @@ func TestP2P_OrphanTxsInFlightReservationAndFairEviction(t *testing.T) {
 			Recipient: recip.Address,
 			Amount:    1 * core.CoinUnit,
 			Fee:       25000, // Exceeds required relay fee (~11000 for ML-DSA-65 tx) so only nonce check triggers orphan path
-			Nonce:     int64(i + 10),
+			Nonce:     int64(i%MaxOrphanTxNonceGap + 2),
 			Type:      core.TxTypeStandard,
 		}
 		if err := tx.Sign(sender.PrivKey); err != nil {
@@ -1632,7 +1632,7 @@ func TestP2P_OrphanTxsInFlightReservationAndFairEviction(t *testing.T) {
 		Recipient: recip.Address,
 		Amount:    1 * core.CoinUnit,
 		Fee:       25000,
-		Nonce:     777,
+		Nonce:     MaxOrphanTxNonceGap,
 		Type:      core.TxTypeStandard,
 	}
 	if err := freshTx.Sign(sender.PrivKey); err != nil {

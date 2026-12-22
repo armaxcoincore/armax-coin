@@ -74,11 +74,12 @@ func isCanonicalPartyCase(s string) bool {
 }
 
 // HeaderExtendsTipWithWork reports whether b's header alone is a valid successor of the current
-// tip: it links to the tip, commits to the expected target, and calcHash meets it. Only a real
-// block can be altered into a copy with such a header, so a node can tell an altered copy of a
-// mined block apart from junk whose header is already invalid. The target compared is the one the
-// header hash commits to, so a copy with an emptied Target field is still recognised. It is node
-// policy, not a consensus rule.
+// tip: it links to the tip, its timestamp is within the limits for that height, it commits to the
+// expected target, and calcHash meets it. Only a real block can be altered into a copy with such a
+// header, so a node can tell an altered copy of a mined block apart from junk whose header is
+// already invalid. The timestamp is checked before the target because the expected target depends
+// on it. The target compared is the one the header hash commits to, so a copy with an emptied
+// Target field is still recognised. It is node policy, not a consensus rule.
 func (bc *Blockchain) HeaderExtendsTipWithWork(b *Block, calcHash string) bool {
 	if b == nil {
 		return false
@@ -87,6 +88,9 @@ func (bc *Blockchain) HeaderExtendsTipWithWork(b *Block, calcHash string) bool {
 	defer bc.Lock.RUnlock()
 	latest := bc.GetLatestBlockUnsafe()
 	if b.Index != latest.Index+1 || b.PrevHash != latest.Hash {
+		return false
+	}
+	if validateFutureTimestamp(b) != nil || validateBlockTimestampRules(b, &latest, bc.Chain) != nil {
 		return false
 	}
 	expected := CalculateExpectedTargetForCandidate(bc.Chain, b.Index, b.Timestamp)

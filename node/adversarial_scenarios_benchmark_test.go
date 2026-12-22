@@ -415,7 +415,7 @@ func TestAdversarialScenario5_MempoolAndOrphanFloodHonestLiveness(t *testing.T) 
 			Recipient: recipAcc.Address,
 			Amount:    1 * core.CoinUnit,
 			Fee:       25000,
-			Nonce:     int64(100 + i),
+			Nonce:     int64(2 + i), // out of order, within MaxOrphanTxNonceGap
 			Type:      core.TxTypeStandard,
 		}
 		_ = orph.Sign(attackerAcc.PrivKey)
