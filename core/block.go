@@ -62,13 +62,18 @@ func (b *Block) GetTarget() *big.Int {
 	return DifficultyToTarget(b.Difficulty)
 }
 
+// headerTarget returns the target string the header hash commits to: the Target field as given, or
+// the target derived from Difficulty when the field is empty.
+func (b *Block) headerTarget() string {
+	if b.Target == "" {
+		return fmt.Sprintf("%064x", DifficultyToTarget(b.Difficulty))
+	}
+	return b.Target
+}
+
 // HeaderBytes returns the canonical serialized block header representation.
 func (b *Block) HeaderBytes() []byte {
-	targetStr := b.Target
-	if targetStr == "" {
-		targetStr = fmt.Sprintf("%064x", DifficultyToTarget(b.Difficulty))
-	}
-	record := fmt.Sprintf("%d:%d:%s:%s:%s:%d:%s", b.Index, b.Timestamp, b.PrevHash, b.MerkleRoot, b.Miner, b.Nonce, targetStr)
+	record := fmt.Sprintf("%d:%d:%s:%s:%s:%d:%s", b.Index, b.Timestamp, b.PrevHash, b.MerkleRoot, b.Miner, b.Nonce, b.headerTarget())
 	return []byte(record)
 }
 

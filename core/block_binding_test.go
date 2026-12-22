@@ -72,6 +72,17 @@ func TestCheckHeaderBinding(t *testing.T) {
 		{name: "difficulty field", txCount: 1, mutate: func(b *Block) { b.Difficulty++ }, mutated: true},
 		{name: "time lock on standard tx", txCount: 2, mutate: func(b *Block) { b.Transactions[1].TimeLock = 5 }, mutated: true},
 		{name: "preimage on coinbase", txCount: 1, mutate: func(b *Block) { b.Transactions[0].Preimage = "00" }, mutated: true},
+		{name: "empty target", txCount: 1, mutate: func(b *Block) { b.Target = "" }, mutated: true},
+		{name: "uppercase target", txCount: 1, mutate: func(b *Block) { b.Target = strings.ToUpper(b.Target) }, mutated: true},
+		{name: "short target", txCount: 1, mutate: func(b *Block) { b.Target = b.Target[1:] }, mutated: true},
+		{name: "lowercase coinbase sender", txCount: 1, mutate: func(b *Block) { b.Transactions[0].Sender = "system" }, mutated: true},
+		{name: "mixed-case second sender", txCount: 2, mutate: func(b *Block) { b.Transactions[1].Sender = "System" }, mutated: true},
+		{
+			name:    "uppercase recipient",
+			txCount: 2,
+			mutate:  func(b *Block) { b.Transactions[1].Recipient = strings.ToUpper(b.Transactions[1].Recipient) },
+			mutated: true,
+		},
 		{
 			name:    "odd tail leaf duplicated",
 			txCount: 3,
@@ -98,6 +109,29 @@ func TestCheckHeaderBinding(t *testing.T) {
 				t.Fatalf("expected a bound block, got %v", err)
 			}
 		})
+	}
+}
+
+// TestCheckHeaderBinding_EquivalentEncodingsKeepHeader shows why an empty Target and changed case
+// are treated as altered copies: each keeps the header hash of the original block.
+func TestCheckHeaderBinding_EquivalentEncodingsKeepHeader(t *testing.T) {
+	netID := TestnetProfile.NetworkID
+	for name, mutate := range map[string]func(*Block){
+		"empty target":     func(b *Block) { b.Target = "" },
+		"coinbase sender":  func(b *Block) { b.Transactions[0].Sender = "system" },
+		"recipient casing": func(b *Block) { b.Transactions[1].Recipient = strings.ToUpper(b.Transactions[1].Recipient) },
+	} {
+		b, calcHash := bindingTestBlock(t, netID, bindingTestTxs(3))
+		mutate(&b)
+		if got := CalculateMerkleRootForNetwork(b.Transactions, netID); got != b.MerkleRoot {
+			t.Fatalf("%s: change altered the merkle root", name)
+		}
+		if h, _ := b.CalculateHashWithError(); h != calcHash {
+			t.Fatalf("%s: change altered the header hash", name)
+		}
+		if err := CheckHeaderBinding(&b, calcHash, netID); !errors.Is(err, ErrMutatedBlock) {
+			t.Fatalf("%s: expected ErrMutatedBlock, got %v", name, err)
+		}
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrMutatedBlock reports that a block carries content its header hash does not commit to.
@@ -22,9 +23,13 @@ var ErrMutatedBlock = errors.New("block content is not bound to its header hash"
 //   - the transactions do not produce b.MerkleRoot;
 //   - some Merkle level ends in two identical nodes, because an odd level padded by duplicating
 //     its last node yields the same root, so the header cannot tell the two lists apart;
+//   - b.Target is not 64 lowercase hex characters, the only form a valid block uses. An empty
+//     Target is hashed as the target derived from Difficulty, so the header cannot tell the two
+//     forms apart;
 //   - b.Difficulty disagrees with b.Target, since only Target is hashed when it is set;
 //   - a transaction sets TimeLock or Preimage although its hash leaves them out (standard
-//     transactions without a hash lock).
+//     transactions without a hash lock);
+//   - a transaction's Sender or Recipient is not in canonical case, since its hash folds case.
 //
 // A nil result means any validation failure of b is shared by every block with this header hash.
 func CheckHeaderBinding(b *Block, calcHash, netID string) error {
@@ -39,6 +44,9 @@ func CheckHeaderBinding(b *Block, calcHash, netID string) error {
 		if (tx.Type == "" || tx.Type == TxTypeStandard) && tx.HashLock == "" && (tx.TimeLock != 0 || tx.Preimage != "") {
 			return fmt.Errorf("%w: tx #%d sets fields its hash does not cover", ErrMutatedBlock, idx)
 		}
+		if !isCanonicalPartyCase(tx.Sender) || !isCanonicalPartyCase(tx.Recipient) {
+			return fmt.Errorf("%w: tx #%d sender or recipient is not in canonical case", ErrMutatedBlock, idx)
+		}
 	}
 	root, ambiguous := merkleRootWithTailCheck(b.Transactions, netID)
 	if ambiguous {
@@ -47,16 +55,30 @@ func CheckHeaderBinding(b *Block, calcHash, netID string) error {
 	if b.MerkleRoot != root {
 		return fmt.Errorf("%w: transactions do not match the merkle root", ErrMutatedBlock)
 	}
-	if b.Target != "" && b.Difficulty != TargetToDifficulty(b.GetTarget()) {
+	if len(b.Target) != 64 || !isLowerHex(b.Target) {
+		return fmt.Errorf("%w: target is not 64 lowercase hex characters", ErrMutatedBlock)
+	}
+	if b.Difficulty != TargetToDifficulty(b.GetTarget()) {
 		return fmt.Errorf("%w: difficulty field does not match the target", ErrMutatedBlock)
 	}
 	return nil
 }
 
+// isCanonicalPartyCase reports whether a transaction's Sender or Recipient is in the only case
+// consensus accepts: exact "SYSTEM" for coinbase senders, lowercase for addresses.
+func isCanonicalPartyCase(s string) bool {
+	if s == "SYSTEM" {
+		return true
+	}
+	return s != "system" && s == strings.ToLower(s)
+}
+
 // HeaderExtendsTipWithWork reports whether b's header alone is a valid successor of the current
-// tip: it links to the tip, declares the expected target, and calcHash meets it. Only a real block
-// can be altered into a copy with such a header, so a node can tell an altered copy of a mined
-// block apart from junk whose header is already invalid. It is node policy, not a consensus rule.
+// tip: it links to the tip, commits to the expected target, and calcHash meets it. Only a real
+// block can be altered into a copy with such a header, so a node can tell an altered copy of a
+// mined block apart from junk whose header is already invalid. The target compared is the one the
+// header hash commits to, so a copy with an emptied Target field is still recognised. It is node
+// policy, not a consensus rule.
 func (bc *Blockchain) HeaderExtendsTipWithWork(b *Block, calcHash string) bool {
 	if b == nil {
 		return false
@@ -68,7 +90,7 @@ func (bc *Blockchain) HeaderExtendsTipWithWork(b *Block, calcHash string) bool {
 		return false
 	}
 	expected := CalculateExpectedTargetForCandidate(bc.Chain, b.Index, b.Timestamp)
-	if expected == nil || b.Target != fmt.Sprintf("%064x", expected) {
+	if expected == nil || b.headerTarget() != fmt.Sprintf("%064x", expected) {
 		return false
 	}
 	return HashMeetsTarget(calcHash, expected)
