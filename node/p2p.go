@@ -2148,19 +2148,18 @@ func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
 		p.Blockchain.Lock.RUnlock()
 	}
 
-	// Screen the body with the context-free checks PreCheckBlock applies to tip successors, so an
-	// orphan cannot carry content its header does not commit to (duplicated transactions, stray
-	// HTLC fields, a Difficulty field that disagrees with Target) into the buffer.
+	// Screen the body with the context-free checks PreCheckBlock applies to tip successors, then
+	// require every field to be bound to the header hash. The buffer is keyed by that hash, so a
+	// copy with content its header does not commit to must not take the place of the valid block.
+	netID := core.NetworkID()
 	if p.Blockchain != nil {
+		netID = p.Blockchain.GetNetworkID()
 		if _, err := p.Blockchain.PreCheckBlockStructure(&b); err != nil {
 			p.AddBanScore(peerIP, 20)
 			return false
 		}
-	} else if core.CalculateMerkleRoot(b.Transactions) != b.MerkleRoot {
-		p.AddBanScore(peerIP, 20)
-		return false
 	}
-	if b.Target != "" && b.Difficulty != core.TargetToDifficulty(b.GetTarget()) {
+	if err := core.CheckHeaderBinding(&b, calcHash, netID); err != nil {
 		p.AddBanScore(peerIP, 20)
 		return false
 	}

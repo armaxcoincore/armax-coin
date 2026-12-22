@@ -69,6 +69,11 @@ func TestProcessIncomingBlock_MutatedBodyDoesNotPoisonValidHash(t *testing.T) {
 		{"coinbase amount changed", func(b *core.Block) { b.Transactions[0].Amount++ }},
 		{"difficulty field", func(b *core.Block) { b.Difficulty++ }},
 		{"coinbase duplicated", func(b *core.Block) { b.Transactions = append(b.Transactions, b.Transactions[0]) }},
+		{"empty target", func(b *core.Block) { b.Target = "" }},
+		{"coinbase sender case", func(b *core.Block) { b.Transactions[0].Sender = "system" }},
+		{"coinbase recipient case", func(b *core.Block) {
+			b.Transactions[0].Recipient = strings.ToUpper(b.Transactions[0].Recipient)
+		}},
 	}
 
 	const senderIP = "198.51.100.41"
@@ -109,10 +114,17 @@ func TestBoundBlockHash_OnlyForBoundCopies(t *testing.T) {
 	if got := ps.boundBlockHash(&valid); got != valid.Hash {
 		t.Fatalf("bound block: got %q, want %q", got, valid.Hash)
 	}
-	altered := valid
-	altered.Transactions = nil
-	if got := ps.boundBlockHash(&altered); got != "" {
-		t.Fatalf("altered copy: got %q, want empty", got)
+	for name, mutate := range map[string]func(*core.Block){
+		"transactions removed": func(b *core.Block) { b.Transactions = nil },
+		"empty target":         func(b *core.Block) { b.Target = "" },
+		"coinbase sender case": func(b *core.Block) { b.Transactions[0].Sender = "system" },
+	} {
+		altered := valid
+		altered.Transactions = append([]core.Transaction(nil), valid.Transactions...)
+		mutate(&altered)
+		if got := ps.boundBlockHash(&altered); got != "" {
+			t.Fatalf("%s: got %q, want empty", name, got)
+		}
 	}
 }
 
@@ -161,6 +173,10 @@ func TestAddOrphanBlock_RejectsUnboundMutation(t *testing.T) {
 		{"preimage on a plain transaction", func(b *core.Block) { b.Transactions[2].Preimage = "00" }},
 		{"duplicated tail transaction", func(b *core.Block) { b.Transactions = append(b.Transactions, b.Transactions[2]) }},
 		{"difficulty field", func(b *core.Block) { b.Difficulty++ }},
+		{"empty target", func(b *core.Block) { b.Target = "" }},
+		{"coinbase sender case", func(b *core.Block) { b.Transactions[0].Sender = "system" }},
+		{"sender case", func(b *core.Block) { b.Transactions[1].Sender = strings.ToUpper(b.Transactions[1].Sender) }},
+		{"recipient case", func(b *core.Block) { b.Transactions[2].Recipient = strings.ToUpper(b.Transactions[2].Recipient) }},
 	}
 
 	const senderIP = "198.51.100.44"
