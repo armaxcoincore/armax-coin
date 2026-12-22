@@ -2119,9 +2119,19 @@ func (p *PeerServer) canTriggerSync(peerHost string) bool {
 
 // AddOrphanBlock validates header PoW, target bounds, and Merkle root before caching orphan block keyed by Block.Hash [N-17, T3]
 func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
+	calcHash, err := b.CalculateHashWithError()
+	if err != nil {
+		p.AddBanScore(peerIP, 20)
+		return false
+	}
+	return p.addOrphanBlock(b, calcHash, peerIP)
+}
+
+// addOrphanBlock is AddOrphanBlock with b's already computed header hash, so a block received from
+// a peer is not hashed again on the way to the orphan buffer.
+func (p *PeerServer) addOrphanBlock(b core.Block, calcHash, peerIP string) bool {
 	// 1. Header PoW and Merkle validation before storing [N-17]
-	calcHash, ok := headerPoWHash(b)
-	if !ok {
+	if !headerMeetsPoW(&b, calcHash) {
 		p.AddBanScore(peerIP, 20)
 		return false
 	}
@@ -2154,7 +2164,7 @@ func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
 	netID := core.NetworkID()
 	if p.Blockchain != nil {
 		netID = p.Blockchain.GetNetworkID()
-		if _, err := p.Blockchain.PreCheckBlockStructure(&b); err != nil {
+		if _, err := p.Blockchain.PreCheckBlockStructureWithHash(&b, calcHash); err != nil {
 			p.AddBanScore(peerIP, 20)
 			return false
 		}
@@ -2249,6 +2259,24 @@ func (p *PeerServer) processOrphans(parentHash string) {
 // ProcessIncomingBlock validates and handles an incoming block from the network [T2, T3].
 // Inexpensive structural and PoW checks are performed without write lock and without cloning state.
 func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, remoteAddr string) bool {
+	// Stage 0: checks that cost nothing, before the header is hashed.
+	if !headerFieldsWellFormed(&block) {
+		p.AddBanScore(remoteIP, 20)
+		return false
+	}
+	if p.Blockchain != nil {
+		p.Blockchain.Lock.RLock()
+		tip := p.Blockchain.GetLatestBlockUnsafe().Index
+		p.Blockchain.Lock.RUnlock()
+		// A peer that is far behind or on a stale branch can relay such a block honestly, so it is
+		// dropped without ban score, as in handlePushedBlocks.
+		if belowReorgWindow(block.Index, tip) {
+			debugLogf("[P2P] Dropped block #%d from %s: more than %d blocks below tip #%d",
+				block.Index, remoteAddr, core.MaxReorganizationDepth, tip)
+			return false
+		}
+	}
+
 	calcHash, err := block.CalculateHashWithError()
 	if err != nil {
 		p.AddBanScore(remoteIP, 20)
@@ -2275,7 +2303,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 
 	if block.Index == latest.Index+1 && block.PrevHash == latest.Hash {
 		// Stage 1 Pre-check: Inexpensive validation without write lock or state clone [T2]
-		if err := p.Blockchain.PreCheckBlock(&block); err != nil {
+		if err := p.Blockchain.PreCheckBlockWithHash(&block, calcHash); err != nil {
 			p.handleIncomingBlockRejection(remoteIP, &block, calcHash, err)
 			debugLogf("[P2P] Pre-check rejected block #%d from %s: %v", block.Index, remoteAddr, err)
 			return false
@@ -2304,7 +2332,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 		}
 	} else if block.Index > latest.Index {
 		// Orphan block or local chain is behind; save orphan and trigger sync [N-17, T3]
-		if p.AddOrphanBlock(block, remoteIP) {
+		if p.addOrphanBlock(block, calcHash, remoteIP) {
 			prevPrefix := block.PrevHash
 			if len(prevPrefix) > 16 {
 				prevPrefix = prevPrefix[:16] + "..."
@@ -2334,7 +2362,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 	} else if block.Index <= latest.Index && block.Index > 0 {
 		// Competing block on an alternate fork at equal or lower height [N-14]
 		if _, err := p.Blockchain.GetBlockByHash(calcHash); err != nil {
-			if p.AddOrphanBlock(block, remoteIP) {
+			if p.addOrphanBlock(block, calcHash, remoteIP) {
 				hashPrefix := calcHash
 				if len(hashPrefix) > 16 {
 					hashPrefix = hashPrefix[:16] + "..."

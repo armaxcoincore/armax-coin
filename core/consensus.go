@@ -416,11 +416,19 @@ func (bc *Blockchain) validateBlockAgainstStateLocked(
 // It returns an error if the block violates structural constraints, Merkle tree root, header hash,
 // PoW target difficulty, timestamp sanity, or linkage to the current tip.
 func (bc *Blockchain) PreCheckBlock(b *Block) error {
+	return bc.PreCheckBlockWithHash(b, "")
+}
+
+// PreCheckBlockWithHash is PreCheckBlock for a caller that has already computed b's header hash
+// with CalculateHashWithError, so the header is not hashed again. calcHash must be that result and
+// never a value taken from a peer; an empty calcHash is computed here. Full validation of an
+// accepted block still recomputes the hash itself.
+func (bc *Blockchain) PreCheckBlockWithHash(b *Block, calcHash string) error {
 	if b == nil {
 		return fmt.Errorf("block is nil")
 	}
 
-	calcHash, err := bc.PreCheckBlockStructure(b)
+	calcHash, err := bc.PreCheckBlockStructureWithHash(b, calcHash)
 	if err != nil {
 		return err
 	}
@@ -467,6 +475,12 @@ func (bc *Blockchain) PreCheckBlock(b *Block) error {
 // hash. It lets a node screen blocks it cannot link to its tip yet, such as orphans and competing
 // fork blocks, with the same rules PreCheckBlock applies to tip successors.
 func (bc *Blockchain) PreCheckBlockStructure(b *Block) (string, error) {
+	return bc.PreCheckBlockStructureWithHash(b, "")
+}
+
+// PreCheckBlockStructureWithHash is PreCheckBlockStructure with an already computed header hash,
+// under the same terms as PreCheckBlockWithHash.
+func (bc *Blockchain) PreCheckBlockStructureWithHash(b *Block, calcHash string) (string, error) {
 	if b == nil {
 		return "", fmt.Errorf("block is nil")
 	}
@@ -521,9 +535,11 @@ func (bc *Blockchain) PreCheckBlockStructure(b *Block) (string, error) {
 	}
 
 	// 5. Header hash calculation verification
-	calcHash, err := b.CalculateHashWithError()
-	if err != nil {
-		return "", fmt.Errorf("block hash computation failed: %w", err)
+	if calcHash == "" {
+		var err error
+		if calcHash, err = b.CalculateHashWithError(); err != nil {
+			return "", fmt.Errorf("block hash computation failed: %w", err)
+		}
 	}
 	if b.Hash == "" || b.Hash != calcHash {
 		return "", fmt.Errorf("calculated hash mismatch")

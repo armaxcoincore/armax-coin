@@ -55,7 +55,7 @@ func CheckHeaderBinding(b *Block, calcHash, netID string) error {
 	if b.MerkleRoot != root {
 		return fmt.Errorf("%w: transactions do not match the merkle root", ErrMutatedBlock)
 	}
-	if len(b.Target) != 64 || !isLowerHex(b.Target) {
+	if !IsCanonicalTargetHex(b.Target) {
 		return fmt.Errorf("%w: target is not 64 lowercase hex characters", ErrMutatedBlock)
 	}
 	if b.Difficulty != TargetToDifficulty(b.GetTarget()) {

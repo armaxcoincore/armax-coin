@@ -33,12 +33,47 @@ const (
 // exercise the cap without building tens of MiB of blocks.
 var maxPushSessionsTotalBytes = 64 * 1024 * 1024
 
-// headerPoWHash recomputes the block hash and checks the claimed target is within the network limit
-// and met by the hash. It does not validate the difficulty schedule or the block body.
+// maxHeaderMinerLen is the longest Miner field a valid header carries (BIP-173 address limit).
+const maxHeaderMinerLen = 90
+
+// headerFieldsWellFormed checks, without hashing, that b is not a Genesis-height block and that its
+// header fields have the sizes every valid block has. It bounds the header that a peer can make
+// this node hash to a few hundred bytes. An empty Target is let through because it is hashed as the
+// target derived from Difficulty, so core.CheckHeaderBinding has to classify such a copy.
+func headerFieldsWellFormed(b *core.Block) bool {
+	return b.Index > 0 &&
+		len(b.Hash) == 64 && len(b.PrevHash) == 64 && len(b.MerkleRoot) == 64 &&
+		len(b.Miner) <= maxHeaderMinerLen &&
+		(b.Target == "" || core.IsCanonicalTargetHex(b.Target))
+}
+
+// belowReorgWindow reports whether a block at height index cannot join a branch that ResolveFork
+// would adopt over a local tip at height tip: the branch forks at index-1 or lower, which is
+// already more than MaxReorganizationDepth blocks below the tip.
+func belowReorgWindow(index, tip int) bool {
+	return tip-(index-1) > core.MaxReorganizationDepth
+}
+
+// headerPoWHash recomputes the block hash and checks it with headerMeetsPoW.
 func headerPoWHash(b core.Block) (string, bool) {
 	calcHash, err := b.CalculateHashWithError()
-	if err != nil || b.Hash == "" || b.Hash != calcHash {
+	if err != nil || !headerMeetsPoW(&b, calcHash) {
 		return "", false
+	}
+	return calcHash, true
+}
+
+// headerMeetsPoW checks that calcHash, the computed hash of b's header, is the hash b claims, and
+// that the claimed target is well formed, within the network limit, and met by the hash. It does
+// not validate the difficulty schedule or the block body.
+func headerMeetsPoW(b *core.Block, calcHash string) bool {
+	if b.Hash == "" || b.Hash != calcHash {
+		return false
+	}
+	// GetTarget falls back to Difficulty when Target does not decode, but the header hash commits
+	// to the malformed string, so the two must not be mixed.
+	if b.Target != "" && !core.IsCanonicalTargetHex(b.Target) {
+		return false
 	}
 
 	// Maximum allowable target ceiling (minimum network difficulty) [T3]
@@ -53,10 +88,7 @@ func headerPoWHash(b core.Block) (string, bool) {
 	}
 
 	target := b.GetTarget()
-	if target == nil || target.Sign() <= 0 || target.Cmp(maxAllowedTarget) > 0 || !core.HashMeetsTarget(calcHash, target) {
-		return "", false
-	}
-	return calcHash, true
+	return target != nil && target.Sign() > 0 && target.Cmp(maxAllowedTarget) <= 0 && core.HashMeetsTarget(calcHash, target)
 }
 
 type pushBufferSession struct {
@@ -128,6 +160,10 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 	incomingBytes := 0
 	for i := range blocks {
 		if i > 0 && (blocks[i].Index != blocks[i-1].Index+1 || blocks[i].PrevHash != blocks[i-1].Hash) {
+			p.AddBanScore(remoteIP, 20)
+			return
+		}
+		if !headerFieldsWellFormed(&blocks[i]) {
 			p.AddBanScore(remoteIP, 20)
 			return
 		}

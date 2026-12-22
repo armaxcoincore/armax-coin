@@ -62,6 +62,12 @@ func DifficultyToTarget(difficulty int) *big.Int {
 	return new(big.Int).Rsh(MaxTarget256, shift)
 }
 
+// IsCanonicalTargetHex reports whether s has the only form a valid block uses for its Target field:
+// exactly 64 lowercase hex characters.
+func IsCanonicalTargetHex(s string) bool {
+	return len(s) == 64 && isLowerHex(s)
+}
+
 // TargetToDifficulty calculates the leading hex zero equivalent of a 256-bit target
 // for display and RPC telemetry.
 func TargetToDifficulty(target *big.Int) int {
