@@ -162,6 +162,21 @@ func TestPreCheckBlockStructure(t *testing.T) {
 	}
 }
 
+// TestPreCheckBlockStructureWithHash checks that a given header hash is used as is, that the block
+// must still claim it, and that an empty one is computed.
+func TestPreCheckBlockStructureWithHash(t *testing.T) {
+	bc := &Blockchain{}
+	b, calcHash := bindingTestBlock(t, bc.GetNetworkID(), bindingTestTxs(2))
+	for _, given := range []string{calcHash, ""} {
+		if got, err := bc.PreCheckBlockStructureWithHash(&b, given); err != nil || got != calcHash {
+			t.Fatalf("given %q: hash %q err %v, want %q", given, got, err, calcHash)
+		}
+	}
+	if _, err := bc.PreCheckBlockStructureWithHash(&b, strings.Repeat("0", 64)); err == nil {
+		t.Fatalf("block claiming another hash than the computed one passed")
+	}
+}
+
 // TestCheckHeaderBinding_DuplicatedTailKeepsHeader shows why a duplicated tail is treated as an
 // altered copy: it keeps the Merkle root, and with it the header hash, of the original block.
 func TestCheckHeaderBinding_DuplicatedTailKeepsHeader(t *testing.T) {
