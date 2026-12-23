@@ -223,6 +223,7 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 	p.Blockchain.Lock.RLock()
 	chain := p.Blockchain.Chain
 	currentLen := len(chain)
+	expectedTip := p.Blockchain.GetLatestBlockUnsafe().Hash // tip the candidate is judged against
 	if candidateBranch == nil {
 		// New or standalone push: drop the prefix we already have and require it to connect.
 		for len(blocks) > 0 && blocks[0].Index < currentLen && chain[blocks[0].Index].Hash == blocks[0].Hash {
@@ -275,10 +276,15 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 		for _, blk := range candidateBranch {
 			ok, addErr := p.Blockchain.ValidateAndAddBlockWithError(blk)
 			if !ok {
+				if p.tipMovedFrom(expectedTip) {
+					debugLogf("[P2P] PUSH_BLOCKS from %s stopped at #%d: the tip moved meanwhile: %v", remoteAddr, blk.Index, addErr)
+					return
+				}
 				p.handleBlockValidationError(remoteIP, p.boundBlockHash(&blk), addErr)
 				return
 			}
 			p.markBlockSeen(blk.Hash)
+			expectedTip = blk.Hash
 		}
 		tip := candidateBranch[len(candidateBranch)-1]
 		core.LogInfo(core.LogCategorySync, "Applied %d pushed blocks from %s, new height #%d", len(candidateBranch), remoteAddr, tip.Index)
@@ -306,7 +312,7 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 	dropSession()
 
 	if err := p.Blockchain.ResolveFork(effectiveAncestor, candidateBranch); err != nil {
-		if !strings.Contains(err.Error(), "chainwork") {
+		if !strings.Contains(err.Error(), "chainwork") && !p.tipMovedFrom(expectedTip) {
 			p.handleBlockValidationError(remoteIP, "", err)
 		}
 		debugLogf("[P2P] PUSH_BLOCKS from %s not applied: %v", remoteAddr, err)

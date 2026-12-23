@@ -54,10 +54,20 @@ const (
 	MaxOrphanTxs                  = 500              // Maximum pending out-of-order transactions [N-17]
 	MaxOrphanTxsPerPeer           = 25               // Maximum queued/in-flight orphan transactions per peer IP (prevents single-peer orphan flooding)
 	OrphanTxExpiry                = 10 * time.Minute // Out-of-order tx expiration window [N-17]
+	OrphanBlockExpiry             = 10 * time.Minute // Orphan block expiration window; an expired slot frees the sender's quota
 	DefaultBanDuration            = 12 * time.Hour   // Misbehavior ban duration (reduced from 24h to 12h) [v1.0.10]
 	MaxPeerInactivityDuration     = 2 * time.Hour    // Unresponsive non-seed peer eviction threshold [v1.0.10]
 	maxRebroadcastTxsPerCycle     = 100              // Cap mempool txs rebroadcast per sync cycle
 	maxConcurrentRebroadcasts     = 16               // Bounded worker pool for RebroadcastMempool
+)
+
+const (
+	// MaxOrphanTxNonceGap bounds how far ahead of the sender's next nonce an orphan transaction may
+	// be. No mempool holds more than MaxTxsPerSender pending transactions of one sender, so a relayed
+	// nonce is further ahead than that only while this node trails the relayer by a block or two.
+	MaxOrphanTxNonceGap = 2 * core.MaxTxsPerSender
+	// orphanTxScanDebounce is the minimum spacing of top-level orphan transaction scans [T5].
+	orphanTxScanDebounce = 100 * time.Millisecond
 )
 
 // extractSubnet derives the /24 IPv4 or /48 IPv6 subnet prefix for Sybil/Eclipse attack mitigation
@@ -334,8 +344,9 @@ type PeerServer struct {
 	seenLock                sync.Mutex
 	seenTxs                 map[string]time.Time // keyed by WitnessHashHex, so a re-encoded copy cannot shadow the original
 	seenBlks                map[string]time.Time
-	negativeBlks            map[string]time.Time // [T2] Bounded negative cache of invalid block digests
-	syncCooldowns           map[string]time.Time // [T3] Peer IP -> last sync trigger time
+	negativeBlks            map[string]time.Time     // [T2] Bounded negative cache of invalid block digests
+	inFlightBlks            map[string]chan struct{} // header hashes being processed; the channel closes when that finishes
+	syncCooldowns           map[string]time.Time     // [T3] Peer IP -> last sync trigger time
 	relayLock               sync.Mutex
 	relayedTxs              map[string]map[string]time.Time
 	syncMu                  sync.Mutex
@@ -358,6 +369,7 @@ type PeerServer struct {
 	orphanTxs               map[string]*orphanTxEntry    // [N-17] out-of-order pending transactions pool
 	orphanTxInFlight        map[string]int               // Per-peer IP pre-verify orphan tx reservations (bounds concurrent signature verification bursts)
 	lastOrphanScan          time.Time                    // [T5] Timestamp of last top-level orphan tx scan
+	orphanScanPending       bool                         // a debounced orphan tx scan is already scheduled
 	DisableSubnetLimit      bool                         // [N-12] Allow multiple connections from same subnet (LAN/testnet)
 	AllowPrivatePeers       bool                         // [N-05, N-16] Allow loopback and private IP addresses (LAN/testnet)
 	RequireTLS              bool                         // [N-08] Require strict TLS 1.3
@@ -1851,8 +1863,20 @@ func (p *PeerServer) isTxSeen(txHash string) bool {
 	if p.seenTxs == nil {
 		return false
 	}
-	_, exists := p.seenTxs[txHash]
+	seenAt, exists := p.seenTxs[txHash]
+	if exists && time.Since(seenAt) > seenTxTTL {
+		delete(p.seenTxs, txHash)
+		return false
+	}
 	return exists
+}
+
+// forgetTxSeen removes a transaction from the seen set once this node no longer holds it, so a
+// later relay of the same transaction is processed again instead of being dropped as a duplicate.
+func (p *PeerServer) forgetTxSeen(txHash string) {
+	p.seenLock.Lock()
+	defer p.seenLock.Unlock()
+	delete(p.seenTxs, txHash)
 }
 
 // evictOldestTimeMapEntries evicts oldest entries until len(m) <= targetMax (caller holds leaf lock).
@@ -2052,6 +2076,43 @@ func (p *PeerServer) isBlockSeenOrMark(blkHash string) bool {
 	return false
 }
 
+// claimBlock reserves blkHash for the caller, waiting while another goroutine processes a block
+// with the same header hash. The caller must check the seen, orphan, and negative sets after the
+// claim, since the previous holder may have just updated them. Waiting rather than dropping the
+// second copy matters when the first one was altered: its rejection says nothing about the hash,
+// and the second copy may be the valid block. The returned function releases the claim.
+func (p *PeerServer) claimBlock(blkHash string) (release func()) {
+	for {
+		p.seenLock.Lock()
+		busy, taken := p.inFlightBlks[blkHash]
+		if !taken {
+			if p.inFlightBlks == nil {
+				p.inFlightBlks = make(map[string]chan struct{})
+			}
+			done := make(chan struct{})
+			p.inFlightBlks[blkHash] = done
+			p.seenLock.Unlock()
+			return func() {
+				p.seenLock.Lock()
+				delete(p.inFlightBlks, blkHash)
+				p.seenLock.Unlock()
+				close(done)
+			}
+		}
+		p.seenLock.Unlock()
+		<-busy
+	}
+}
+
+// tipMovedFrom reports whether the chain tip is no longer tipHash. A block validated as the
+// successor of tipHash that failed after the tip moved failed because of the race, not because of
+// its content, so neither its hash nor its sender is penalised.
+func (p *PeerServer) tipMovedFrom(tipHash string) bool {
+	p.Blockchain.Lock.RLock()
+	defer p.Blockchain.Lock.RUnlock()
+	return p.Blockchain.GetLatestBlockUnsafe().Hash != tipHash
+}
+
 // isBlockNegativeCached checks whether a block hash is known to be invalid [T2].
 func (p *PeerServer) isBlockNegativeCached(blkHash string) bool {
 	p.seenLock.Lock()
@@ -2136,23 +2197,27 @@ func (p *PeerServer) addOrphanBlock(b core.Block, calcHash, peerIP string) bool 
 		return false
 	}
 
-	// If parent block is already known in our local chain, enforce exact ExpectedTarget [T3]
+	// If parent block is already known in our local chain, the height must follow it and the target
+	// must be exactly ExpectedTarget [T3]
 	if p.Blockchain != nil {
 		p.Blockchain.Lock.RLock()
 		// Unsafe variant: RLock is already held; a nested RLock deadlocks behind a pending writer.
 		if parentBlock, err := p.Blockchain.GetBlockByHashUnsafe(b.PrevHash); err == nil && parentBlock != nil {
-			if b.Index == parentBlock.Index+1 && b.Index > 0 {
-				chainPrefix := p.Blockchain.Chain
-				if b.Index <= len(chainPrefix) {
-					chainPrefix = chainPrefix[:b.Index]
-				}
-				expectedTarget := core.CalculateExpectedTargetForCandidate(chainPrefix, b.Index, b.Timestamp)
-				expectedTargetHex := fmt.Sprintf("%064x", expectedTarget)
-				if b.Target != expectedTargetHex || !core.HashMeetsTarget(calcHash, expectedTarget) {
-					p.Blockchain.Lock.RUnlock()
-					p.AddBanScore(peerIP, 20)
-					return false
-				}
+			if b.Index != parentBlock.Index+1 {
+				p.Blockchain.Lock.RUnlock()
+				p.AddBanScore(peerIP, 20)
+				return false
+			}
+			chainPrefix := p.Blockchain.Chain
+			if b.Index <= len(chainPrefix) {
+				chainPrefix = chainPrefix[:b.Index]
+			}
+			expectedTarget := core.CalculateExpectedTargetForCandidate(chainPrefix, b.Index, b.Timestamp)
+			expectedTargetHex := fmt.Sprintf("%064x", expectedTarget)
+			if b.Target != expectedTargetHex || !core.HashMeetsTarget(calcHash, expectedTarget) {
+				p.Blockchain.Lock.RUnlock()
+				p.AddBanScore(peerIP, 20)
+				return false
 			}
 		}
 		p.Blockchain.Lock.RUnlock()
@@ -2179,6 +2244,8 @@ func (p *PeerServer) addOrphanBlock(b core.Block, calcHash, peerIP string) bool 
 	if p.orphanBlocks == nil {
 		p.orphanBlocks = make(map[string]*orphanBlockEntry)
 	}
+	now := time.Now()
+	p.pruneOrphanBlocksLocked(now)
 
 	// Per-peer limit check [N-17]
 	peerCount := 0
@@ -2191,20 +2258,12 @@ func (p *PeerServer) addOrphanBlock(b core.Block, calcHash, peerIP string) bool 
 		return false
 	}
 
-	// Global LRU / FIFO limit [N-17]
+	// Global limit [N-17]
 	if len(p.orphanBlocks) >= MaxOrphanBlocks {
-		var oldestHash string
-		var oldestTime time.Time
-		first := true
-		for h, entry := range p.orphanBlocks {
-			if first || entry.AddedAt.Before(oldestTime) {
-				oldestHash = h
-				oldestTime = entry.AddedAt
-				first = false
-			}
-		}
-		if oldestHash != "" {
-			delete(p.orphanBlocks, oldestHash)
+		if victim, ok := fairEvictionVictim(p.orphanBlocks, func(e *orphanBlockEntry) (string, time.Time) {
+			return e.PeerIP, e.AddedAt
+		}); ok {
+			delete(p.orphanBlocks, victim)
 		}
 	}
 
@@ -2214,20 +2273,51 @@ func (p *PeerServer) addOrphanBlock(b core.Block, calcHash, peerIP string) bool 
 	p.orphanBlocks[calcHash] = &orphanBlockEntry{
 		Block:   b,
 		PeerIP:  peerIP,
-		AddedAt: time.Now(),
+		AddedAt: now,
 	}
 	return true
 }
 
-// HasOrphanBlock checks if an orphan block is present in buffer [N-17]
+// pruneOrphanBlocksLocked drops orphan blocks older than OrphanBlockExpiry; the caller holds
+// p.orphanLock. Without it, blocks whose parent never arrives would hold their sender's quota and
+// their memory until the buffer fills up.
+func (p *PeerServer) pruneOrphanBlocksLocked(now time.Time) {
+	for h, entry := range p.orphanBlocks {
+		if now.Sub(entry.AddedAt) > OrphanBlockExpiry {
+			delete(p.orphanBlocks, h)
+		}
+	}
+}
+
+// fairEvictionVictim returns the key of the oldest entry among those of the peer(s) holding the
+// most entries, so a peer filling a shared buffer displaces its own entries before those of
+// low-volume peers. info returns an entry's peer IP and insertion time.
+func fairEvictionVictim[E any](entries map[string]E, info func(E) (string, time.Time)) (string, bool) {
+	counts := make(map[string]int)
+	topCount := 0
+	for _, entry := range entries {
+		peer, _ := info(entry)
+		counts[peer]++
+		topCount = max(topCount, counts[peer])
+	}
+	var victim string
+	var oldest time.Time
+	found := false
+	for key, entry := range entries {
+		peer, addedAt := info(entry)
+		if counts[peer] == topCount && (!found || addedAt.Before(oldest)) {
+			victim, oldest, found = key, addedAt, true
+		}
+	}
+	return victim, found
+}
+
+// HasOrphanBlock checks if an unexpired orphan block is present in buffer [N-17]
 func (p *PeerServer) HasOrphanBlock(blkHash string) bool {
 	p.orphanLock.Lock()
 	defer p.orphanLock.Unlock()
-	if p.orphanBlocks == nil {
-		return false
-	}
-	_, ok := p.orphanBlocks[blkHash]
-	return ok
+	entry, ok := p.orphanBlocks[blkHash]
+	return ok && time.Since(entry.AddedAt) <= OrphanBlockExpiry
 }
 
 // processOrphans recursively attaches matching orphans whose PrevHash == parentHash [N-17]
@@ -2283,13 +2373,19 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 		return false
 	}
 
-	// Reject immediately if the block is already recorded in negative cache [T2]
-	if p.isBlockNegativeCached(calcHash) {
-		p.AddBanScore(remoteIP, 5)
+	// Several peers relay a new block at the same moment. Handle one copy at a time, so the others
+	// find it accepted instead of failing validation against a tip that already includes it.
+	release := p.claimBlock(calcHash)
+	defer release()
+
+	// A block this node holds is never misbehaviour, so this check precedes the negative cache.
+	if p.isBlockSeen(calcHash) || p.HasOrphanBlock(calcHash) {
 		return false
 	}
 
-	if p.isBlockSeen(calcHash) || p.HasOrphanBlock(calcHash) {
+	// Reject immediately if the block is already recorded in negative cache [T2]
+	if p.isBlockNegativeCached(calcHash) {
+		p.AddBanScore(remoteIP, 5)
 		return false
 	}
 
@@ -2339,22 +2435,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 			}
 			core.LogInfo(core.LogCategoryValidation, "Valid orphan block #%d cached from %s | prev: %s. Initiating catch-up sync...",
 				block.Index, remoteAddr, prevPrefix)
-
-			host := remoteIP
-			if h, _, err := net.SplitHostPort(remoteAddr); err == nil && h != "" {
-				host = h
-			}
-
-			// Only trigger sync if peer cooldown has elapsed [T3]
-			if p.canTriggerSync(host) {
-				var matchingPeers []string
-				for _, peer := range p.GetDialablePeers() {
-					if strings.HasPrefix(peer, host+":") {
-						matchingPeers = append(matchingPeers, peer)
-					}
-				}
-				p.launchCatchUpSync(host, matchingPeers)
-			}
+			p.triggerCatchUpSync(remoteIP, remoteAddr)
 			return true
 		}
 		// If orphan was rejected, do NOT trigger sync! [T3]
@@ -2369,21 +2450,7 @@ func (p *PeerServer) ProcessIncomingBlock(block core.Block, remoteIP string, rem
 				}
 				core.LogInfo(core.LogCategoryValidation, "Competing fork block #%d received from %s | hash: %s (local tip: #%d). Initiating fork sync...",
 					block.Index, remoteAddr, hashPrefix, latest.Index)
-
-				host := remoteIP
-				if h, _, err := net.SplitHostPort(remoteAddr); err == nil && h != "" {
-					host = h
-				}
-
-				if p.canTriggerSync(host) {
-					var matchingPeers []string
-					for _, peer := range p.GetDialablePeers() {
-						if strings.HasPrefix(peer, host+":") {
-							matchingPeers = append(matchingPeers, peer)
-						}
-					}
-					p.launchCatchUpSync(host, matchingPeers)
-				}
+				p.triggerCatchUpSync(remoteIP, remoteAddr)
 				return true
 			}
 		}
@@ -2407,6 +2474,21 @@ func (p *PeerServer) checkOrphanTxPolicy(tx *core.Transaction) error {
 	feeSize := core.FeeEffectiveTxSize(tx, nextHeight)
 	if minFee := core.CalculateMinMempoolFee(feeSize); tx.Fee < minFee {
 		return fmt.Errorf("fee %d below required relay fee %d for %d bytes", tx.Fee, minFee, feeSize)
+	}
+	return nil
+}
+
+// checkOrphanTxNonce reports why tx, refused by the mempool for its nonce, cannot be held until its
+// predecessors arrive. Only a nonce ahead of the sender's next one, by at most MaxOrphanTxNonceGap,
+// can become valid that way. A nonce equal to the next one passes: the predecessor was admitted
+// after the mempool refused tx.
+func (p *PeerServer) checkOrphanTxNonce(tx *core.Transaction) error {
+	next := p.Blockchain.GetPendingNonce(tx.Sender) + 1
+	if tx.Nonce < next {
+		return fmt.Errorf("nonce %d is already used (next: %d)", tx.Nonce, next)
+	}
+	if tx.Nonce-next > MaxOrphanTxNonceGap {
+		return fmt.Errorf("nonce %d is more than %d ahead of the next nonce %d", tx.Nonce, MaxOrphanTxNonceGap, next)
 	}
 	return nil
 }
@@ -2437,6 +2519,10 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 
 	// Hold out-of-order nonces in orphan pool bounded by global MaxOrphanTxs and per-peer MaxOrphanTxsPerPeer [N-17]
 	if strings.Contains(strings.ToLower(msg), "nonce") {
+		if err := p.checkOrphanTxNonce(&tx); err != nil {
+			core.LogWarn(core.LogCategoryMempool, "Rejected transaction %s from peer %s: %v", txHash, peerIP, err)
+			return false
+		}
 		if err := p.checkOrphanTxPolicy(&tx); err != nil {
 			core.LogWarn(core.LogCategoryMempool, "Rejected orphan transaction %s from peer %s: %v", txHash, peerIP, err)
 			return false
@@ -2498,9 +2584,7 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 			}
 
 			peerCount = 0
-			peerCounts := make(map[string]int)
 			for _, entry := range p.orphanTxs {
-				peerCounts[entry.PeerIP]++
 				if entry.PeerIP == peerIP {
 					peerCount++
 				}
@@ -2511,28 +2595,10 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 			}
 
 			if len(p.orphanTxs) >= MaxOrphanTxs {
-				// Fair global eviction: evict the oldest entry belonging to the top consumer IP(s).
-				topCount := 0
-				for _, cnt := range peerCounts {
-					if cnt > topCount {
-						topCount = cnt
-					}
-				}
-				var oldestHash string
-				var oldestTime time.Time
-				first := true
-				for h, entry := range p.orphanTxs {
-					if peerCounts[entry.PeerIP] != topCount {
-						continue
-					}
-					if first || entry.AddedAt.Before(oldestTime) {
-						oldestHash = h
-						oldestTime = entry.AddedAt
-						first = false
-					}
-				}
-				if oldestHash != "" {
-					delete(p.orphanTxs, oldestHash)
+				if victim, ok := fairEvictionVictim(p.orphanTxs, func(e *orphanTxEntry) (string, time.Time) {
+					return e.PeerIP, e.AddedAt
+				}); ok {
+					p.dropOrphanTxLocked(victim)
 				}
 			}
 			p.orphanTxs[txHash] = &orphanTxEntry{
@@ -2540,8 +2606,15 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 				PeerIP:  peerIP,
 				AddedAt: now,
 			}
-			p.orphanLock.Unlock()
+			// Marked under orphanLock, so a concurrent eviction of this entry cannot clear the
+			// mark before it is set and leave a transaction seen that is no longer held.
 			p.markTxSeen(seenKey)
+			p.orphanLock.Unlock()
+			// The predecessor may have been admitted, and its orphan scan finished, before this
+			// transaction entered the pool.
+			if p.Blockchain.GetPendingNonce(tx.Sender)+1 >= tx.Nonce {
+				p.processOrphanTxs()
+			}
 			return true
 		}
 	}
@@ -2562,6 +2635,52 @@ func (p *PeerServer) HasOrphanTx(txHash string) bool {
 	return ok
 }
 
+// dropOrphanTxLocked removes an orphan transaction this node gives up on and forgets it was seen,
+// so a later relay can be accepted. The caller holds p.orphanLock; seenLock is a leaf lock and may
+// be taken under it.
+func (p *PeerServer) dropOrphanTxLocked(txHash string) {
+	entry, ok := p.orphanTxs[txHash]
+	if !ok {
+		return
+	}
+	delete(p.orphanTxs, txHash)
+	p.forgetTxSeen(entry.Tx.WitnessHashHex())
+}
+
+// pruneOrphanTxsLocked drops orphan transactions older than OrphanTxExpiry; the caller holds
+// p.orphanLock.
+func (p *PeerServer) pruneOrphanTxsLocked(now time.Time) {
+	for h, entry := range p.orphanTxs {
+		if now.Sub(entry.AddedAt) > OrphanTxExpiry {
+			p.dropOrphanTxLocked(h)
+		}
+	}
+}
+
+// deferOrphanTxScan runs one orphan scan after delay. The caller has set p.orphanScanPending and
+// released p.orphanLock; the flag is cleared before the scan, or at once if the server is stopping.
+func (p *PeerServer) deferOrphanTxScan(delay time.Duration) {
+	clearPending := func() {
+		p.orphanLock.Lock()
+		p.orphanScanPending = false
+		p.orphanLock.Unlock()
+	}
+	quitCh := p.activeCycleQuitChan()
+	if !p.goTracked(func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			clearPending()
+			p.processOrphanTxs()
+		case <-quitCh:
+			clearPending()
+		}
+	}) {
+		clearPending()
+	}
+}
+
 // processOrphanTxs checks cached orphan transactions to see if any can now be added to mempool [N-17, T5]
 func (p *PeerServer) processOrphanTxs() {
 	p.processOrphanTxsWithDepth(0)
@@ -2577,25 +2696,41 @@ func (p *PeerServer) processOrphanTxsWithDepth(depth int) {
 		return
 	}
 	now := time.Now()
-	// Debounce top-level scan if triggered less than 100ms ago [T5]
-	if depth == 0 && now.Sub(p.lastOrphanScan) < 100*time.Millisecond {
+	// Debounce top-level scans [T5]. Requests within the window share one deferred scan, so orphans
+	// they unblock are not left waiting for an unrelated later admission.
+	if since := now.Sub(p.lastOrphanScan); depth == 0 && since < orphanTxScanDebounce {
+		alreadyPending := p.orphanScanPending
+		p.orphanScanPending = true
 		p.orphanLock.Unlock()
+		if !alreadyPending {
+			p.deferOrphanTxScan(orphanTxScanDebounce - since)
+		}
 		return
 	}
 	p.lastOrphanScan = now
 
-	var candidates []core.Transaction
-	for h, entry := range p.orphanTxs {
-		if now.Sub(entry.AddedAt) > OrphanTxExpiry {
-			delete(p.orphanTxs, h)
-			continue
-		}
+	p.pruneOrphanTxsLocked(now)
+	candidates := make([]core.Transaction, 0, len(p.orphanTxs))
+	for _, entry := range p.orphanTxs {
 		candidates = append(candidates, entry.Tx)
 	}
 	p.orphanLock.Unlock()
 
+	// In nonce order, one pass promotes a whole run of consecutive transactions of a sender.
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Nonce < candidates[j].Nonce })
+
 	promotedAny := false
 	for _, tx := range candidates {
+		// Transactions that are not next in line would only fail after a signature check.
+		if p.Blockchain.GetPendingNonce(tx.Sender)+1 != tx.Nonce {
+			if tx.Nonce <= p.Blockchain.GetAccountNonce(tx.Sender) {
+				// Its nonce was confirmed by another transaction. The seen mark is kept.
+				p.orphanLock.Lock()
+				delete(p.orphanTxs, tx.HashHex())
+				p.orphanLock.Unlock()
+			}
+			continue
+		}
 		success, _ := p.Blockchain.AddTransaction(tx)
 		if success {
 			p.orphanLock.Lock()
@@ -3025,12 +3160,24 @@ func (p *PeerServer) recordClockSkewViolation(ip string) {
 // but whose content the header does not commit to (core.ErrMutatedBlock) says nothing about
 // calcHash, since another copy with the same header may be valid; it is dropped without caching
 // the hash or adding ban score, so peers relaying the valid copy are not penalised. Copies whose
-// header is invalid on its own are junk and keep the normal penalty.
+// header is invalid on its own are junk and keep the normal penalty, but when the header is only
+// too far in the future the hash is not cached, because the block may become valid with time.
+//
+// b was validated as the successor of the tip. If the tip moved meanwhile, for example because the
+// same block arrived through a sync, the failure is a race and nobody is penalised.
 func (p *PeerServer) handleIncomingBlockRejection(remoteIP string, b *core.Block, calcHash string, err error) {
-	if bindErr := core.CheckHeaderBinding(b, calcHash, p.Blockchain.GetNetworkID()); bindErr != nil &&
-		p.Blockchain.HeaderExtendsTipWithWork(b, calcHash) {
-		debugLogf("[P2P] Dropped altered copy of block #%d from %s without penalty: %v (validation: %v)", b.Index, remoteIP, bindErr, err)
+	if p.tipMovedFrom(b.PrevHash) {
+		debugLogf("[P2P] Dropped block #%d from %s without penalty: the tip moved during validation: %v", b.Index, remoteIP, err)
 		return
+	}
+	if bindErr := core.CheckHeaderBinding(b, calcHash, p.Blockchain.GetNetworkID()); bindErr != nil {
+		if p.Blockchain.HeaderExtendsTipWithWork(b, calcHash) {
+			debugLogf("[P2P] Dropped altered copy of block #%d from %s without penalty: %v (validation: %v)", b.Index, remoteIP, bindErr, err)
+			return
+		}
+		if b.Timestamp > time.Now().Unix()+core.MaxFutureTimestampSeconds(b.Index) {
+			calcHash = ""
+		}
 	}
 	p.handleBlockValidationError(remoteIP, calcHash, err)
 }
@@ -6677,7 +6824,8 @@ func (p *PeerServer) startRuntimeMapGCWorker(cycle *serverCycle) {
 }
 
 // pruneStaleRuntimeMaps reclaims expired entries and enforces hard caps across runtime maps.
-// It acquires strictly one leaf lock at a time to eliminate cross-lock deadlock hazards.
+// It acquires one lock at a time to eliminate cross-lock deadlock hazards; the only nesting is the
+// leaf seenLock under orphanLock in step 5.
 func (p *PeerServer) pruneStaleRuntimeMaps() {
 	if p == nil {
 		return
@@ -6761,6 +6909,12 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 	p.relayLock.Lock()
 	p.pruneRelayedTxsLocked(now, maxRelayedTxs)
 	p.relayLock.Unlock()
+
+	// 5. Orphan block and transaction buffers (orphanLock, with seenLock nested for dropped txs)
+	p.orphanLock.Lock()
+	p.pruneOrphanBlocksLocked(now)
+	p.pruneOrphanTxsLocked(now)
+	p.orphanLock.Unlock()
 }
 
 func (p *PeerServer) getExistingOutboundSession(
