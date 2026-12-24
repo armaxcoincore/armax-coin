@@ -192,7 +192,7 @@ func TestIngestPeerAddresses_BatchesDiskPersistence(t *testing.T) {
 		gossip = append(gossip, fmt.Sprintf("198.51.%d.10:19333", 100+i))
 	}
 	before := ps.peerStoreWrites.Load()
-	ps.ingestPeerAddresses(gossip, "", nil)
+	ps.ingestPeerAddresses(gossip, "203.0.113.9", false, nil)
 	for _, addr := range gossip {
 		if !ps.HasPeer(addr) {
 			t.Fatalf("gossiped peer %s not added", addr)
@@ -204,7 +204,7 @@ func TestIngestPeerAddresses_BatchesDiskPersistence(t *testing.T) {
 
 	// A message that adds nothing new does not write at all.
 	before = ps.peerStoreWrites.Load()
-	ps.ingestPeerAddresses(gossip, "", nil)
+	ps.ingestPeerAddresses(gossip, "203.0.113.9", false, nil)
 	if writes := ps.peerStoreWrites.Load() - before; writes != 0 {
 		t.Fatalf("PEERS_LIST of known peers wrote the peer store %d times, want 0", writes)
 	}
@@ -219,7 +219,7 @@ func TestIngestPeerAddresses_BatchesDiskPersistence(t *testing.T) {
 		{Address: "10.1.2.3:19333"},
 		{Address: "203.0.113.20:19333"},
 		{Address: "192.0.2.30:19333"},
-	}, nil)
+	}, "203.0.113.9", nil)
 	if writes := ps.peerStoreWrites.Load() - before; writes != 1 {
 		t.Fatalf("DHT_NODES wrote the peer store %d times, want 1", writes)
 	}

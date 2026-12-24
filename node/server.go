@@ -2358,7 +2358,7 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 		doneCh:     make(chan error, 1),
 	}
 
-	peerServer.MarkConfiguredSeeds(origSeeds)
+	peerServer.recordSeedPeers(origSeeds)
 	go peerServer.StartServer()
 	if len(origSeeds) > 0 {
 		handle.startSeedLookup(origSeeds)

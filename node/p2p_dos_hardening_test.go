@@ -32,6 +32,17 @@ func waitForServerRunning(t *testing.T, ps *PeerServer, timeout time.Duration) {
 	t.Fatalf("PeerServer did not reach ServerStateRunning within %v (state=%v)", timeout, ps.GetState())
 }
 
+// storeVerifiedPeers adds addrs to the address book as peers that completed a handshake, without
+// applying the address book limits.
+func storeVerifiedPeers(ps *PeerServer, addrs ...string) {
+	ps.Lock.Lock()
+	defer ps.Lock.Unlock()
+	for _, addr := range addrs {
+		ps.triedPeers[addr] = &PeerInfo{Address: addr, LastSeen: time.Now(), NetworkID: ps.getNetworkIDLocked()}
+	}
+	ps.rebuildPeersListLocked()
+}
+
 func appendTestDiff1Chain(t *testing.T, bc *core.Blockchain, count int, miner string) []core.Block {
 	t.Helper()
 	bc.Lock.Lock()
@@ -1352,11 +1363,7 @@ func TestP2P_RebroadcastMempool_DedupAndBoundedWorkers(t *testing.T) {
 		}
 	}
 
-	ps.Lock.Lock()
-	ps.Peers = []string{addrB, addrC}
-	ps.dialablePeers = []string{addrB, addrC}
-	ps.Lock.Unlock()
-
+	storeVerifiedPeers(ps, addrB, addrC)
 	ps.RebroadcastMempool()
 
 	// Wait briefly for in-flight writes on peerC's TCP socket to flush to listener counter.

@@ -69,7 +69,6 @@ func TestSyncGate_BlocksMineAndGetBlockTemplateUntilSynced(t *testing.T) {
 	psFresh := NewPeerServer(portFresh, bcFresh, freshDir, "ARMX-TESTNET-1")
 	psFresh.AllowPrivatePeers = true
 	psFresh.RequireTLS = false
-	psFresh.MarkConfiguredSeeds([]string{pubAddr})
 	psFresh.SetSeedPeers([]string{pubAddr})
 	RegisterPeerServer(psFresh)
 	defer func() {
@@ -192,7 +191,7 @@ func TestSyncGate_DoesNotBlockRegtestOrPeerlessTests(t *testing.T) {
 	bcReg := core.NewBlockchain(1)
 	defer bcReg.Close()
 	psReg := NewPeerServer(getFreePort(t), bcReg, t.TempDir(), "ARMX-REGTEST-1")
-	psReg.MarkConfiguredSeeds([]string{"127.0.0.1:29999"})
+	psReg.recordSeedPeers([]string{"127.0.0.1:29999"})
 	if st := psReg.GetSyncStatus(); !st.Synced {
 		t.Fatalf("expected regtest to remain mineable without waiting for seeds, got %+v", st)
 	}

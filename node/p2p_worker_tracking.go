@@ -11,8 +11,9 @@ const (
 	// A push serializes up to MaxPushBatchBytes per peer, so the bound keeps memory and upload
 	// bandwidth predictable when many peers lag behind at once.
 	MaxConcurrentChainPushes = 4
-	// maxConcurrentRelaySends bounds the in-flight sends of one block or transaction relay.
-	maxConcurrentRelaySends = 16
+	// maxConcurrentRelaySends bounds the in-flight sends of one block or transaction relay and of a
+	// mempool rebroadcast. More sends than outbound slots would only displace each other's sessions.
+	maxConcurrentRelaySends = MaxOutboundPeersDefault
 	// maxConcurrentMempoolQueries bounds parallel GET_MEMPOOL queries in SyncMempool.
 	maxConcurrentMempoolQueries = 4
 )
