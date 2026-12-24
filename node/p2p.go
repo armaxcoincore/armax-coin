@@ -347,6 +347,7 @@ type PeerServer struct {
 	syncCooldowns           map[string]time.Time     // [T3] Peer IP -> last sync trigger time
 	relayLock               sync.Mutex
 	relayedTxs              map[string]map[string]time.Time
+	txSendSchedule          map[string]time.Time // peer -> end of the send slots reserved so far (relayLock), see reserveTxSend
 	syncMu                  sync.Mutex
 	syncingHosts            map[string]bool // host -> whether the running sync holds the sync gate
 	rebroadcastMu           sync.Mutex
@@ -381,8 +382,8 @@ type PeerServer struct {
 	pendingTOFU             map[string]*pendingPin       // [P1 Final Fix] In-flight first-contact persistence attempts per peer
 	failedPins              map[string]string            // [P1 Final Fix] peerAddr -> cert fingerprint that failed persistence; prevents silent repinning
 	banLock                 sync.RWMutex                 // [N-15] Ban and rate limit mutex
-	banScores               map[string]int               // [N-15] Misbehavior ban scores per IP
-	bannedIPs               map[string]time.Time         // [N-15] Active IP bans and expiry
+	banScores               map[string]banScoreEntry     // [N-15] Misbehavior ban scores per IP
+	bannedIPs               map[string]time.Time         // [N-15] Active IP bans and expiry (<= maxBannedIPs)
 	skewStrikes             map[string][]time.Time       // [F-04] Timestamp strikes for minor clock skew
 	banFileMu               sync.Mutex                   // serializes writes of bans.json
 	banPersistWg            sync.WaitGroup               // tracks async persistBans writes for clean shutdown
@@ -405,6 +406,7 @@ type PeerServer struct {
 	seedHostResolvedIPs     map[string][]string            // normalized seed host:port -> last resolved ip:port endpoints
 	seedIPPins              map[string]map[string]struct{} // normalized resolved ip:port -> set of distinct pinned SPKI fps
 	rateTrackers            map[string]*peerRateTracker    // [N-15] Token bucket and endpoint trackers
+	handshakeTrackers       map[string]tokenBucket         // inbound connection attempts per subnet (banLock)
 	BlockRangeBurst         float64                        // Configurable burst for GET_BLOCK_RANGE (token-bucket limiter; default 120.0)
 	BlockRangeRefillRate    float64                        // Configurable refill rate/sec for GET_BLOCK_RANGE (default 20.0)
 	listener                net.Listener                   // [T-06] Active TCP listener
@@ -450,6 +452,7 @@ type PeerServer struct {
 	largePayloadNotify chan struct{}
 	pushDecompressMu   sync.Mutex
 	pushDecompressSem  chan struct{}
+	rangeCompressSem   chan struct{} // slots of compressRange (created under pushDecompressMu)
 }
 
 // SyncStatus describes whether the P2P node is caught up enough to safely mine public blocks.
@@ -493,8 +496,8 @@ type peerRateTracker struct {
 	lastForkpointRefill  time.Time
 	mempoolTokens        float64
 	lastMempoolRefill    time.Time
-	handshakeTokens      float64 // inbound connection attempts, charged before the TLS handshake
-	lastHandshakeRefill  time.Time
+	newTx                tokenBucket // NEW_TX messages that are processed
+	newTxExcess          tokenBucket // NEW_TX messages above that limit that are dropped without ban score
 }
 
 func (tr *peerRateTracker) lastActive() time.Time {
@@ -507,46 +510,13 @@ func (tr *peerRateTracker) lastActive() time.Time {
 		tr.lastBlockRangeRefill,
 		tr.lastForkpointRefill,
 		tr.lastMempoolRefill,
-		tr.lastHandshakeRefill,
+		tr.newTx.last,
 	} {
 		if ts.After(latest) {
 			latest = ts
 		}
 	}
 	return latest
-}
-
-const (
-	// inboundHandshakeMsgType is the AllowMessage bucket for inbound connection attempts.
-	inboundHandshakeMsgType = "INBOUND_HANDSHAKE"
-	// inboundHandshakeBurst and inboundHandshakeRefillPerSec bound inbound attempts per subnet.
-	inboundHandshakeBurst        = 30.0
-	inboundHandshakeRefillPerSec = 5.0
-)
-
-// inboundHandshakeKeyPrefix marks rateTrackers entries that hold a subnet's inbound handshake
-// bucket, so they can never collide with a per-IP message tracker.
-const inboundHandshakeKeyPrefix = "handshake-subnet|"
-
-// allowInboundHandshake charges one inbound connection attempt to the remote subnet (/24 IPv4,
-// /48 IPv6, the same grouping as tryReserveInboundSlot) before any TLS work.
-//
-// The bucket is per subnet, not per IP: one tracker per raw TCP connect from a fresh IP let an
-// attacker rotating through IPv6 addresses fill rateTrackers, force a full sweep and sort under
-// banLock on every new connection, and get a fresh burst after each eviction. Whitelisted hosts
-// and disabled rate limiting are honoured, and an actively banned host is refused.
-func (p *PeerServer) allowInboundHandshake(remoteAddr string) bool {
-	host := extractHost(remoteAddr)
-	if p.isRateLimitDisabled() || p.isWhitelisted(host) {
-		return true
-	}
-	p.banLock.Lock()
-	banned := p.isIPActivelyBannedLocked(host, time.Now())
-	p.banLock.Unlock()
-	if banned {
-		return false
-	}
-	return p.AllowMessage(inboundHandshakeKeyPrefix+extractSubnet(remoteAddr), inboundHandshakeMsgType)
 }
 
 const (
@@ -1940,7 +1910,7 @@ func (p *PeerServer) markTxSeen(txHash string) {
 			}
 		}
 		if len(p.seenTxs) >= maxSeenTxs {
-			evictOldestTimeMapEntries(p.seenTxs, maxSeenTxs-1)
+			evictOldestTimeMapEntries(p.seenTxs, batchEvictionTarget(maxSeenTxs))
 		}
 	}
 	p.seenTxs[txHash] = now
@@ -1948,7 +1918,8 @@ func (p *PeerServer) markTxSeen(txHash string) {
 
 const txRelayRetryTTL = 10 * time.Minute
 
-// pruneRelayedTxsLocked purges expired relay claims and enforces targetMax under p.relayLock.
+// pruneRelayedTxsLocked purges expired relay claims and, when more than targetMax transactions remain,
+// evicts the oldest down to batchEvictionTarget(targetMax). The caller holds p.relayLock.
 func (p *PeerServer) pruneRelayedTxsLocked(now time.Time, targetMax int) {
 	if len(p.relayedTxs) == 0 {
 		return
@@ -1984,7 +1955,7 @@ func (p *PeerServer) pruneRelayedTxsLocked(now time.Time, targetMax int) {
 			}
 			return buckets[i].hash < buckets[j].hash
 		})
-		excess := len(p.relayedTxs) - targetMax
+		excess := len(p.relayedTxs) - batchEvictionTarget(targetMax)
 		for i := 0; i < excess && i < len(buckets); i++ {
 			delete(p.relayedTxs, buckets[i].hash)
 		}
@@ -2079,7 +2050,7 @@ func (p *PeerServer) markBlockSeen(blkHash string) {
 			}
 		}
 		if len(p.seenBlks) >= maxSeenBlks {
-			evictOldestTimeMapEntries(p.seenBlks, maxSeenBlks-1)
+			evictOldestTimeMapEntries(p.seenBlks, batchEvictionTarget(maxSeenBlks))
 		}
 	}
 	p.seenBlks[blkHash] = now
@@ -2529,6 +2500,19 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 		return false
 	}
 
+	// Signing is randomized, so a sender can make any number of valid copies of one transaction that
+	// differ only in their signature. Copies of a transaction this node already holds are dropped
+	// before the signature check. A held orphan has passed that check itself, so it cannot hide a
+	// valid copy; the copy is not marked seen, because it was not checked.
+	if p.HasOrphanTx(txHash) {
+		return true
+	}
+	if next := p.Blockchain.GetPendingNonce(tx.Sender) + 1; tx.Nonce < next {
+		core.LogDebug(core.LogCategoryMempool, "Dropped transaction %s from peer %s: nonce %d is already used (next: %d)",
+			txHash, peerIP, tx.Nonce, next)
+		return false
+	}
+
 	success, msg := p.Blockchain.AddTransaction(tx)
 	if success {
 		core.LogInfo(core.LogCategoryMempool, "Accepted transaction %s from peer %s",
@@ -2540,8 +2524,13 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 		return true
 	}
 
-	// Hold out-of-order nonces in orphan pool bounded by global MaxOrphanTxs and per-peer MaxOrphanTxsPerPeer [N-17]
-	if strings.Contains(strings.ToLower(msg), "nonce") {
+	if msg == core.TxRejectInvalidSignature && peerIP != "" {
+		p.AddBanScore(extractHost(peerIP), invalidTxSignatureBanScore)
+	}
+
+	// Hold out-of-order nonces in orphan pool bounded by global MaxOrphanTxs and per-peer MaxOrphanTxsPerPeer [N-17].
+	// Only this message says that every other check passed; other messages can quote fields of tx.
+	if strings.HasPrefix(msg, core.TxRejectNoncePrefix) {
 		if err := p.checkOrphanTxNonce(&tx); err != nil {
 			core.LogWarn(core.LogCategoryMempool, "Rejected transaction %s from peer %s: %v", txHash, peerIP, err)
 			return false
@@ -2775,10 +2764,7 @@ func (p *PeerServer) processOrphanTxsWithDepth(depth int) {
 func (p *PeerServer) GetBanScore(ip string) int {
 	p.banLock.RLock()
 	defer p.banLock.RUnlock()
-	if p.banScores == nil {
-		return 0
-	}
-	return p.banScores[ip]
+	return p.banScores[ip].score
 }
 
 // GetNetworkID returns the synchronized network protocol ID for this PeerServer instance [C-33].
@@ -2869,7 +2855,7 @@ func NewPeerServer(port string, bc *core.Blockchain, opts ...string) *PeerServer
 		expectedChains:      make(map[string]time.Time),
 		orphanBlocks:        make(map[string]*orphanBlockEntry),
 		orphanTxs:           make(map[string]*orphanTxEntry),
-		banScores:           make(map[string]int),
+		banScores:           make(map[string]banScoreEntry),
 		bannedIPs:           make(map[string]time.Time),
 		skewStrikes:         make(map[string][]time.Time),
 		whitelistIPs:        make(map[string]struct{}),
@@ -3025,7 +3011,8 @@ func (p *PeerServer) isIPActivelyBannedLocked(ip string, now time.Time) bool {
 	return ok && now.Before(exp)
 }
 
-// pruneRateTrackersLocked sweeps idle non-banned rateTrackers and enforces targetMax under p.banLock.
+// pruneRateTrackersLocked sweeps idle non-banned rateTrackers and, when more than targetMax remain,
+// evicts the least recently active down to batchEvictionTarget(targetMax). The caller holds p.banLock.
 func (p *PeerServer) pruneRateTrackersLocked(now time.Time, targetMax int) {
 	if len(p.rateTrackers) == 0 {
 		return
@@ -3063,29 +3050,26 @@ func (p *PeerServer) pruneRateTrackersLocked(now time.Time, targetMax int) {
 			return list[i].ip < list[j].ip
 		})
 	}
+	keep := batchEvictionTarget(targetMax)
 	sortByAge(nonBanned)
-	for i := 0; i < len(nonBanned) && len(p.rateTrackers) > targetMax; i++ {
+	for i := 0; i < len(nonBanned) && len(p.rateTrackers) > keep; i++ {
 		delete(p.rateTrackers, nonBanned[i].ip)
 	}
 	if len(p.rateTrackers) > targetMax && len(banned) > 0 {
 		sortByAge(banned)
-		for i := 0; i < len(banned) && len(p.rateTrackers) > targetMax; i++ {
+		for i := 0; i < len(banned) && len(p.rateTrackers) > keep; i++ {
 			delete(p.rateTrackers, banned[i].ip)
 		}
 	}
 }
 
-// pruneBanScoresLocked removes idle non-banned banScores and enforces maxBanScores under p.banLock.
+// pruneBanScoresLocked removes the expired scores of IPs that are not banned and, when more than
+// maxBanScores remain, evicts the lowest down to batchEvictionTarget(maxBanScores). A score lives on
+// its own clock, not on that of rateTrackers: malformed or foreign messages add score without ever
+// creating a tracker. The caller holds p.banLock.
 func (p *PeerServer) pruneBanScoresLocked(now time.Time) {
-	if len(p.banScores) == 0 {
-		return
-	}
-	for ip := range p.banScores {
-		if p.isIPActivelyBannedLocked(ip, now) {
-			continue
-		}
-		tr := p.rateTrackers[ip]
-		if tr == nil || now.Sub(tr.lastActive()) >= banScoreIdleTTL {
+	for ip, entry := range p.banScores {
+		if entry.expired(now) && !p.isIPActivelyBannedLocked(ip, now) {
 			delete(p.banScores, ip)
 		}
 	}
@@ -3093,49 +3077,41 @@ func (p *PeerServer) pruneBanScoresLocked(now time.Time) {
 		return
 	}
 	type scoreEntry struct {
-		ip    string
-		score int
+		ip string
+		banScoreEntry
 	}
 	candidates := make([]scoreEntry, 0, len(p.banScores))
-	for ip, score := range p.banScores {
+	for ip, entry := range p.banScores {
 		if p.isIPActivelyBannedLocked(ip, now) {
 			continue
 		}
-		candidates = append(candidates, scoreEntry{ip: ip, score: score})
+		candidates = append(candidates, scoreEntry{ip, entry})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].score != candidates[j].score {
-			return candidates[i].score < candidates[j].score
+		a, b := candidates[i], candidates[j]
+		if a.score != b.score {
+			return a.score < b.score
 		}
-		return candidates[i].ip < candidates[j].ip
+		if !a.updated.Equal(b.updated) {
+			return a.updated.Before(b.updated)
+		}
+		return a.ip < b.ip
 	})
-	for i := 0; i < len(candidates) && len(p.banScores) > maxBanScores; i++ {
+	keep := batchEvictionTarget(maxBanScores)
+	for i := 0; i < len(candidates) && len(p.banScores) > keep; i++ {
 		delete(p.banScores, candidates[i].ip)
 	}
 }
 
-// AddBanScore increments the misbehavior score of an IP and bans it for 24h if threshold >= 100 [N-15]
+// AddBanScore increments the misbehavior score of an IP and bans it for DefaultBanDuration once the
+// score reaches banScoreThreshold [N-15]
 func (p *PeerServer) AddBanScore(ip string, score int) {
 	if p.isRateLimitDisabled() || p.isWhitelisted(ip) {
 		return
 	}
 	p.banLock.Lock()
 	defer p.banLock.Unlock()
-	if p.banScores == nil {
-		p.banScores = make(map[string]int)
-	}
-	if p.bannedIPs == nil {
-		p.bannedIPs = make(map[string]time.Time)
-	}
-	now := time.Now()
-	p.banScores[ip] += score
-	if p.banScores[ip] >= 100 {
-		p.banIPLocked(ip, now.Add(DefaultBanDuration))
-		fmt.Printf("[P2P] [!] Banned peer IP %s for 12h (ban score: %d)\n", ip, p.banScores[ip])
-	}
-	if len(p.banScores) > maxBanScores {
-		p.pruneBanScoresLocked(now)
-	}
+	p.addBanScoreLocked(ip, score, time.Now())
 }
 
 // recordClockSkewViolation records a Tier 2 clock skew infraction (31s - 600s) [F-04].
@@ -3161,20 +3137,7 @@ func (p *PeerServer) recordClockSkewViolation(ip string) {
 	active = append(active, now)
 	p.skewStrikes[ip] = active
 	if len(active) >= 3 {
-		if p.banScores == nil {
-			p.banScores = make(map[string]int)
-		}
-		p.banScores[ip] += 2
-		if p.banScores[ip] >= 100 {
-			if p.bannedIPs == nil {
-				p.bannedIPs = make(map[string]time.Time)
-			}
-			p.banIPLocked(ip, now.Add(DefaultBanDuration))
-			fmt.Printf("[P2P] [!] Banned peer IP %s for 12h (ban score: %d)\n", ip, p.banScores[ip])
-		}
-		if len(p.banScores) > maxBanScores {
-			p.pruneBanScoresLocked(now)
-		}
+		p.addBanScoreLocked(ip, 2, now)
 	}
 }
 
@@ -3262,7 +3225,9 @@ func (p *PeerServer) IsBanned(ip string) bool {
 	return false
 }
 
-// AllowMessage checks token bucket (20 msgs/s) and specific endpoint limits (GET_BLOCK_RANGE 5/min, GET_FORKPOINT 5/min) [N-15]
+// AllowMessage charges one message to the token buckets of ip. NEW_TX, NEW_BLOCK, GET_BLOCK_RANGE,
+// GET_FORKPOINT and GET_MEMPOOL have their own bucket; every other type shares a general one (burst
+// 30, 20 msgs/s) [N-15]
 func (p *PeerServer) AllowMessage(ip string, msgType string) bool {
 	if p.isRateLimitDisabled() || p.isWhitelisted(ip) {
 		return true
@@ -3300,29 +3265,12 @@ func (p *PeerServer) AllowMessage(ip string, msgType string) bool {
 			lastForkpointRefill:  now,
 			mempoolTokens:        6.0,
 			lastMempoolRefill:    now,
-			handshakeTokens:      inboundHandshakeBurst,
-			lastHandshakeRefill:  now,
 		}
 		p.rateTrackers[ip] = tracker
 	}
 
-	// Inbound connection attempts per subnet (see allowInboundHandshake), checked before any TLS work (ML-KEM and signature
-	// operations make the handshake the most expensive step for an unauthenticated peer).
-	// Exhaustion only refuses the connection; it does not add ban score, so NAT'd honest peers
-	// recover as the bucket refills.
-	if msgType == inboundHandshakeMsgType {
-		if elapsed := now.Sub(tracker.lastHandshakeRefill).Seconds(); elapsed > 0 {
-			tracker.handshakeTokens += elapsed * inboundHandshakeRefillPerSec
-			if tracker.handshakeTokens > inboundHandshakeBurst {
-				tracker.handshakeTokens = inboundHandshakeBurst
-			}
-			tracker.lastHandshakeRefill = now
-		}
-		if tracker.handshakeTokens < 1.0 {
-			return false
-		}
-		tracker.handshakeTokens -= 1.0
-		return true
+	if msgType == "NEW_TX" {
+		return p.allowNewTxLocked(ip, tracker, now)
 	}
 
 	// Dedicated token bucket for NEW_BLOCK messages during block sync [T1]
@@ -3337,19 +3285,7 @@ func (p *PeerServer) AllowMessage(ip string, msgType string) bool {
 			tracker.lastBlockRefill = now
 		}
 		if tracker.blockTokens < 1.0 {
-			if p.banScores == nil {
-				p.banScores = make(map[string]int)
-			}
-			p.banScores[ip] += 5
-			if p.banScores[ip] >= 100 {
-				if p.bannedIPs == nil {
-					p.bannedIPs = make(map[string]time.Time)
-				}
-				p.banIPLocked(ip, now.Add(DefaultBanDuration))
-			}
-			if len(p.banScores) > maxBanScores {
-				p.pruneBanScoresLocked(now)
-			}
+			p.addBanScoreLocked(ip, 5, now)
 			return false
 		}
 		tracker.blockTokens -= 1.0
@@ -3425,19 +3361,7 @@ func (p *PeerServer) AllowMessage(ip string, msgType string) bool {
 
 	if tracker.tokens < 1.0 {
 		// Rate limited on global packet rate
-		if p.banScores == nil {
-			p.banScores = make(map[string]int)
-		}
-		p.banScores[ip] += 5
-		if p.banScores[ip] >= 100 {
-			if p.bannedIPs == nil {
-				p.bannedIPs = make(map[string]time.Time)
-			}
-			p.banIPLocked(ip, now.Add(DefaultBanDuration))
-		}
-		if len(p.banScores) > maxBanScores {
-			p.pruneBanScoresLocked(now)
-		}
+		p.addBanScoreLocked(ip, 5, now)
 		return false
 	}
 	tracker.tokens -= 1.0
@@ -4983,7 +4907,12 @@ func (p *PeerServer) acquirePushDecompressSlot(deadline time.Time, quitCh <-chan
 	}
 	sem := p.pushDecompressSem
 	p.pushDecompressMu.Unlock()
+	return acquireSlot(sem, deadline, quitCh)
+}
 
+// acquireSlot takes a slot of sem, waiting at most LargePayloadAcquireTimeout and not beyond a
+// non-zero deadline. The returned function frees the slot and may be called more than once.
+func acquireSlot(sem chan struct{}, deadline time.Time, quitCh <-chan struct{}) (func(), bool) {
 	select {
 	case <-quitCh:
 		return func() {}, false
@@ -5393,7 +5322,7 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 			// Send response containing the real upper bound (end) processed
 			resp := BlockRangeResponse{FromIndex: req.FromIndex, ToIndex: end, Blocks: blocks}
 			if acceptsDeflate(req.Accept) {
-				if z := compressBlocks(blocks); z != "" {
+				if z := p.compressRange(blocks, sess.deadline, sess.quitCh); z != "" {
 					resp.Blocks, resp.Enc, resp.Z = nil, encDeflate, z
 				}
 			}
@@ -5485,15 +5414,9 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 		}
 
 	case "MEMPOOL_RESPONSE":
-		if len(msg.Payload) == 0 {
-			return true
-		}
-		// Only the first maxMempoolResponseTxs entries are decoded [T5].
-		if txList, err := decodeJSONArrayPrefix[core.Transaction](msg.Payload, maxMempoolResponseTxs); err == nil {
-			for _, tx := range txList {
-				p.ProcessIncomingTx(tx, sess.remoteIP)
-			}
-		}
+		// Ignored: SyncMempool asks only over its own outbound sessions, where QueryPeer reads the
+		// answer. One that arrives here was not requested, and processing it would let a single
+		// message carry many transactions past the NEW_TX limit.
 
 	case "GET_PEERS":
 		allPeers := p.GetDialablePeers()
@@ -6853,11 +6776,7 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 
 	// 1. Ban & rate-limiting state (banLock)
 	p.banLock.Lock()
-	for ip, exp := range p.bannedIPs {
-		if !now.Before(exp) {
-			delete(p.bannedIPs, ip)
-		}
-	}
+	p.pruneBannedIPsLocked(now)
 	cutoff := now.Add(-skewStrikeWindow)
 	for ip, strikes := range p.skewStrikes {
 		active := strikes[:0]
@@ -6873,6 +6792,7 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 		}
 	}
 	p.pruneRateTrackersLocked(now, maxRateTrackers)
+	p.pruneHandshakeTrackersLocked(now)
 	p.pruneBanScoresLocked(now)
 	p.banLock.Unlock()
 
@@ -6921,9 +6841,14 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 	p.pruneInboundProbeBudgetsLocked(now)
 	p.reachabilityMu.Unlock()
 
-	// 4. Transaction relay attempt claims (relayLock)
+	// 4. Transaction relay attempt claims and send schedules (relayLock)
 	p.relayLock.Lock()
 	p.pruneRelayedTxsLocked(now, maxRelayedTxs)
+	for peer, end := range p.txSendSchedule {
+		if !end.After(now) {
+			delete(p.txSendSchedule, peer)
+		}
+	}
 	p.relayLock.Unlock()
 
 	// 5. Orphan block and transaction buffers (orphanLock, with seenLock nested for dropped txs)
@@ -7026,7 +6951,7 @@ func (p *PeerServer) BroadcastTransaction(peerAddresses []string, tx core.Transa
 			if p.isShuttingDown() {
 				return
 			}
-			_ = p.SendMessage(target, msg)
+			_ = p.sendTransaction(target, msg)
 		}(peer, done)
 	}
 }
@@ -7097,6 +7022,9 @@ func (p *PeerServer) SyncMempool() {
 				}
 				if txList, err := decodeJSONArrayPrefix[core.Transaction](b, maxMempoolResponseTxs); err == nil {
 					for _, tx := range txList {
+						if p.isShuttingDown() || p.isPeerBanned(peer) {
+							return
+						}
 						p.ProcessIncomingTx(tx, peer)
 					}
 				}
@@ -7135,57 +7063,36 @@ func (p *PeerServer) RebroadcastMempool() {
 		return
 	}
 
-	netID := p.GetNetworkID()
+	txHashes := make([]string, len(mempoolCopy))
+	for i := range mempoolCopy {
+		txHashes[i] = mempoolCopy[i].HashHex()
+	}
+
+	// One worker per peer sends in mempool order, so consecutive transactions of a sender arrive in
+	// nonce order and the wait between two sends does not hold up the other peers.
 	quitCh := p.activeCycleQuitChan()
 	sem := make(chan struct{}, maxConcurrentRelaySends)
 	var wg sync.WaitGroup
-
-	for _, tx := range mempoolCopy {
-		if p.isShuttingDown() {
-			break
+	defer wg.Wait()
+	for _, peer := range peers {
+		select {
+		case sem <- struct{}{}:
+		case <-quitCh:
+			return
 		}
-		txHash := tx.HashHex()
-		for _, peer := range peers {
-			if p.isShuttingDown() {
-				break
-			}
-			claimTime, claimed := p.claimTxRelay(txHash, peer)
-			if !claimed {
-				continue
-			}
-			done, admitted := p.registerOutboundWork()
-			if !admitted {
-				p.releaseTxRelay(txHash, peer, claimTime)
-				wg.Wait()
-				return
-			}
-			select {
-			case sem <- struct{}{}:
-			case <-quitCh:
-				p.releaseTxRelay(txHash, peer, claimTime)
-				done()
-				wg.Wait()
-				return
-			}
-
-			wg.Add(1)
-			go func(target string, transaction core.Transaction, h string, cTime time.Time, doneFunc func()) {
-				defer func() {
-					<-sem
-					doneFunc()
-					wg.Done()
-				}()
-				if p.isShuttingDown() {
-					p.releaseTxRelay(h, target, cTime)
-					return
-				}
-				if err := p.SendMessage(target, Message{NetworkID: netID, Type: "NEW_TX", Payload: transaction}); err != nil {
-					p.releaseTxRelay(h, target, cTime)
-				}
-			}(peer, tx, txHash, claimTime, done)
+		wg.Add(1)
+		if !p.goTracked(func() {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			p.rebroadcastTo(peer, mempoolCopy, txHashes)
+		}) {
+			<-sem
+			wg.Done()
+			return
 		}
 	}
-	wg.Wait()
 }
 
 // RelayTransaction relays a transaction asynchronously to eligible peers [v1.0.6].
@@ -7231,7 +7138,7 @@ func (p *PeerServer) RelayTransaction(
 			release(target)
 			return
 		}
-		if err := p.SendMessage(target, msg); err != nil {
+		if err := p.sendTransaction(target, msg); err != nil {
 			core.LogDebug(core.LogCategoryNet, "Failed to relay transaction %s to peer %s: %v", txHash, target, err)
 			release(target)
 			return

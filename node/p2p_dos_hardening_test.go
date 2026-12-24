@@ -475,7 +475,7 @@ func TestP2P_ForkPushPerServerRaceFreeAndByteBounded(t *testing.T) {
 		t.Fatalf("expected oversized cumulative session for %s to be purged", cumAddr)
 	}
 	ps1.banLock.RLock()
-	cumScore := ps1.banScores[cumIP]
+	cumScore := ps1.banScores[cumIP].score
 	ps1.banLock.RUnlock()
 	if cumScore < 20 {
 		t.Fatalf("expected ban score >= 20 for exceeding MaxPushSessionBytes cumulatively, got %d", cumScore)
@@ -493,7 +493,7 @@ func TestP2P_ForkPushPerServerRaceFreeAndByteBounded(t *testing.T) {
 		t.Fatalf("expected oversized single push (>32 MiB) not to be staged")
 	}
 	ps1.banLock.RLock()
-	singleScore := ps1.banScores[singleIP]
+	singleScore := ps1.banScores[singleIP].score
 	ps1.banLock.RUnlock()
 	if singleScore < 20 {
 		t.Fatalf("expected ban score >= 20 for oversized single push, got %d", singleScore)
@@ -1200,7 +1200,7 @@ func TestP2P_GetMempoolSharedNATAndLegacyPollingCompat(t *testing.T) {
 		t.Fatalf("expected HEIGHT_RESPONSE on healthy conn, got %q err=%v", hLine, err)
 	}
 	ps.banLock.RLock()
-	pipeBanScore := ps.banScores["pipe"]
+	pipeBanScore := ps.banScores["pipe"].score
 	ps.banLock.RUnlock()
 	if pipeBanScore != 0 {
 		t.Fatalf("GET_MEMPOOL throttle must not add ban score, got %d", pipeBanScore)
@@ -1236,7 +1236,7 @@ func TestP2P_GetMempoolSharedNATAndLegacyPollingCompat(t *testing.T) {
 		t.Fatalf("expected exact burst 6 allowed per IP, got %d", allowed)
 	}
 	ps.banLock.RLock()
-	spamBanScore := ps.banScores[spamIP]
+	spamBanScore := ps.banScores[spamIP].score
 	ps.banLock.RUnlock()
 	if spamBanScore != 0 {
 		t.Fatalf("expected BanScore == 0 on throttled IP spam, got %d", spamBanScore)
@@ -1710,13 +1710,17 @@ func TestP2P_PeriodicGCPrunesExpiredMapsConcurrently(t *testing.T) {
 	ps.bannedIPs["expired-ban-ip"] = now.Add(-time.Minute)
 	ps.bannedIPs["active-ban-ip"] = now.Add(10 * time.Minute)
 	ps.rateTrackers["expired-tracker-ip"] = &peerRateTracker{lastRefill: now.Add(-20 * time.Minute)}
-	ps.rateTrackers["expired-score-ip"] = &peerRateTracker{lastRefill: now.Add(-2 * time.Hour)}
+	ps.rateTrackers["expired-score-ip"] = &peerRateTracker{lastRefill: now}
 	ps.rateTrackers["active-tracker-ip"] = &peerRateTracker{lastRefill: now}
 	ps.rateTrackers["active-score-ip"] = &peerRateTracker{lastRefill: now}
-	ps.banScores["expired-score-ip"] = 15
-	ps.banScores["missing-tracker-score-ip"] = 20
-	ps.banScores["active-score-ip"] = 25
-	ps.banScores["active-ban-ip"] = 100
+	ps.banScores["expired-score-ip"] = banScoreEntry{score: 15, updated: now.Add(-banScoreIdleTTL)}
+	ps.banScores["missing-tracker-score-ip"] = banScoreEntry{score: 20, updated: now.Add(-banScoreIdleTTL / 2)}
+	ps.banScores["active-score-ip"] = banScoreEntry{score: 25, updated: now}
+	ps.banScores["active-ban-ip"] = banScoreEntry{score: 100, updated: now.Add(-2 * banScoreIdleTTL)}
+	ps.handshakeTrackers = map[string]tokenBucket{
+		"expired-subnet": {last: now.Add(-inboundHandshakeIdleTTL)},
+		"active-subnet":  {last: now},
+	}
 	ps.skewStrikes["expired-skew-ip"] = []time.Time{now.Add(-20 * time.Minute)}
 	ps.skewStrikes["mixed-skew-ip"] = []time.Time{now.Add(-20 * time.Minute), now.Add(-time.Minute)}
 	ps.banLock.Unlock()
@@ -1780,13 +1784,16 @@ func TestP2P_PeriodicGCPrunesExpiredMapsConcurrently(t *testing.T) {
 		t.Fatal("expected active-tracker-ip to remain in rateTrackers")
 	}
 	if _, ok := ps.banScores["expired-score-ip"]; ok {
-		t.Fatal("expected idle expired-score-ip to be pruned from banScores")
+		t.Fatal("expected expired-score-ip to be pruned from banScores although its tracker is active")
 	}
-	if _, ok := ps.banScores["missing-tracker-score-ip"]; ok {
-		t.Fatal("expected missing-tracker-score-ip to be pruned from banScores")
+	if ps.banScores["missing-tracker-score-ip"].score != 20 {
+		t.Fatal("expected the recent score of an IP without a rate tracker to be preserved")
 	}
-	if ps.banScores["active-score-ip"] != 25 || ps.banScores["active-ban-ip"] != 100 {
+	if ps.banScores["active-score-ip"].score != 25 || ps.banScores["active-ban-ip"].score != 100 {
 		t.Fatal("expected active banScores entries to be preserved")
+	}
+	if _, ok := ps.handshakeTrackers["expired-subnet"]; ok || len(ps.handshakeTrackers) != 1 {
+		t.Fatalf("expected only active-subnet left in handshakeTrackers, got %v", ps.handshakeTrackers)
 	}
 	if _, ok := ps.skewStrikes["expired-skew-ip"]; ok {
 		t.Fatal("expected empty expired-skew-ip to be deleted from skewStrikes")
@@ -1844,7 +1851,7 @@ func TestP2P_PeriodicGCPrunesExpiredMapsConcurrently(t *testing.T) {
 		}
 	}
 	for i := 0; i < maxBanScores+25; i++ {
-		ps.banScores[fmt.Sprintf("cap-bs-%d", i)] = 1 + (i % 20)
+		ps.banScores[fmt.Sprintf("cap-bs-%d", i)] = banScoreEntry{score: 1 + (i % 20), updated: capNow}
 	}
 	ps.banLock.Unlock()
 

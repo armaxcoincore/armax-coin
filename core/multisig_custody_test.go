@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -190,16 +191,16 @@ func TestMultisigSpend_VerifyAndTamper(t *testing.T) {
 	w[10] ^= 0x01
 	bad.Signature = hex.EncodeToString(w)
 	bad.InvalidateCache()
-	if bad.Verify() {
-		t.Fatalf("tampered cosigner signature accepted")
+	if err := bad.VerifyWithError(); !errors.Is(err, ErrInvalidTxSignature) {
+		t.Fatalf("tampered cosigner signature: error %v, want %v", err, ErrInvalidTxSignature)
 	}
 
 	// Bitmap naming three signers with only two signatures.
 	w2, _ := hex.DecodeString(tx.Signature)
 	w2[0] = 0x07
 	bad.Signature = hex.EncodeToString(w2)
-	if bad.Verify() {
-		t.Fatalf("bitmap/signature count mismatch accepted")
+	if err := bad.VerifyWithError(); err == nil || errors.Is(err, ErrInvalidTxSignature) {
+		t.Fatalf("bitmap/signature count mismatch: error %v, want one for a malformed witness", err)
 	}
 
 	// Moving the same signatures to a different descriptor (3-of-3 over the same keys) fails:

@@ -29,7 +29,12 @@ func (p *PeerServer) banIPLocked(ip string, expiry time.Time) {
 	if p.bannedIPs == nil {
 		p.bannedIPs = make(map[string]time.Time)
 	}
-	wasBanned := time.Now().Before(p.bannedIPs[ip])
+	now := time.Now()
+	current, known := p.bannedIPs[ip]
+	wasBanned := now.Before(current)
+	if !known && len(p.bannedIPs) >= maxBannedIPs {
+		p.pruneBannedIPsLocked(now)
+	}
 	p.bannedIPs[ip] = expiry
 	if !wasBanned {
 		p.persistBansAsync()
@@ -113,5 +118,8 @@ func (p *PeerServer) loadBans() {
 		if exp.After(now) && exp.After(p.bannedIPs[ip]) {
 			p.bannedIPs[ip] = exp
 		}
+	}
+	if len(p.bannedIPs) > maxBannedIPs {
+		p.pruneBannedIPsLocked(now)
 	}
 }

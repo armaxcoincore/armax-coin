@@ -100,7 +100,7 @@ func TestN15_PeerBanningOnHighBanScore(t *testing.T) {
 // TestN15_TokenBucketPacketFlooding verifies that global packet rate exceeding token capacity (20/s, burst 30) is dropped
 func TestN15_TokenBucketPacketFlooding(t *testing.T) {
 	ps := &PeerServer{
-		banScores:    make(map[string]int),
+		banScores:    make(map[string]banScoreEntry),
 		bannedIPs:    make(map[string]time.Time),
 		rateTrackers: make(map[string]*peerRateTracker),
 	}

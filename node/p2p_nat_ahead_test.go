@@ -73,10 +73,7 @@ func TestPushBlocks_LighterBranchAndForgedBlocksRejected(t *testing.T) {
 	if _, after := tipHash(bcPub); after != tipBefore {
 		t.Fatal("forged block must not be applied")
 	}
-	psPub.banLock.RLock()
-	score := psPub.banScores["203.0.113.8"]
-	psPub.banLock.RUnlock()
-	if score == 0 {
+	if psPub.GetBanScore("203.0.113.8") == 0 {
 		t.Fatal("forged push must be penalized")
 	}
 }

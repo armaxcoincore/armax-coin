@@ -42,7 +42,7 @@ func TestClockSkew3TierPolicyAndNegativeCacheBypass(t *testing.T) {
 
 	ps := &PeerServer{
 		Blockchain:  bc,
-		banScores:   make(map[string]int),
+		banScores:   make(map[string]banScoreEntry),
 		skewStrikes: make(map[string][]time.Time),
 		bannedIPs:   make(map[string]time.Time),
 	}
@@ -61,33 +61,33 @@ func TestClockSkew3TierPolicyAndNegativeCacheBypass(t *testing.T) {
 		t.Fatalf("expected Tier 1 skew <= 30s")
 	}
 	// Verify no score added
-	if ps.banScores[peerIP] != 0 {
-		t.Fatalf("expected 0 ban score for Tier 1 skew, got %d", ps.banScores[peerIP])
+	if ps.GetBanScore(peerIP) != 0 {
+		t.Fatalf("expected 0 ban score for Tier 1 skew, got %d", ps.GetBanScore(peerIP))
 	}
 
 	// 2. Tier 2: 31s - 600s -> recordClockSkewViolation adds strikes
 	// 1st infraction -> 0 score
 	ps.recordClockSkewViolation(peerIP)
-	if ps.banScores[peerIP] != 0 {
-		t.Fatalf("expected 0 ban score on 1st strike, got %d", ps.banScores[peerIP])
+	if ps.GetBanScore(peerIP) != 0 {
+		t.Fatalf("expected 0 ban score on 1st strike, got %d", ps.GetBanScore(peerIP))
 	}
 	// 2nd infraction -> 0 score
 	ps.recordClockSkewViolation(peerIP)
-	if ps.banScores[peerIP] != 0 {
-		t.Fatalf("expected 0 ban score on 2nd strike, got %d", ps.banScores[peerIP])
+	if ps.GetBanScore(peerIP) != 0 {
+		t.Fatalf("expected 0 ban score on 2nd strike, got %d", ps.GetBanScore(peerIP))
 	}
 	// 3rd infraction within 10 minutes -> assesses +2 ban score
 	ps.recordClockSkewViolation(peerIP)
-	if ps.banScores[peerIP] != 2 {
-		t.Fatalf("expected +2 ban score on 3rd strike, got %d", ps.banScores[peerIP])
+	if ps.GetBanScore(peerIP) != 2 {
+		t.Fatalf("expected +2 ban score on 3rd strike, got %d", ps.GetBanScore(peerIP))
 	}
 
 	// 3. Tier 3: Severe clock skew > 600 seconds -> +10 ban score and negative cache marked
 	severeHash := "0000000000000000000000000000000000000000000000000000000000000999"
 	ps.AddBanScore(peerIP, 10)
 	ps.markBlockNegative(severeHash)
-	if ps.banScores[peerIP] != 12 {
-		t.Fatalf("expected 12 total score after Tier 3 infraction, got %d", ps.banScores[peerIP])
+	if ps.GetBanScore(peerIP) != 12 {
+		t.Fatalf("expected 12 total score after Tier 3 infraction, got %d", ps.GetBanScore(peerIP))
 	}
 	if !ps.isBlockNegativeCached(severeHash) {
 		t.Fatalf("expected severe skew block to be marked negative")

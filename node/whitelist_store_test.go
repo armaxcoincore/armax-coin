@@ -35,10 +35,7 @@ func TestWhitelistExemptFromBanScore(t *testing.T) {
 		t.Fatalf("whitelisted IP %s must never be banned by AddBanScore", testIP)
 	}
 
-	ps.banLock.RLock()
-	score := ps.banScores[testIP]
-	ps.banLock.RUnlock()
-	if score != 0 {
+	if score := ps.GetBanScore(testIP); score != 0 {
 		t.Fatalf("expected banScore 0 for whitelisted IP, got %d", score)
 	}
 

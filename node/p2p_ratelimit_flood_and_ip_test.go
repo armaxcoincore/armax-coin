@@ -70,7 +70,7 @@ func TestT1_RateLimitActiveWhenPeersKnown(t *testing.T) {
 // from an IP is throttled and causes the sender's ban score to increase.
 func TestT1_FloodGetHeightDropsAndBans(t *testing.T) {
 	ps := &PeerServer{
-		banScores:    make(map[string]int),
+		banScores:    make(map[string]banScoreEntry),
 		bannedIPs:    make(map[string]time.Time),
 		rateTrackers: make(map[string]*peerRateTracker),
 	}
@@ -97,7 +97,7 @@ func TestT1_FloodGetHeightDropsAndBans(t *testing.T) {
 
 	// Ban score should have risen significantly and resulted in a ban
 	ps.banLock.RLock()
-	score := ps.banScores[testIP]
+	score := ps.banScores[testIP].score
 	banned := false
 	if exp, ok := ps.bannedIPs[testIP]; ok && time.Now().Before(exp) {
 		banned = true
@@ -113,7 +113,7 @@ func TestT1_FloodGetHeightDropsAndBans(t *testing.T) {
 // at normal sync pace (e.g. 500 blocks with dedicated bucket) does NOT trigger a ban.
 func TestT1_SyncBlocksNormalDoesNotBan(t *testing.T) {
 	ps := &PeerServer{
-		banScores:    make(map[string]int),
+		banScores:    make(map[string]banScoreEntry),
 		bannedIPs:    make(map[string]time.Time),
 		rateTrackers: make(map[string]*peerRateTracker),
 	}
