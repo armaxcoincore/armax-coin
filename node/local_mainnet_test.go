@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -80,7 +81,7 @@ func TestLocalMainnet_NoPublicSeedsOrExternalDNS(t *testing.T) {
 	_ = core.SetNetwork("mainnet")
 
 	// 1. DNS lookups strictly prohibited
-	dnsResults := resolveDNSSeed("id.armax-coin.cloud:19334", false)
+	dnsResults := resolveDNSSeed(context.Background(), "id.armax-coin.cloud:19334", false)
 	if len(dnsResults) != 0 {
 		t.Fatalf("Expected 0 results from resolveDNSSeed in local mainnet mode, got: %v", dnsResults)
 	}

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -56,7 +57,7 @@ func (p *PeerServer) SetSeedFingerprints(pins map[string]string) error {
 			seenIP[normEP] = struct{}{}
 			resolved = append(resolved, normEP)
 		}
-		for _, ra := range resolveSeed(rawAddr, false) {
+		for _, ra := range resolveSeed(context.Background(), rawAddr, false) {
 			appendIfValid(ra)
 		}
 		for _, ca := range cachedHostToIPs[rawAddr] {

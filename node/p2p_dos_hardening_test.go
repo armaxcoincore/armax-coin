@@ -3,6 +3,7 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -691,7 +692,7 @@ func TestP2P_GetDialablePeersCanonicalAndStrictSeedHostPin(t *testing.T) {
 
 	var phase atomic.Int32
 	ps.seedMu.Lock()
-	ps.resolveSeed = func(addr string, _ bool) []string {
+	ps.resolveSeed = func(_ context.Context, addr string, _ bool) []string {
 		switch phase.Load() {
 		case 0:
 			if strings.EqualFold(addr, seedA) {

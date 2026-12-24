@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"net"
 	"sync"
 )
@@ -29,6 +30,23 @@ func (p *PeerServer) goTracked(fn func()) bool {
 		fn()
 	}()
 	return true
+}
+
+// cycleContext returns a context that is cancelled when the active server cycle stops, for blocking
+// calls that take a context. Without an active cycle only the returned cancel function ends it. The
+// caller must call cancel when the work is done.
+func (p *PeerServer) cycleContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if quitCh := p.activeCycleQuitChan(); quitCh != nil {
+		go func() {
+			select {
+			case <-quitCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
 }
 
 // triggerCatchUpSync starts a catch-up sync with the sender of a block this node cannot attach to

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"net"
@@ -187,7 +188,7 @@ func TestDNSSeedRefreshReplacesAliasesAndDeduplicates(t *testing.T) {
 	var resolverMu sync.RWMutex
 	resolved := []string{"203.0.113.1:1234", "203.0.113.1:1234", "203.0.113.2:1234"}
 	server.seedMu.Lock()
-	server.resolveSeed = func(string, bool) []string {
+	server.resolveSeed = func(context.Context, string, bool) []string {
 		resolverMu.RLock()
 		defer resolverMu.RUnlock()
 		return append([]string(nil), resolved...)
@@ -269,7 +270,7 @@ func TestDNSSeedRefreshRejectsOutOfOrderResults(t *testing.T) {
 	calls := 0
 	server.seedMu.Lock()
 	server.seedPeers = []string{seed}
-	server.resolveSeed = func(string, bool) []string {
+	server.resolveSeed = func(context.Context, string, bool) []string {
 		callsMu.Lock()
 		calls++
 		call := calls

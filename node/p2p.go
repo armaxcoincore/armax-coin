@@ -358,7 +358,7 @@ type PeerServer struct {
 	seedAddrs               map[string]struct{} // resolved seed addresses, never evicted from the peer store
 	seedHostToIPs           map[string][]string // DNS seed endpoint -> resolved IP endpoints mapping [v1.0.6 dashboard fix]
 	seedIPToHosts           map[string][]string // resolved IP endpoint -> DNS seed endpoints mapping [v1.0.6 dashboard fix]
-	resolveSeed             func(string, bool) []string
+	resolveSeed             seedResolver        // nil means resolveDNSSeed
 	seedRefreshGen          uint64
 	inboundSessionsMu       sync.RWMutex
 	activeInboundConns      map[net.Conn]string // active inbound connections -> remote address [v1.0.6 dashboard fix]
@@ -876,6 +876,12 @@ func (p *PeerServer) MarkConfiguredSeeds(seeds []string) {
 // SetSeedPeers records the configured seed list so the node can re-dial it after
 // losing connectivity. Seeds are protected from eviction and are re-added on demand.
 func (p *PeerServer) SetSeedPeers(seeds []string) {
+	p.setSeedPeers(context.Background(), seeds)
+}
+
+// setSeedPeers is SetSeedPeers with a context that stops the seed lookup and leaves the address
+// book and its file untouched from then on.
+func (p *PeerServer) setSeedPeers(ctx context.Context, seeds []string) {
 	uniqueSeeds := make([]string, 0, len(seeds))
 	seen := make(map[string]struct{}, len(seeds))
 	for _, seed := range seeds {
@@ -899,7 +905,7 @@ func (p *PeerServer) SetSeedPeers(seeds []string) {
 	p.hasConfiguredSeeds = len(uniqueSeeds) > 0
 	p.syncStateMu.Unlock()
 
-	p.reseedPeers(true)
+	p.reseedPeers(ctx, true)
 }
 
 func (p *PeerServer) isSeedPeer(addr string) bool {
@@ -924,12 +930,14 @@ func (p *PeerServer) isSeedPeer(addr string) bool {
 }
 
 // ReseedPeers (re)resolves the configured seeds and puts them back in the address book,
-// clearing any unreachable cooldown on them.
+// clearing any unreachable cooldown on them. A lookup in progress ends when the server stops, so a
+// slow or offline DNS server cannot hold up the shutdown.
 func (p *PeerServer) ReseedPeers() {
-	p.reseedPeers(false)
+	ctx, cancel := p.cycleContext()
+	defer cancel()
+	p.reseedPeers(ctx, false)
 }
 
-// reseedPeers prints the resolved addresses only when verbose (first call at startup).
 // IsLocalMainnet reports whether this PeerServer instance represents an isolated local Mainnet node.
 func (p *PeerServer) IsLocalMainnet() bool {
 	if p == nil {
@@ -1144,10 +1152,13 @@ func (p *PeerServer) isSeedEndpoint(addr string) bool {
 	return false
 }
 
-func (p *PeerServer) reseedPeers(verbose bool) {
+// reseedPeers prints the resolved addresses only when verbose (first call at startup). It gives up
+// once ctx is cancelled or the server is stopping.
+func (p *PeerServer) reseedPeers(ctx context.Context, verbose bool) {
 	if p.IsLocalMainnet() {
 		return
 	}
+	stopped := func() bool { return ctx.Err() != nil || p.isShuttingDown() }
 	p.seedMu.Lock()
 	p.seedRefreshGen++
 	refreshGen := p.seedRefreshGen
@@ -1164,7 +1175,7 @@ func (p *PeerServer) reseedPeers(verbose bool) {
 	seedAddrs := make(map[string]struct{})
 	seenSeeds := make(map[string]struct{})
 	for _, seed := range seeds {
-		if p.isShuttingDown() {
+		if stopped() {
 			return
 		}
 		seedKey := normalizePeerEndpoint(seed)
@@ -1175,7 +1186,7 @@ func (p *PeerServer) reseedPeers(verbose bool) {
 		seedHost, _, splitErr := net.SplitHostPort(seedKey)
 		isHostnameSeed := splitErr == nil && net.ParseIP(seedHost) == nil
 		uniqueIPs := make(map[string]struct{})
-		for _, addr := range resolveSeed(seed, verbose) {
+		for _, addr := range resolveSeed(ctx, seed, verbose) {
 			addr = strings.TrimSpace(addr)
 			if addr == "" {
 				continue
@@ -1202,6 +1213,10 @@ func (p *PeerServer) reseedPeers(verbose bool) {
 			seedAddrs[addr] = struct{}{}
 			seedAddrs[normalized] = struct{}{}
 		}
+	}
+	if stopped() {
+		// An interrupted lookup falls back to the unresolved name; do not record that.
+		return
 	}
 
 	p.seedMu.Lock()
@@ -1241,6 +1256,9 @@ func (p *PeerServer) reseedPeers(verbose bool) {
 	}
 
 	for addr := range seedAddrs {
+		if stopped() {
+			return
+		}
 		p.clearPeerUnreachable(addr)
 		if err := p.AddPeer(addr); err != nil {
 			fmt.Printf("[P2P] Failed to refresh DNS seed peer %s: %v\n", addr, err)
@@ -5571,11 +5589,15 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 
 // ResolveDNSSeed resolves a domain-based or IP-based seed address (host:port) with timeout [N-11]
 func ResolveDNSSeed(seedAddr string) []string {
-	return resolveDNSSeed(seedAddr, true)
+	return resolveDNSSeed(context.Background(), seedAddr, true)
 }
 
+// seedResolver turns a seed (host:port) into peer addresses. It returns early, with any result,
+// once ctx is cancelled.
+type seedResolver func(ctx context.Context, seedAddr string, verbose bool) []string
+
 // resolveDNSSeed resolves a seed; quiet callers (periodic re-seeding) skip the console line.
-func resolveDNSSeed(seedAddr string, verbose bool) []string {
+func resolveDNSSeed(ctx context.Context, seedAddr string, verbose bool) []string {
 	if core.IsLocalMainnet() {
 		return nil
 	}
@@ -5591,7 +5613,7 @@ func resolveDNSSeed(seedAddr string, verbose bool) []string {
 		return []string{seedAddr}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	ips, err := net.DefaultResolver.LookupHost(ctx, host)

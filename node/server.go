@@ -376,8 +376,9 @@ const maxPeersPerRegistration = 8
 const rpcMaxHeaderBytes = 16 << 10
 
 // newRPCHTTPServer returns the http.Server settings shared by the daemon and embedded RPC listeners.
+// Connections without a request are closed when the server shuts down (see pendingConnTracker).
 func newRPCHTTPServer(addr string, handler http.Handler) *http.Server {
-	return &http.Server{
+	server := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -386,6 +387,8 @@ func newRPCHTTPServer(addr string, handler http.Handler) *http.Server {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    rpcMaxHeaderBytes,
 	}
+	trackPendingConns(server)
+	return server
 }
 
 // NewRPCHandler creates and returns the central HTTP handler for Armaxcoin RPC
@@ -2211,6 +2214,11 @@ type EmbeddedNodeHandle struct {
 	rpcAddr    string
 	doneCh     chan error
 	stopOnce   sync.Once
+
+	// The initial seed lookup runs outside the P2P server cycle, because it must also work when the
+	// P2P port cannot be bound; stopSeeds and seedsDone let Shutdown end it.
+	stopSeeds context.CancelFunc
+	seedsDone chan struct{}
 }
 
 // RPCAddr returns the bound host:port of the embedded RPC listener.
@@ -2248,9 +2256,35 @@ func (h *EmbeddedNodeHandle) Shutdown(timeout time.Duration) (bool, error) {
 	var drained bool
 	var shutdownErr error
 	h.stopOnce.Do(func() {
+		h.stopSeedLookup(timeout)
 		drained, shutdownErr = shutdownServerSafely(h.server, h.peerServer, h.limiter, h.bc, timeout, h.mining)
 	})
 	return drained, shutdownErr
+}
+
+// startSeedLookup resolves the configured seeds in the background and adds them to the address book.
+func (h *EmbeddedNodeHandle) startSeedLookup(seeds []string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	h.stopSeeds = cancel
+	h.seedsDone = make(chan struct{})
+	go func() {
+		defer close(h.seedsDone)
+		h.peerServer.setSeedPeers(ctx, seeds)
+	}()
+}
+
+// stopSeedLookup ends the initial seed lookup and waits up to timeout for it, so it cannot write
+// the peer file after the shutdown has saved it. The lookup never uses the chain database, so
+// running out of time here does not stop the database from being saved.
+func (h *EmbeddedNodeHandle) stopSeedLookup(timeout time.Duration) {
+	if h.stopSeeds == nil {
+		return
+	}
+	h.stopSeeds()
+	select {
+	case <-h.seedsDone:
+	case <-time.After(timeout):
+	}
 }
 
 // StartEmbeddedServer starts the P2P and HTTP RPC daemon for an embedded desktop wallet without
@@ -2327,7 +2361,7 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 	peerServer.MarkConfiguredSeeds(origSeeds)
 	go peerServer.StartServer()
 	if len(origSeeds) > 0 {
-		go peerServer.SetSeedPeers(origSeeds)
+		handle.startSeedLookup(origSeeds)
 	}
 
 	fmt.Printf("[OK] RPC Daemon active on %s | P2P Network active on port %s\n", boundAddr, cfgCopy.P2PPort)
@@ -2339,6 +2373,9 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 			serveErr = server.Serve(ln)
 		}
 		if serveErr != nil && serveErr != http.ErrServerClosed {
+			if handle.stopSeeds != nil {
+				handle.stopSeeds()
+			}
 			peerServer.Stop()
 			limiter.Close()
 			handle.doneCh <- serveErr
