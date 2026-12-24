@@ -23,7 +23,9 @@ func newMutatedBlockTestServer(t *testing.T) (*PeerServer, *core.Blockchain) {
 		t.Fatalf("NewBlockchainWithStoragePath failed: %v", err)
 	}
 	t.Cleanup(func() { _ = bc.Close() })
-	return NewPeerServer(getFreePort(t), bc, t.TempDir()), bc
+	ps := NewPeerServer(getFreePort(t), bc, t.TempDir())
+	t.Cleanup(ps.banPersistWg.Wait) // a ban is written in the background, into the test's directory
+	return ps, bc
 }
 
 // mineNextTestBlock mines a valid coinbase-only successor of bc's tip at the expected target.

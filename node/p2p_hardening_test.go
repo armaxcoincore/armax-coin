@@ -218,7 +218,7 @@ func TestP2PChainworkReorg(t *testing.T) {
 	}
 
 	portB := getFreePort(t)
-	psB := NewPeerServer(portB, bcB)
+	psB := NewPeerServer(portB, bcB, dirB)
 	defer psB.Stop()
 	go psB.StartServer()
 	// Wait until B's listener is bound: a fixed sleep raced the listener under full-suite load,
@@ -226,7 +226,7 @@ func TestP2PChainworkReorg(t *testing.T) {
 	waitForServerRunning(t, psB, 5*time.Second)
 
 	portA := getFreePort(t)
-	psA := NewPeerServer(portA, bcA)
+	psA := NewPeerServer(portA, bcA, dirA)
 	defer psA.Stop()
 
 	// Node A syncs from Node B. RequestChainSync is synchronous; retry it in case a transient
