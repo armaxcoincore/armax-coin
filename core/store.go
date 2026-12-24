@@ -450,7 +450,21 @@ func (bc *Blockchain) SaveBlockToStore(b *Block, undo *BlockUndoRecord) error {
 	return nil
 }
 
-// GetBlockUndoRecord retrieves an undo record from in-memory cache or persistent bbolt store [C-24, HIGH-01]
+// hasPersistentStore reports whether the chain is backed by a database file that acquireStoreDB can
+// return: one that is already open, or a configured file path whose store has not failed.
+func (bc *Blockchain) hasPersistentStore() bool {
+	bc.dbMu.RLock()
+	defer bc.dbMu.RUnlock()
+	if bc.db != nil {
+		return true
+	}
+	return !bc.storeFailed && bc.StoragePath != "" && bc.StoragePath != ":memory:" && bc.StoragePath != "IN_MEMORY"
+}
+
+// GetBlockUndoRecord retrieves an undo record from in-memory cache or persistent bbolt store [C-24, HIGH-01].
+// Loading a chain leaves the cache empty and the store closed, so the store is opened here on
+// demand. Otherwise the first reorganization after a restart would find no record and rebuild the
+// whole state from Genesis. The caller must not hold a handle from acquireStoreDB.
 func (bc *Blockchain) GetBlockUndoRecord(height int) (*BlockUndoRecord, error) {
 	bc.undoLock.RLock()
 	if bc.undoHistory != nil {
@@ -461,32 +475,36 @@ func (bc *Blockchain) GetBlockUndoRecord(height int) (*BlockUndoRecord, error) {
 		}
 	}
 	bc.undoLock.RUnlock()
-	// Only an already open store is consulted here; this lookup never opens the database.
-	bc.dbMu.RLock()
-	defer bc.dbMu.RUnlock()
-	if bc.db != nil {
-		var undo *BlockUndoRecord
-		err := bc.db.View(func(tx *bolt.Tx) error {
-			bkt := tx.Bucket(bktUndo)
-			if bkt == nil {
-				return fmt.Errorf("undo bucket missing")
-			}
-			data := bkt.Get(uint64ToBytes(uint64(height)))
-			if data == nil {
-				return fmt.Errorf("undo record for block %d not found", height)
-			}
-			var u BlockUndoRecord
-			if err := unmarshalRecord(data, &u); err != nil {
-				return err
-			}
-			undo = &u
-			return nil
-		})
-		if err == nil && undo != nil {
-			return undo, nil
-		}
+	if !bc.hasPersistentStore() {
+		return nil, fmt.Errorf("undo record for block %d not found", height)
 	}
-	return nil, fmt.Errorf("undo record for block %d not found", height)
+	db, release, err := bc.acquireStoreDB()
+	if err != nil {
+		return nil, fmt.Errorf("undo record for block %d not available: %w", height, err)
+	}
+	defer release()
+
+	var undo *BlockUndoRecord
+	err = db.View(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket(bktUndo)
+		if bkt == nil {
+			return fmt.Errorf("undo bucket missing")
+		}
+		data := bkt.Get(uint64ToBytes(uint64(height)))
+		if data == nil {
+			return fmt.Errorf("no record stored")
+		}
+		var u BlockUndoRecord
+		if err := unmarshalRecord(data, &u); err != nil {
+			return err
+		}
+		undo = &u
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("undo record for block %d not found: %w", height, err)
+	}
+	return undo, nil
 }
 
 func decodeTxLocation(buf []byte) (uint64, uint64, error) {

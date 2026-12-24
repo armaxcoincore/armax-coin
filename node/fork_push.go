@@ -63,16 +63,47 @@ func headerPoWHash(b core.Block) (string, bool) {
 	return calcHash, true
 }
 
-// headerMeetsPoW checks that calcHash, the computed hash of b's header, is the hash b claims, and
-// that the claimed target is well formed, within the network limit, and met by the hash. It does
-// not validate the difficulty schedule or the block body.
-func headerMeetsPoW(b *core.Block, calcHash string) bool {
+// headerMeetsClaimedTarget checks that calcHash, the computed hash of b's header, is the hash b
+// claims, and that the claimed target is well formed and met by the hash.
+func headerMeetsClaimedTarget(b *core.Block, calcHash string) bool {
 	if b.Hash == "" || b.Hash != calcHash {
 		return false
 	}
 	// GetTarget falls back to Difficulty when Target does not decode, but the header hash commits
 	// to the malformed string, so the two must not be mixed.
 	if b.Target != "" && !core.IsCanonicalTargetHex(b.Target) {
+		return false
+	}
+	target := b.GetTarget()
+	return target != nil && target.Sign() > 0 && core.HashMeetsTarget(calcHash, target)
+}
+
+// firstBlockWithoutWork returns the position of the first block whose header is malformed or fails
+// headerMeetsClaimedTarget, or -1 when every header carries the work it claims.
+//
+// Unlike headerMeetsPoW it does not apply the network target limit, because it screens historical
+// blocks: the difficulty adjustment right after Testnet switched to ArmaxHash v1 produced valid
+// blocks (#521-#545) whose targets are above that limit, and a node syncing from Genesis has to
+// accept them. An easy target gains a sender nothing, since it counts as equally little chainwork
+// and ResolveFork checks every target against the difficulty schedule.
+func firstBlockWithoutWork(blocks []core.Block) int {
+	for i := range blocks {
+		b := &blocks[i]
+		if !headerFieldsWellFormed(b) {
+			return i
+		}
+		calcHash, err := b.CalculateHashWithError()
+		if err != nil || !headerMeetsClaimedTarget(b, calcHash) {
+			return i
+		}
+	}
+	return -1
+}
+
+// headerMeetsPoW is headerMeetsClaimedTarget plus the network limit on the claimed target. It does
+// not validate the difficulty schedule or the block body.
+func headerMeetsPoW(b *core.Block, calcHash string) bool {
+	if !headerMeetsClaimedTarget(b, calcHash) {
 		return false
 	}
 
@@ -87,8 +118,7 @@ func headerMeetsPoW(b *core.Block, calcHash string) bool {
 		}
 	}
 
-	target := b.GetTarget()
-	return target != nil && target.Sign() > 0 && target.Cmp(maxAllowedTarget) <= 0 && core.HashMeetsTarget(calcHash, target)
+	return b.GetTarget().Cmp(maxAllowedTarget) <= 0
 }
 
 type pushBufferSession struct {

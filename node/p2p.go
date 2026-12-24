@@ -7913,6 +7913,15 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 					fetchFailed = true
 					break
 				}
+				// Check the work of each segment as it arrives, before it is buffered and before its
+				// claimed targets count towards the batch chainwork.
+				if i := firstBlockWithoutWork(br.Blocks); i >= 0 {
+					core.LogWarn(core.LogCategorySync, "Invalid proof of work in block range peer=%s block=%d", syncPeer, br.Blocks[i].Index)
+					p.AddBanScore(peerIP, 50)
+					_ = p.RecordPeerFailure(syncPeer)
+					fetchFailed = true
+					break
+				}
 
 				batchBlocks = append(batchBlocks, br.Blocks...)
 				for i := range br.Blocks {
