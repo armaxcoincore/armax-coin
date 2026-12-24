@@ -76,9 +76,19 @@ func TestPeerTipClaims_DroppedAfterFailedDelivery(t *testing.T) {
 	if got := bestClaim(p, 100, localCW, now.Unix(), now); got != 140 {
 		t.Fatalf("precondition: best=%d, want 140", got)
 	}
-	p.dropPeerTipClaim("198.51.100.9:19334")
+	p.noteSyncFailure("198.51.100.9:19334")
 	if got := bestClaim(p, 100, localCW, now.Unix(), now); got != 0 {
 		t.Fatalf("dropped claim must release the sync gate, got best=%d", got)
+	}
+	// Repeating the claim, also from another port of the host, does not close the gate again.
+	p.recordPeerTipClaim("198.51.100.9:29334", 140, big.NewInt(9000))
+	if got := bestClaim(p, 100, localCW, now.Unix(), now); got != 0 {
+		t.Fatalf("a repeated claim closed the sync gate again, got best=%d", got)
+	}
+	p.clearSyncFailure("198.51.100.9:19334")
+	p.recordPeerTipClaim("198.51.100.9:19334", 140, big.NewInt(9000))
+	if got := bestClaim(p, 100, localCW, now.Unix(), now); got != 140 {
+		t.Fatalf("a claim after a complete sync must count again, got best=%d", got)
 	}
 }
 

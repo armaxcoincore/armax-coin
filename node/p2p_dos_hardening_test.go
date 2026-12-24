@@ -165,10 +165,10 @@ func TestP2P_HandleConnectionP2PTOFUSnapshotRaceFree(t *testing.T) {
 	}
 }
 
-// TestP2P_RequestChainSyncStreamingClosesOnStop verifies that lagging-peer streaming connections in RequestChainSync/pushChainToPeer register into cycle.activeConns and abort promptly on Stop():
-// When RequestChainSync takes the else streaming branch to push blocks to a lagging peer,
-// the streaming connection is tracked in cycle.activeConns and Stop() forcibly closes it
-// and aborts the pacing loop without hanging until timeout.
+// TestP2P_RequestChainSyncStreamingClosesOnStop verifies that the push connection to a lagging peer registers into cycle.activeConns and aborts promptly on Stop():
+// When RequestChainSync finds that the peer is behind, it starts a tracked pushChainToPeer whose
+// connection is in cycle.activeConns, so Stop() forcibly closes it and aborts the pacing loop
+// without hanging until timeout.
 func TestP2P_RequestChainSyncStreamingClosesOnStop(t *testing.T) {
 	t.Setenv("ARMX_DATA_DIR", t.TempDir())
 	t.Setenv("ARMX_ALLOW_PRIVATE_PEERS", "1")
@@ -179,8 +179,8 @@ func TestP2P_RequestChainSyncStreamingClosesOnStop(t *testing.T) {
 	}
 	defer bc.Close()
 
-	// Append 25 fast diff-1 blocks so local tip is well ahead of mock peer height 0.
-	appendTestDiff1Chain(t, bc, 25, core.GenesisMiner)
+	// Append enough fast diff-1 blocks for a push of three messages to the mock peer at height 0.
+	appendTestDiff1Chain(t, bc, 2*SyncChunkSize+10, core.GenesisMiner)
 
 	mockDir := t.TempDir()
 	mockTLS, err := EnsureNodeTLSConfig(mockDir)
@@ -267,7 +267,17 @@ func TestP2P_RequestChainSyncStreamingClosesOnStop(t *testing.T) {
 						_, _ = secConn.Write(append(resp, '\n'))
 						continue
 					}
-					if msg.Type == "NEW_BLOCK" {
+					if msg.Type == "GET_FORKPOINT" {
+						resp, _ := json.Marshal(Message{
+							NetworkID: ps.GetNetworkID(),
+							Type:      "FORKPOINT_RESPONSE",
+							Payload:   ForkpointResponse{AncestorHeight: 0, AncestorHash: core.GenesisHash},
+						})
+						_ = secConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+						_, _ = secConn.Write(append(resp, '\n'))
+						continue
+					}
+					if msg.Type == MsgPushBlocks {
 						streamOnce.Do(func() {
 							streamConnCh <- secConn
 							close(streamStarted)
@@ -289,7 +299,7 @@ func TestP2P_RequestChainSyncStreamingClosesOnStop(t *testing.T) {
 	select {
 	case <-streamStarted:
 	case <-time.After(5 * time.Second):
-		t.Fatal("RequestChainSync did not start streaming NEW_BLOCK to lagging mock peer")
+		t.Fatal("RequestChainSync did not start pushing blocks to the lagging mock peer")
 	}
 
 	stopStart := time.Now()
@@ -312,7 +322,7 @@ func TestP2P_RequestChainSyncStreamingClosesOnStop(t *testing.T) {
 	buf := make([]byte, 4096)
 	closedObserved := false
 	_ = sc.SetReadDeadline(time.Now().Add(1 * time.Second))
-	for i := 0; i < 64; i++ {
+	for i := 0; i < 256; i++ { // more than the rest of the push
 		_, rErr := sc.Read(buf)
 		if rErr != nil {
 			var ne net.Error
@@ -1360,11 +1370,18 @@ func TestP2P_RebroadcastMempool_DedupAndBoundedWorkers(t *testing.T) {
 		t.Fatalf("expected 0 dials to pre-relayed peerB, got %d", bDials)
 	}
 
-	// Second immediate RebroadcastMempool call must deliver 0 duplicate txs to peerC.
+	// The next cycle continues with the 10 txs left over from the first one and wraps around; it and
+	// a further cycle must deliver 0 duplicate txs to peerC.
+	total := int32(len(allTxs))
+	ps.RebroadcastMempool()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && receivedC.Load() < total {
+		time.Sleep(15 * time.Millisecond)
+	}
 	ps.RebroadcastMempool()
 	time.Sleep(60 * time.Millisecond)
-	if got := receivedC.Load(); got != maxRebroadcastTxsPerCycle {
-		t.Fatalf("expected 0 duplicate rebroadcasts on second cycle, total=%d want=%d", got, maxRebroadcastTxsPerCycle)
+	if got := receivedC.Load(); got != total {
+		t.Fatalf("peerC received %d txs after three cycles, want each of the %d txs once", got, total)
 	}
 }
 
