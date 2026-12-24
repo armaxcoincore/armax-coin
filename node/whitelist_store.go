@@ -99,7 +99,7 @@ func (p *PeerServer) loadWhitelist() {
 		p.banLock.Unlock()
 
 		if purgedAny {
-			go p.persistBans()
+			p.persistBansAsync()
 		}
 	}
 }
@@ -169,7 +169,7 @@ func (p *PeerServer) AddWhitelistIP(ip string) {
 	p.banLock.Unlock()
 
 	if purged {
-		go p.persistBans()
+		p.persistBansAsync()
 	}
 }
 

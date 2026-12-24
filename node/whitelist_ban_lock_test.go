@@ -142,3 +142,51 @@ func TestPeerServer_StartupAndHotReloadWithBansAndWhitelistNoDeadlock(t *testing
 	})
 	expectBans(t, ps, "SetNetworkID")
 }
+
+// TestPeerServer_StoreSwitchWaitsForPendingBanWrites verifies that a ban list write started by a
+// whitelist change finishes before the data directory or the network changes. A write that is still
+// pending then would replace the ban list of the new location with the old one.
+func TestPeerServer_StoreSwitchWaitsForPendingBanWrites(t *testing.T) {
+	const bannedIP = "203.0.113.40"
+	purges := map[string]func(t *testing.T, ps *PeerServer){
+		"AddWhitelistIP": func(_ *testing.T, ps *PeerServer) { ps.AddWhitelistIP(bannedIP) },
+		"whitelist file": func(t *testing.T, ps *PeerServer) {
+			if err := os.WriteFile(ps.whitelistStorePath(), []byte(`["`+bannedIP+`"]`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ps.loadWhitelist()
+		},
+	}
+	switches := map[string]func(t *testing.T, ps *PeerServer) error{
+		"SetDataDir":   func(t *testing.T, ps *PeerServer) error { return ps.SetDataDir(t.TempDir()) },
+		"SetNetworkID": func(_ *testing.T, ps *PeerServer) error { return ps.SetNetworkID("ARMX-REGTEST-1") },
+	}
+	for purgeName, purge := range purges {
+		for switchName, switchStore := range switches {
+			t.Run(purgeName+"/"+switchName, func(t *testing.T) {
+				dir := t.TempDir()
+				writeBanAndWhitelistFiles(t, dir, "ARMX-TESTNET-1", []string{bannedIP}, nil)
+				ps := NewPeerServer("0", nil, dir, "ARMX-TESTNET-1")
+				t.Cleanup(ps.Stop)
+				if !ps.IsBanned(bannedIP) {
+					t.Fatal("test setup: the stored ban was not loaded")
+				}
+
+				ps.banFileMu.Lock() // keeps the write pending
+				purge(t, ps)
+				switched := make(chan error, 1)
+				go func() { switched <- switchStore(t, ps) }()
+				select {
+				case <-switched:
+					ps.banFileMu.Unlock()
+					t.Fatal("the store was switched while a ban list write was pending")
+				case <-time.After(100 * time.Millisecond):
+				}
+				ps.banFileMu.Unlock()
+				if err := <-switched; err != nil {
+					t.Fatalf("switch after the write finished: %v", err)
+				}
+			})
+		}
+	}
+}

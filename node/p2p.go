@@ -3855,6 +3855,7 @@ func (p *PeerServer) SetDataDir(dir string) error {
 	if p.state != ServerStateStopped {
 		return fmt.Errorf("cannot change data directory after server has started (state: %s, only allowed when stopped)", p.state)
 	}
+	p.banPersistWg.Wait() // pending ban writes belong to the old directory
 
 	p.savePeersLock.Lock()
 	defer p.savePeersLock.Unlock()
@@ -3911,6 +3912,7 @@ func (p *PeerServer) SetNetworkID(netID string) error {
 	if p.state != ServerStateStopped {
 		return fmt.Errorf("cannot change network ID after server has started (state: %s, only allowed when stopped)", p.state)
 	}
+	p.banPersistWg.Wait() // pending ban writes belong to the old network
 
 	p.savePeersLock.Lock()
 	defer p.savePeersLock.Unlock()

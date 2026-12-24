@@ -32,12 +32,19 @@ func (p *PeerServer) banIPLocked(ip string, expiry time.Time) {
 	wasBanned := time.Now().Before(p.bannedIPs[ip])
 	p.bannedIPs[ip] = expiry
 	if !wasBanned {
-		p.banPersistWg.Add(1)
-		go func() {
-			defer p.banPersistWg.Done()
-			p.persistBans()
-		}()
+		p.persistBansAsync()
 	}
+}
+
+// persistBansAsync runs persistBans in the background. banPersistWg tracks it, so that Stop, or a
+// change of the data directory or network, can wait for the write instead of having it land in the
+// new directory.
+func (p *PeerServer) persistBansAsync() {
+	p.banPersistWg.Add(1)
+	go func() {
+		defer p.banPersistWg.Done()
+		p.persistBans()
+	}()
 }
 
 // persistBans writes active bans (ip -> unix expiry) atomically. It never creates directories,
