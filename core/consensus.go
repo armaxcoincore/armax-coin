@@ -801,12 +801,10 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 		bc.Lock.RUnlock()
 		return fmt.Errorf("candidate block #%d validation failed: %w", newBlocks[0].Index, err)
 	}
-	simulatedChain := make([]Block, 0, ancestorIndex+1+len(newBlocks))
-	simulatedChain = append(simulatedChain, bc.Chain[:ancestorIndex+1]...)
+	prefixChain := append([]Block(nil), bc.Chain[:ancestorIndex+1]...)
 	bc.Lock.RUnlock()
 
-	simulatedChain = append(simulatedChain, newBlocks...)
-	prefixChain := simulatedChain[:ancestorIndex+1]
+	simulatedChain := append(prefixChain, newBlocks...)
 	for i := 1; i < len(newBlocks); i++ {
 		idxInSim := ancestorIndex + 1 + i
 		if err := validateBlockContext(&newBlocks[i], &simulatedChain[idxInSim-1], simulatedChain[:idxInSim]); err != nil {
