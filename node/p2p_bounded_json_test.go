@@ -88,9 +88,18 @@ func TestCheckJSONArrayLimits(t *testing.T) {
 
 func TestCheckJSONArrayLimitsDoesNotAllocate(t *testing.T) {
 	data := denseArray("{}", 100000)
-	allocs := testing.AllocsPerRun(5, func() {
-		_ = checkJSONArrayLimits(data, len(data), 1)
-	})
+	// AllocsPerRun counts the allocations of the whole process, so goroutines that earlier tests
+	// left behind can add to a single measurement. An allocating function never measures zero.
+	var allocs float64
+	for range 20 {
+		allocs = testing.AllocsPerRun(5, func() {
+			_ = checkJSONArrayLimits(data, len(data), 1)
+		})
+		if allocs == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	if allocs != 0 {
 		t.Fatalf("checkJSONArrayLimits allocated %.0f times per run; want 0", allocs)
 	}
