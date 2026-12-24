@@ -724,8 +724,9 @@ func (bc *Blockchain) ValidateAndAddBlockWithError(newBlock Block) (bool, error)
 var resolveForkRollbackStepHook func(height int)
 
 // ResolveFork reorganizes the local blockchain to a candidate fork branch starting at ancestorIndex [C-24].
-// It rolls back the state using undo records, validates ONLY the candidate blocks in newBlocks,
+// It validates ONLY the candidate blocks in newBlocks, rolls back the state using undo records,
 // enforces the Satoshi cumulative chainwork rule, bounded reorg depth (<= 720), and atomic state updates.
+// Every candidate header is validated before the state is copied or rolled back.
 //
 // Reorganizations are serialized by reorgMu: the undo rollback runs outside bc.Lock, and a second
 // reorganization committing in the middle of it would replace undo records the first one has not
@@ -792,15 +793,43 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 		return fmt.Errorf("candidate chainwork is not strictly greater than active chainwork")
 	}
 
-	// Snapshot state for tentative rollback and candidate validation
+	// The chainwork above only adds up the targets the candidate blocks claim. Check every candidate
+	// header against its proof of work and the difficulty schedule before copying the state, rolling
+	// it back, or replaying the chain. The first block is checked against the active chain in place,
+	// so not even the chain slice is copied for a branch that fails there.
+	if err := validateBlockContext(&newBlocks[0], &ancestor, bc.Chain[:ancestorIndex+1]); err != nil {
+		bc.Lock.RUnlock()
+		return fmt.Errorf("candidate block #%d validation failed: %w", newBlocks[0].Index, err)
+	}
+	simulatedChain := make([]Block, 0, ancestorIndex+1+len(newBlocks))
+	simulatedChain = append(simulatedChain, bc.Chain[:ancestorIndex+1]...)
+	bc.Lock.RUnlock()
+
+	simulatedChain = append(simulatedChain, newBlocks...)
+	prefixChain := simulatedChain[:ancestorIndex+1]
+	for i := 1; i < len(newBlocks); i++ {
+		idxInSim := ancestorIndex + 1 + i
+		if err := validateBlockContext(&newBlocks[i], &simulatedChain[idxInSim-1], simulatedChain[:idxInSim]); err != nil {
+			return fmt.Errorf("candidate block #%d validation failed: %w", newBlocks[i].Index, err)
+		}
+	}
+
+	// Snapshot state for tentative rollback and candidate execution. bc.Lock was released during the
+	// header checks, so the local tip may have grown: the state must be rolled back from the tip it
+	// belongs to, not from the one seen at the start. Only reorganizations replace existing blocks,
+	// and reorgMu excludes those, but the ancestor is checked again rather than assumed.
+	bc.Lock.RLock()
+	localLen = len(bc.Chain)
+	if ancestorIndex >= localLen || bc.Chain[ancestorIndex].Hash != ancestor.Hash {
+		bc.Lock.RUnlock()
+		return fmt.Errorf("local chain reorganized concurrently during fork resolution")
+	}
 	var clonedState *StateManager
 	if bc.State != nil {
 		clonedState = bc.State.Clone()
 	} else {
 		clonedState = NewStateManager()
 	}
-
-	prefixChain := append([]Block(nil), bc.Chain[:ancestorIndex+1]...)
 	bc.Lock.RUnlock()
 
 	// Rollback state from localLen-1 down to ancestorIndex+1 using undo records [C-24]
@@ -840,18 +869,12 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 		runningSupply += BlockMintedSubsidy(&prefixChain[i], r)
 	}
 
-	// Validate and execute candidate newBlocks sequentially against clonedState while recording undo entries
-	simulatedChain := append(prefixChain, newBlocks...)
+	// Execute candidate newBlocks sequentially against clonedState while recording undo entries.
+	// Their headers, linkage and structure were validated above.
 	newUndos := make(map[int]*BlockUndoRecord, len(newBlocks))
 
 	for i := 0; i < len(newBlocks); i++ {
 		curr := &newBlocks[i]
-		idxInSim := ancestorIndex + 1 + i
-		prev := &simulatedChain[idxInSim-1]
-
-		if err := validateBlockContext(curr, prev, simulatedChain[:idxInSim]); err != nil {
-			return fmt.Errorf("candidate block #%d validation failed: %w", curr.Index, err)
-		}
 
 		undo := &BlockUndoRecord{
 			Height:   curr.Index,
