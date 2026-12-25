@@ -6,6 +6,8 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +135,102 @@ func TestEmbeddedServer_IsolatedAuthAndMiningCancel(t *testing.T) {
 	}
 	if !CancelActiveMining() || otherCtx.Err() == nil {
 		t.Fatal("package-level CancelActiveMining no longer stops every running job")
+	}
+}
+
+// TestEmbeddedServer_CookieFollowsConfiguredDataDir verifies that an embedded node writes its RPC
+// cookie to the data directory of its configuration, so it cannot replace the cookie of another node
+// that uses the directory named by ARMX_DATA_DIR.
+func TestEmbeddedServer_CookieFollowsConfiguredDataDir(t *testing.T) {
+	core.LockNetworkForTesting(t)
+	envDir, nodeDir := t.TempDir(), t.TempDir()
+	t.Setenv("ARMX_DATA_DIR", envDir)
+	otherCookie := GetRPCAuthCookiePath()
+	const otherContent = "__cookie__:22222222222222222222222222222222\n"
+	if err := os.WriteFile(otherCookie, []byte(otherContent), 0600); err != nil {
+		t.Fatalf("write the cookie of the other node: %v", err)
+	}
+
+	bc, err := core.NewBlockchainWithStoragePath(1, filepath.Join(nodeDir, "testnet", "blockchain.db"))
+	if err != nil {
+		t.Fatalf("init blockchain: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.DataDir = nodeDir
+	cfg.RPCPort = "0"
+	cfg.P2PBind = "127.0.0.1"
+	cfg.P2PPort = getFreePort(t)
+	cfg.SeedPeers = nil
+	handle, err := StartEmbeddedServer(bc, cfg)
+	if err != nil {
+		_ = bc.Close()
+		t.Fatalf("StartEmbeddedServer: %v", err)
+	}
+	t.Cleanup(func() { _, _ = handle.Shutdown(3 * time.Second) })
+
+	if got, err := os.ReadFile(otherCookie); err != nil || string(got) != otherContent {
+		t.Fatalf("the embedded node changed the cookie of the other node: %q, %v", got, err)
+	}
+	data, err := os.ReadFile(filepath.Join(nodeDir, "testnet", "armax.cookie"))
+	if err != nil {
+		t.Fatalf("no cookie in the configured data directory: %v", err)
+	}
+	user, pass, _ := strings.Cut(strings.TrimSpace(string(data)), ":")
+	req, err := http.NewRequest(http.MethodPost, "http://"+handle.RPCAddr()+"/peers", strings.NewReader(`{"peer":""}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.SetBasicAuth(user, pass)
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("POST /peers: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("cookie from the configured data directory: got %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestEmbeddedServer_LocalMainnetDropsPublicSeeds verifies that an embedded local mainnet node keeps
+// only loopback seeds, like the daemon.
+func TestEmbeddedServer_LocalMainnetDropsPublicSeeds(t *testing.T) {
+	core.LockNetworkForTesting(t)
+	core.EnableLocalMainnet()
+	defer core.DisableLocalMainnet()
+	if err := core.SetNetwork("mainnet"); err != nil {
+		t.Fatalf("SetNetwork(mainnet): %v", err)
+	}
+	dir := t.TempDir()
+	t.Setenv("ARMX_DATA_DIR", dir)
+	bc, err := core.NewBlockchainWithStoragePath(1, filepath.Join(dir, "mainnet", "blockchain.db"))
+	if err != nil {
+		t.Fatalf("init blockchain: %v", err)
+	}
+	const localSeed = "127.0.0.1:40123"
+	cfg := &Config{
+		NetworkID: "ARMX-MAINNET-1",
+		DataDir:   dir,
+		RPCBind:   "127.0.0.1",
+		RPCPort:   "0",
+		P2PBind:   "127.0.0.1",
+		P2PPort:   getFreePort(t),
+		SeedPeers: []string{"203.0.113.9:19334", localSeed, "seed.example.com:19334"},
+	}
+	handle, err := StartEmbeddedServer(bc, cfg)
+	if err != nil {
+		_ = bc.Close()
+		t.Fatalf("StartEmbeddedServer: %v", err)
+	}
+	t.Cleanup(func() { _, _ = handle.Shutdown(3 * time.Second) })
+
+	handle.peerServer.seedMu.RLock()
+	seeds := append([]string(nil), handle.peerServer.seedPeers...)
+	handle.peerServer.seedMu.RUnlock()
+	if len(seeds) != 1 || seeds[0] != localSeed {
+		t.Fatalf("seeds of an embedded local mainnet node = %v, want only %s", seeds, localSeed)
+	}
+	if len(cfg.SeedPeers) != 3 {
+		t.Fatalf("StartEmbeddedServer changed the caller's configuration: %v", cfg.SeedPeers)
 	}
 }
 

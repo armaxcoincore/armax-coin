@@ -70,23 +70,10 @@ func DefaultConfig() *Config {
 		stratumPort = core.MainnetStratumPort
 	}
 
+	// The network profile is the only source of default seeds. Regtest, soak and local mainnet have
+	// none, and must not fall back to those of a public network.
 	seeds := make([]string, len(net.DefaultSeeds))
 	copy(seeds, net.DefaultSeeds)
-	if len(seeds) == 0 {
-		if net.Name == "testnet" {
-			seeds = []string{
-				"testnet-seed1.armax-coin.cloud:" + core.TestnetP2PPort,
-				"testnet-seed2.armax-coin.cloud:" + core.TestnetP2PPort,
-				"testnet-seed3.armax-coin.cloud:" + core.TestnetP2PPort,
-			}
-		} else {
-			seeds = []string{
-				"id.armax-coin.cloud:" + core.MainnetP2PPort,
-				"armax-coin.cloud:" + core.MainnetP2PPort,
-				"202.10.34.180:" + core.MainnetP2PPort,
-			}
-		}
-	}
 
 	return &Config{
 		NetworkID:     net.NetworkID,
