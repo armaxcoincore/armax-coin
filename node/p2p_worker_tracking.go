@@ -38,7 +38,7 @@ func (p *PeerServer) triggerCatchUpSync(remoteIP, remoteAddr string) {
 	if h, _, err := net.SplitHostPort(remoteAddr); err == nil && h != "" {
 		host = h
 	}
-	if p.canTriggerSync(host) {
+	if !p.isSyncCoolingDown(net.JoinHostPort(host, p.Port)) && p.canTriggerSync(host) {
 		p.launchCatchUpSync(host, p.dialablePeersOnHost(host))
 	}
 }
@@ -111,10 +111,11 @@ func (p *PeerServer) launchMempoolSync() bool {
 	return true
 }
 
-// isRelayTarget reports whether a peer should receive gossip: peers that are currently
-// unreachable or stale (failed and never verified, or inactive too long) are skipped.
+// isRelayTarget reports whether a peer should be contacted for gossip or sync: peers that are
+// banned, currently unreachable or stale (failed and never verified, or inactive too long) are
+// skipped.
 func (p *PeerServer) isRelayTarget(peer string) bool {
-	return !p.isPeerUnreachable(peer) && !p.isPeerStale(peer)
+	return !p.isPeerUnreachable(peer) && !p.isPeerStale(peer) && !p.isPeerBanned(peer)
 }
 
 // relayFanOut sends to targets from one tracked dispatcher with at most maxConcurrentRelaySends

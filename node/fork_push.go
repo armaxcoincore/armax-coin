@@ -100,6 +100,12 @@ func firstBlockWithoutWork(blocks []core.Block) int {
 	return -1
 }
 
+// mayExceedTargetLimit reports whether a block at height index can be valid with a target above the
+// network limit, which is the case early in the ArmaxHash v1 era (see firstBlockWithoutWork).
+func mayExceedTargetLimit(index int) bool {
+	return core.IsArmaxHashActive(index) && !core.IsArmaxHashV2Active(index)
+}
+
 // headerMeetsPoW is headerMeetsClaimedTarget plus the network limit on the claimed target. It does
 // not validate the difficulty schedule or the block body.
 func headerMeetsPoW(b *core.Block, calcHash string) bool {

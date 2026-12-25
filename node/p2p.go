@@ -350,7 +350,9 @@ type PeerServer struct {
 	relayLock               sync.Mutex
 	relayedTxs              map[string]map[string]time.Time
 	syncMu                  sync.Mutex
-	syncingHosts            map[string]bool
+	syncingHosts            map[string]bool // host -> whether the running sync holds the sync gate
+	rebroadcastMu           sync.Mutex
+	rebroadcastOffset       int // mempool position where the next rebroadcast round starts
 	seedMu                  sync.RWMutex
 	seedPeers               []string            // configured seeds (host:port or DNS name), re-dialed after isolation
 	seedAddrs               map[string]struct{} // resolved seed addresses, never evicted from the peer store
@@ -428,7 +430,10 @@ type PeerServer struct {
 	// peerTipClaims holds the latest unverified HEIGHT_RESPONSE claim per peer host. Claims expire
 	// and are discarded when the peer fails to deliver blocks, so a single peer cannot pin the
 	// sync gate closed indefinitely.
-	peerTipClaims      map[string]peerTipClaim
+	peerTipClaims map[string]peerTipClaim
+	// syncFailures holds hosts that recently claimed to be ahead but delivered no block. Their
+	// claims do not hold the sync gate, and syncs with them pause for a growing time.
+	syncFailures       map[string]syncFailure
 	initialSyncDone    bool
 	lastSyncSuccess    time.Time
 	hasConfiguredSeeds bool
@@ -1566,6 +1571,13 @@ func (p *PeerServer) getOrCreateOutboundSessionWithStatus(
 	peerAddress string,
 	timeout time.Duration,
 ) (*outboundPeerSession, bool, error) {
+	if p.isPeerBanned(peerAddress) {
+		// Close a session opened before the ban instead of reusing it.
+		if session := p.getExistingOutboundSession(peerAddress); session != nil {
+			p.dropOutboundSession(peerAddress, session)
+		}
+		return nil, false, errPeerBanned
+	}
 	p.outboundMu.Lock()
 	if p.outboundSessions == nil {
 		p.outboundSessions = make(map[string]*outboundPeerSession)
@@ -2193,7 +2205,12 @@ func (p *PeerServer) AddOrphanBlock(b core.Block, peerIP string) bool {
 func (p *PeerServer) addOrphanBlock(b core.Block, calcHash, peerIP string) bool {
 	// 1. Header PoW and Merkle validation before storing [N-17]
 	if !headerMeetsPoW(&b, calcHash) {
-		p.AddBanScore(peerIP, 20)
+		// Without its parent, a historical block whose target may exceed the limit cannot be told
+		// apart from a forged one. It is not buffered, but an honest peer that sends the early chain
+		// to a new node must not be banned for it. Such blocks arrive through the chain sync.
+		if !mayExceedTargetLimit(b.Index) || !headerMeetsClaimedTarget(&b, calcHash) {
+			p.AddBanScore(peerIP, 20)
+		}
 		return false
 	}
 
@@ -6419,6 +6436,10 @@ func (p *PeerServer) IsPeerStoreCorrupted() bool {
 // TLS handshake -> TOFU verification -> durable persistence) to ensure network identity and peer store
 // remain consistent throughout the handshake and verification, and cannot be mutated by concurrent setters.
 func (p *PeerServer) DialPeer(peerAddress string, timeout time.Duration) (net.Conn, func(), error) {
+	if p.isPeerBanned(peerAddress) {
+		return nil, nil, errPeerBanned
+	}
+
 	p.lifecycleLock.RLock()
 	defer p.lifecycleLock.RUnlock()
 
@@ -6672,7 +6693,7 @@ func (p *PeerServer) QueryPeer(
 			return nil, fmt.Errorf("invalid height response payload from %s: %w", peerAddress, err)
 		}
 		hashBytes, hashErr := hex.DecodeString(height.LatestHash)
-		chainwork, chainworkOK := new(big.Int).SetString(height.Chainwork, 10)
+		chainwork, chainworkOK := parsePeerChainwork(height.Chainwork)
 		if height.Height < 0 || hashErr != nil || len(hashBytes) != 32 || !chainworkOK || chainwork.Sign() <= 0 {
 			p.dropOutboundSession(peerAddress, session)
 			return nil, fmt.Errorf("invalid height response fields from %s", peerAddress)
@@ -7105,20 +7126,25 @@ func (p *PeerServer) RebroadcastMempool() {
 		p.Blockchain.Lock.RUnlock()
 		return
 	}
-	if mpLen > maxRebroadcastTxsPerCycle {
-		mpLen = maxRebroadcastTxsPerCycle
+	// Each round continues where the previous one stopped, so a mempool larger than one round is
+	// covered completely instead of offering only its first transactions.
+	count := min(mpLen, maxRebroadcastTxsPerCycle)
+	p.rebroadcastMu.Lock()
+	start := p.rebroadcastOffset % mpLen
+	p.rebroadcastOffset = (start + count) % mpLen
+	p.rebroadcastMu.Unlock()
+	mempoolCopy := make([]core.Transaction, 0, count)
+	for i := range count {
+		mempoolCopy = append(mempoolCopy, p.Blockchain.Mempool[(start+i)%mpLen])
 	}
-	mempoolCopy := make([]core.Transaction, mpLen)
-	copy(mempoolCopy, p.Blockchain.Mempool[:mpLen])
 	p.Blockchain.Lock.RUnlock()
 
 	rawPeers := p.GetDialablePeers()
 	peers := make([]string, 0, len(rawPeers))
 	for _, peer := range rawPeers {
-		if p.isPeerUnreachable(peer) || p.isPeerStale(peer) {
-			continue
+		if p.isRelayTarget(peer) {
+			peers = append(peers, peer)
 		}
-		peers = append(peers, peer)
 	}
 	if len(peers) == 0 {
 		return
@@ -7285,6 +7311,11 @@ func (p *PeerServer) recordPeerTipClaim(peerAddress string, height int, cw *big.
 
 	p.syncStateMu.Lock()
 	defer p.syncStateMu.Unlock()
+	// A host that recently failed to deliver what it claimed must deliver before its claims count.
+	if p.syncFailures[key].active(claim.observedAt) {
+		delete(p.peerTipClaims, key)
+		return
+	}
 	if p.peerTipClaims == nil {
 		p.peerTipClaims = make(map[string]peerTipClaim)
 	}
@@ -7299,14 +7330,6 @@ func (p *PeerServer) recordPeerTipClaim(peerAddress string, height int, cw *big.
 		delete(p.peerTipClaims, oldestKey)
 	}
 	p.peerTipClaims[key] = claim
-}
-
-// dropPeerTipClaim discards the claim of peerAddress, e.g. after it failed to deliver any block.
-func (p *PeerServer) dropPeerTipClaim(peerAddress string) {
-	key := peerTipClaimKey(peerAddress)
-	p.syncStateMu.Lock()
-	delete(p.peerTipClaims, key)
-	p.syncStateMu.Unlock()
 }
 
 // bestClaimedPeerHeightLocked returns the highest fresh, plausible claim from a peer that reports
@@ -7388,7 +7411,12 @@ func (p *PeerServer) GetSyncStatus() SyncStatus {
 	p.seedMu.RUnlock()
 
 	p.syncMu.Lock()
-	activeSyncOps := len(p.syncingHosts)
+	activeSyncOps := 0
+	for _, holdsGate := range p.syncingHosts {
+		if holdsGate {
+			activeSyncOps++
+		}
+	}
 	p.syncMu.Unlock()
 
 	p.syncStateMu.Lock()
@@ -7453,7 +7481,10 @@ func (p *PeerServer) GetSyncStatus() SyncStatus {
 	return st
 }
 
-// SyncBestPeer discovers which peer has the highest chainwork and initiates sync only with that best peer [N-09, N-16]
+// SyncBestPeer asks all peers for their height and syncs with the one that claims the most chainwork
+// [N-09, N-16]. Claims are unverified, so when that peer delivers nothing the next best ones are tried,
+// up to maxSyncCandidatesPerRound. It is the only place that marks the node as caught up, because
+// that needs the answers of all peers rather than of one.
 func (p *PeerServer) SyncBestPeer() {
 	if p.Blockchain == nil || p.isShuttingDown() {
 		return
@@ -7476,16 +7507,26 @@ func (p *PeerServer) SyncBestPeer() {
 		failedPeers = append(failedPeers, addr)
 		mu.Unlock()
 	}
-	var bestPeer string
+	type peerAnswer struct {
+		addr      string
+		height    int
+		networkID string
+	}
+	recordSuccess := func(a peerAnswer) {
+		if err := p.RecordPeerSuccess(a.addr, a.height, a.networkID); err != nil {
+			core.LogDebug(core.LogCategoryNet, "Failed to persist peer store on success for %s: %v", a.addr, err)
+		}
+	}
+	var notAhead []peerAnswer
+	ahead := make(map[string]peerAnswer)
+	var candidates []syncCandidate
 	pushTargets := make(map[string]int) // peers with less chainwork than us -> their height
-	bestChainwork := new(big.Int).Set(localChainwork)
-	bestHeight := localLatest.Index
 
 	sem := make(chan struct{}, MaxSyncConcurrency)
 	var wg sync.WaitGroup
 
 	for _, peer := range peers {
-		if p.isPeerUnreachable(peer) || p.isPeerStale(peer) {
+		if !p.isRelayTarget(peer) {
 			continue
 		}
 		sem <- struct{}{}
@@ -7501,7 +7542,7 @@ func (p *PeerServer) SyncBestPeer() {
 			}
 			resp, err := p.QueryPeer(peerAddr, Message{NetworkID: p.GetNetworkID(), Type: "GET_HEIGHT"}, 3*time.Second)
 			if err != nil {
-				if p.isShuttingDown() || errors.Is(err, errOutboundLimitExceeded) {
+				if p.isLocalOutboundError(err) {
 					return
 				}
 				debugLogf("[SYNC] GET_HEIGHT failed peer=%s err=%v", peerAddr, err)
@@ -7524,12 +7565,7 @@ func (p *PeerServer) SyncBestPeer() {
 				return
 			}
 
-			// Handshake / query success: promote peer to tried table and persist [N-16]
-			if err := p.RecordPeerSuccess(peerAddr, hr.Height, resp.NetworkID); err != nil {
-				core.LogDebug(core.LogCategoryNet, "Failed to persist peer store on success for %s: %v", peerAddr, err)
-			}
-
-			peerCW, ok := new(big.Int).SetString(hr.Chainwork, 10)
+			peerCW, ok := parsePeerChainwork(hr.Chainwork)
 			if !ok {
 				peerCW = big.NewInt(0)
 			}
@@ -7537,10 +7573,12 @@ func (p *PeerServer) SyncBestPeer() {
 
 			mu.Lock()
 			succeeded++
-			if peerCW.Cmp(bestChainwork) > 0 || (peerCW.Cmp(bestChainwork) == 0 && hr.Height > bestHeight) {
-				bestChainwork = peerCW
-				bestHeight = hr.Height
-				bestPeer = peerAddr
+			answer := peerAnswer{addr: peerAddr, height: hr.Height, networkID: resp.NetworkID}
+			if claimsMoreWork(peerCW, hr.Height, localChainwork, localLatest.Index) {
+				ahead[peerAddr] = answer
+				candidates = append(candidates, syncCandidate{addr: peerAddr, height: hr.Height, chainwork: peerCW})
+			} else {
+				notAhead = append(notAhead, answer)
 			}
 			if peerCW.Sign() > 0 && localChainwork.Cmp(peerCW) > 0 && shouldPushTo(localLatest.Index, hr.Height, true) {
 				pushTargets[peerAddr] = hr.Height
@@ -7561,14 +7599,64 @@ func (p *PeerServer) SyncBestPeer() {
 		core.LogWarn(core.LogCategorySync, "No peer answered (%d tried): network connectivity lost? Will keep retrying.", len(failedPeers))
 	}
 
-	if bestPeer != "" {
-		p.RequestChainSync(bestPeer)
-	} else {
-		if succeeded > 0 {
-			p.markSyncCaughtUp()
+	// Promote peers to the tried table and persist them [N-16]. A peer that claims to be ahead only
+	// counts as a success once it delivers, otherwise its answer to GET_HEIGHT would reset the
+	// failures recorded for not delivering. Candidates that are not tried in this round are
+	// recorded right away, since a sync can take hours.
+	for _, a := range notAhead {
+		recordSuccess(a)
+	}
+	ranked := p.rankSyncCandidates(candidates)
+	if len(ranked) > maxSyncCandidatesPerRound {
+		for _, c := range ranked[maxSyncCandidatesPerRound:] {
+			if p.syncFailureCount(c.addr) == 0 {
+				recordSuccess(ahead[c.addr])
+			}
 		}
-		// No peer is ahead of us. Offer our heavier chain to peers that lack it, since a peer behind
-		// NAT cannot be reached by their own catch-up dial.
+		ranked = ranked[:maxSyncCandidatesPerRound]
+	}
+
+	delivered := false
+	trusted := len(notAhead) > 0 // some answer is consistent with the local chain
+	for _, c := range ranked {
+		if p.isShuttingDown() {
+			return
+		}
+		if delivered {
+			if p.syncFailureCount(c.addr) == 0 {
+				recordSuccess(ahead[c.addr])
+			}
+			continue
+		}
+		switch p.syncFromPeer(c.addr) {
+		case syncDelivered:
+			delivered, trusted = true, true
+			recordSuccess(ahead[c.addr])
+		case syncNotAhead:
+			p.Blockchain.Lock.RLock()
+			height, chainwork := p.Blockchain.GetLatestBlockUnsafe().Index, p.Blockchain.GetTotalChainworkUnsafe()
+			p.Blockchain.Lock.RUnlock()
+			if claimsMoreWork(c.chainwork, c.height, chainwork, height) {
+				// The peer took back a claim that the local chain has not met.
+				p.noteSyncFailure(c.addr)
+				continue
+			}
+			trusted = true
+			recordSuccess(ahead[c.addr])
+		}
+	}
+
+	p.Blockchain.Lock.RLock()
+	tipHeight := p.Blockchain.GetLatestBlockUnsafe().Index
+	tipChainwork := p.Blockchain.GetTotalChainworkUnsafe()
+	p.Blockchain.Lock.RUnlock()
+	if trusted && p.syncClaimsSettled(candidates, tipChainwork, tipHeight) {
+		p.markSyncCaughtUp()
+	}
+
+	if !delivered {
+		// No peer had more to offer. Offer our heavier chain to peers that lack it, since a peer
+		// behind NAT cannot be reached by their own catch-up dial.
 		// Tracked and bounded by MaxConcurrentChainPushes; peers left out get the offer next round.
 		for addr, h := range pushTargets {
 			if !p.launchChainPush(addr, h) {
@@ -7609,23 +7697,27 @@ func (p *PeerServer) GenerateBlockLocators() []string {
 // RequestChainSync synchronizes blocks from a peer using GET_FORKPOINT, bounded GET_BLOCK_RANGE chunks,
 // and atomic ResolveFork reorganization [N-14].
 func (p *PeerServer) RequestChainSync(peerAddress string) {
-	if p.Blockchain == nil || p.isShuttingDown() || p.isPeerUnreachable(peerAddress) {
-		return
+	p.syncFromPeer(peerAddress)
+}
+
+// syncFromPeer is RequestChainSync with the result of the attempt. A peer that claims more work but
+// delivers nothing is recorded with noteSyncFailure.
+func (p *PeerServer) syncFromPeer(peerAddress string) (outcome syncOutcome) {
+	if p.Blockchain == nil || p.isShuttingDown() || p.isPeerUnreachable(peerAddress) || p.isPeerBanned(peerAddress) {
+		return syncSkipped
 	}
-	host, _, _ := net.SplitHostPort(peerAddress)
-	syncKey := peerAddress
-	if host != "" && host != "127.0.0.1" && host != "::1" && host != "localhost" {
-		syncKey = host
-	}
+	syncKey := peerTipClaimKey(peerAddress)
+	// A host that recently failed to deliver cannot close the sync gate by starting another sync.
+	holdsGate := p.syncFailureCount(peerAddress) == 0
 	p.syncMu.Lock()
 	if p.syncingHosts == nil {
 		p.syncingHosts = make(map[string]bool)
 	}
-	if p.syncingHosts[syncKey] {
+	if _, running := p.syncingHosts[syncKey]; running {
 		p.syncMu.Unlock()
-		return
+		return syncSkipped
 	}
-	p.syncingHosts[syncKey] = true
+	p.syncingHosts[syncKey] = holdsGate
 	p.syncMu.Unlock()
 
 	defer func() {
@@ -7641,32 +7733,27 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 		Payload:   nil,
 	}, 5*time.Second)
 
+	// QueryPeer has already checked the type and the fields of the height response.
+	var hr HeightResponse
+	var peerChainwork *big.Int
+	if err == nil {
+		var payload []byte
+		if payload, err = heightResp.PayloadBytes(); err == nil {
+			err = json.Unmarshal(payload, &hr)
+		}
+		var ok bool
+		if peerChainwork, ok = parsePeerChainwork(hr.Chainwork); err == nil && !ok {
+			err = errors.New("invalid chainwork")
+		}
+	}
 	if err != nil {
-		if p.isShuttingDown() || errors.Is(err, errOutboundLimitExceeded) {
-			return
+		if p.isLocalOutboundError(err) {
+			return syncSkipped
 		}
 		core.LogDebug(core.LogCategorySync, "GET_HEIGHT failed peer=%s err=%v", peerAddress, err)
 		_ = p.RecordPeerFailure(peerAddress)
-		return
-	}
-	if heightResp == nil || heightResp.Type != "HEIGHT_RESPONSE" {
-		core.LogWarn(core.LogCategorySync, "Unexpected height response peer=%s resp=%+v", peerAddress, heightResp)
-		return
-	}
-
-	var hr HeightResponse
-	b, err := json.Marshal(heightResp.Payload)
-	if err != nil {
-		core.LogWarn(core.LogCategorySync, "Failed to unmarshal height response payload peer=%s err=%v", peerAddress, err)
-		return
-	}
-	if err := json.Unmarshal(b, &hr); err != nil {
-		core.LogWarn(core.LogCategorySync, "Failed to unmarshal height response into struct peer=%s err=%v", peerAddress, err)
-		return
-	}
-	if hr.Height < 0 {
-		core.LogWarn(core.LogCategorySync, "Invalid negative height response peer=%s height=%d", peerAddress, hr.Height)
-		return
+		p.noteSyncFailure(peerAddress)
+		return syncFailed
 	}
 
 	p.Blockchain.Lock.RLock()
@@ -7674,284 +7761,185 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 	localChainwork := p.Blockchain.GetTotalChainworkUnsafe()
 	p.Blockchain.Lock.RUnlock()
 
-	peerChainwork, ok := new(big.Int).SetString(hr.Chainwork, 10)
-	if !ok {
-		peerChainwork = big.NewInt(0)
-	}
 	p.recordPeerTipClaim(peerAddress, hr.Height, peerChainwork)
 
-	// Peer is ahead if peerChainwork > localChainwork, or if chainwork equal but height higher
-	peerIsAhead := false
-	if peerChainwork.Sign() > 0 && localChainwork.Sign() > 0 {
-		cmp := peerChainwork.Cmp(localChainwork)
-		peerIsAhead = cmp > 0 || (cmp == 0 && hr.Height > localLatest.Index)
-	} else {
-		peerIsAhead = hr.Height > localLatest.Index
+	if !claimsMoreWork(peerChainwork, hr.Height, localChainwork, localLatest.Index) {
+		// Offer the missing blocks through the tracked and bounded push instead of sending them from
+		// here, where a peer that reports a low height would occupy the sync worker.
+		if localChainwork.Cmp(peerChainwork) > 0 && shouldPushTo(localLatest.Index, hr.Height, true) {
+			p.launchChainPush(peerAddress, hr.Height)
+		}
+		return syncNotAhead
 	}
 
-	if peerIsAhead {
-		fmt.Printf("[P2P] Starting block sync from peer %s (Local: #%d CW:%s, Peer: #%d CW:%s)...\n",
-			peerAddress, localLatest.Index, localChainwork.String(), hr.Height, peerChainwork.String())
+	fmt.Printf("[P2P] Starting block sync from peer %s (Local: #%d CW:%s, Peer: #%d CW:%s)...\n",
+		peerAddress, localLatest.Index, localChainwork.String(), hr.Height, peerChainwork.String())
 
-		// A peer that claims to be ahead but delivers no block in this round loses its claim, so an
-		// inflated HEIGHT_RESPONSE cannot keep the sync gate closed after the attempt ends.
-		syncStartHeight := localLatest.Index
-		defer func() {
-			p.Blockchain.Lock.RLock()
-			syncEndHeight := p.Blockchain.GetLatestBlockUnsafe().Index
-			p.Blockchain.Lock.RUnlock()
-			if syncEndHeight <= syncStartHeight {
-				p.dropPeerTipClaim(peerAddress)
+	// Judge the peer by what it delivered. A peer that claims to be ahead but does not deliver loses
+	// its claim and pauses, so an inflated HEIGHT_RESPONSE cannot keep the sync gate closed or win
+	// every sync round.
+	delivered := false // the peer itself, not a failover peer, delivered adopted blocks
+	complete := false  // the sync reached the height the peer claimed
+	tooSlow := false
+	outcome = syncFailed
+	defer func() {
+		if outcome == syncSkipped {
+			return
+		}
+		p.Blockchain.Lock.RLock()
+		tipHeight := p.Blockchain.GetLatestBlockUnsafe().Index
+		tipChainwork := p.Blockchain.GetTotalChainworkUnsafe()
+		p.Blockchain.Lock.RUnlock()
+		claimMet := !claimsMoreWork(peerChainwork, hr.Height, tipChainwork, tipHeight)
+		switch {
+		case delivered:
+			outcome = syncDelivered
+			if claimMet {
+				p.clearSyncFailure(peerAddress)
+			} else if complete || tooSlow {
+				p.noteSyncFailure(peerAddress)
 			}
-		}()
+		case claimMet:
+			outcome = syncNotAhead // the blocks arrived from elsewhere meanwhile
+		default:
+			p.noteSyncFailure(peerAddress)
+		}
+	}()
 
-		// 2. Discover common ancestor fork point using block locators [N-14]
-		locators := p.GenerateBlockLocators()
-		forkMsg := Message{
-			NetworkID: p.GetNetworkID(),
-			Type:      "GET_FORKPOINT",
-			Payload:   ForkpointRequest{Locators: locators},
+	// 2. Discover common ancestor fork point using block locators [N-14]
+	forkResp, err := p.QueryPeer(peerAddress, Message{
+		NetworkID: p.GetNetworkID(),
+		Type:      "GET_FORKPOINT",
+		Payload:   ForkpointRequest{Locators: p.GenerateBlockLocators()},
+	}, 5*time.Second)
+	var fpResp ForkpointResponse
+	if err == nil {
+		var payload []byte
+		if payload, err = forkResp.PayloadBytes(); err == nil {
+			err = json.Unmarshal(payload, &fpResp)
 		}
+	}
+	if err != nil {
+		if p.isLocalOutboundError(err) {
+			return syncSkipped
+		}
+		core.LogDebug(core.LogCategorySync, "GET_FORKPOINT failed peer=%s err=%v", peerAddress, err)
+		_ = p.RecordPeerFailure(peerAddress)
+		return syncFailed
+	}
+	ancestorHeight := fpResp.AncestorHeight
+	if !p.isLocalAncestor(ancestorHeight, fpResp.AncestorHash) {
+		core.LogWarn(core.LogCategorySync, "Peer %s reported a common ancestor at #%d that is not in the local chain", peerAddress, ancestorHeight)
+		return syncFailed
+	}
 
-		forkResp, err := p.QueryPeer(peerAddress, forkMsg, 5*time.Second)
-		if err != nil {
-			core.LogDebug(core.LogCategorySync, "GET_FORKPOINT failed peer=%s err=%v", peerAddress, err)
-			return
-		}
-		if forkResp == nil || forkResp.Type != "FORKPOINT_RESPONSE" {
-			core.LogWarn(core.LogCategorySync, "Unexpected forkpoint response peer=%s resp=%+v", peerAddress, forkResp)
-			return
-		}
-
-		var fpResp ForkpointResponse
-		fb, err := json.Marshal(forkResp.Payload)
-		if err != nil {
-			core.LogWarn(core.LogCategorySync, "Failed to unmarshal forkpoint response payload peer=%s err=%v", peerAddress, err)
-			return
-		}
-		if err := json.Unmarshal(fb, &fpResp); err != nil {
-			core.LogWarn(core.LogCategorySync, "Failed to unmarshal forkpoint response into struct peer=%s err=%v", peerAddress, err)
-			return
-		}
-
-		ancestorHeight := fpResp.AncestorHeight
-		if ancestorHeight < 0 || ancestorHeight > localLatest.Index {
-			ancestorHeight = 0
-		}
-
-		// Reorg depth check before downloading blocks
-		if (localLatest.Index - ancestorHeight) > core.MaxReorganizationDepth {
-			if now := time.Now().Unix(); now-atomic.LoadInt64(&lastDeepReorgWarn) >= 300 {
-				atomic.StoreInt64(&lastDeepReorgWarn, now)
-				core.LogError(core.LogCategorySync,
-					"Peer %s has more chainwork but forks %d blocks deep (limit %d): this node is on a stale branch and will NOT reorganize automatically. Stop the node and restart with -resync to rebuild from the network.",
-					peerAddress, localLatest.Index-ancestorHeight, core.MaxReorganizationDepth)
-			}
-			fmt.Printf("[P2P] [!] Rejected deep reorganization from peer %s (depth %d > limit %d)\n",
+	// Reorg depth check before downloading blocks
+	if (localLatest.Index - ancestorHeight) > core.MaxReorganizationDepth {
+		if now := time.Now().Unix(); now-atomic.LoadInt64(&lastDeepReorgWarn) >= 300 {
+			atomic.StoreInt64(&lastDeepReorgWarn, now)
+			core.LogError(core.LogCategorySync,
+				"Peer %s has more chainwork but forks %d blocks deep (limit %d): this node is on a stale branch and will NOT reorganize automatically. Stop the node and restart with -resync to rebuild from the network.",
 				peerAddress, localLatest.Index-ancestorHeight, core.MaxReorganizationDepth)
-			return
 		}
+		fmt.Printf("[P2P] [!] Rejected deep reorganization from peer %s (depth %d > limit %d)\n",
+			peerAddress, localLatest.Index-ancestorHeight, core.MaxReorganizationDepth)
+		return syncFailed
+	}
 
-		// 3. Fetch missing blocks in continuous bounded batches from ancestorHeight + 1 up to hr.Height
-		currentAncestor := ancestorHeight
-		syncPeer := peerAddress
-		syncCompletedCleanly := true
+	// 3. Fetch missing blocks in continuous bounded batches from ancestorHeight + 1 up to hr.Height.
+	// Every batch comes from a single peer, so a rejected batch is always charged to its sender.
+	const MaxSyncBlocksPerRequest = 4 * SyncChunkSize // 1000 blocks or MaxSyncBatchBytes per DB commit batch
+	currentAncestor := ancestorHeight
+	syncPeer := peerAddress
+	triedHosts := map[string]bool{syncKey: true}
 
-		for currentAncestor < hr.Height {
-			// Stop between batches once shutdown starts, so a long catch-up never applies a batch
-			// while the chain is being saved and closed.
-			if p.isShuttingDown() {
-				return
-			}
-			var batchBlocks []core.Block
-			batchBytes := 0
-			const MaxSyncBlocksPerRequest = 4 * SyncChunkSize // 1000 blocks or MaxSyncBatchBytes per DB commit batch
-			fetchFailed := false
+	for currentAncestor < hr.Height {
+		var batchBlocks []core.Block
+		batchBytes := 0
 
-			// A batch that forks below the local tip must outweigh the local blocks above the fork
-			// point before ResolveFork adopts it (bounded by the reorg depth check above).
-			batchWork := new(big.Int)
-			var localSuffixWork *big.Int
-			p.Blockchain.Lock.RLock()
-			isForkBatch := currentAncestor < len(p.Blockchain.Chain)-1
-			if isForkBatch && currentAncestor >= 0 {
-				localSuffixWork = core.CalculateChainwork(p.Blockchain.Chain[currentAncestor+1:])
-			}
+		// A batch that forks below the local tip must outweigh the local blocks above the fork
+		// point before ResolveFork adopts it (bounded by the reorg depth check above).
+		batchWork := new(big.Int)
+		var localSuffixWork *big.Int
+		p.Blockchain.Lock.RLock()
+		if currentAncestor >= len(p.Blockchain.Chain) {
 			p.Blockchain.Lock.RUnlock()
+			return outcome // the local chain was reorganized below the ancestor meanwhile
+		}
+		prevHash := p.Blockchain.Chain[currentAncestor].Hash
+		tipBefore := p.Blockchain.GetLatestBlockUnsafe().Hash
+		isForkBatch := currentAncestor < len(p.Blockchain.Chain)-1
+		if isForkBatch {
+			localSuffixWork = core.CalculateChainwork(p.Blockchain.Chain[currentAncestor+1:])
+		}
+		p.Blockchain.Lock.RUnlock()
 
-			for from := currentAncestor + 1; from <= hr.Height; {
-				// Safeguard: bound batch by block count and canonical byte budget (MaxSyncBatchBytes = 8 MiB,
-				// MaxForkSyncBatchBytes for a fork batch that is not yet heavier than the local chain).
-				if syncBatchFull(len(batchBlocks), MaxSyncBlocksPerRequest, batchBytes, isForkBatch, batchWork, localSuffixWork) {
-					break
-				}
-
-				to := from + SyncChunkSize - 1
-				if to > hr.Height {
-					to = hr.Height
-				}
-
-				rangeReq := BlockRangeRequest{FromIndex: from, ToIndex: to}
-				if p2pCompressionEnabled() {
-					rangeReq.Accept = []string{encDeflate}
-				}
-				rangeMsg := Message{
-					NetworkID: p.GetNetworkID(),
-					Type:      "GET_BLOCK_RANGE",
-					Payload:   rangeReq,
-				}
-
-				rangeResp, err := p.QueryPeer(syncPeer, rangeMsg, 15*time.Second)
-				if err != nil {
-					core.LogWarn(
-						core.LogCategorySync,
-						"GET_BLOCK_RANGE failed peer=%s from=%d to=%d err=%v",
-						syncPeer, from, to, err,
-					)
-					// Multi-peer failover: attempt alternative peers if primary fails
-					failedPeer := syncPeer
-					recovered := false
-					for _, altPeer := range p.GetDialablePeers() {
-						if altPeer == failedPeer || altPeer == "" || p.isPeerUnreachable(altPeer) || p.isPeerStale(altPeer) {
-							continue
-						}
-						core.LogInfo(core.LogCategorySync, "Attempting failover to alternative peer %s for range %d-%d", altPeer, from, to)
-						if altResp, altErr := p.QueryPeer(altPeer, rangeMsg, 15*time.Second); altErr == nil && altResp != nil && altResp.Type == "BLOCK_RANGE_RESPONSE" {
-							rangeResp = altResp
-							err = nil
-							syncPeer = altPeer
-							recovered = true
-							break
-						}
-					}
-					if !recovered {
-						fetchFailed = true
-						break
-					}
-				}
-
-				if rangeResp == nil || rangeResp.Type != "BLOCK_RANGE_RESPONSE" {
-					core.LogWarn(
-						core.LogCategorySync,
-						"Unexpected block range response peer=%s from=%d to=%d resp=%+v",
-						syncPeer, from, to, rangeResp,
-					)
-					fetchFailed = true
-					break
-				}
-
-				var br BlockRangeResponse
-				chunkBytes, err := rangeResp.PayloadBytes()
-				if err != nil {
-					core.LogWarn(
-						core.LogCategorySync,
-						"Failed to unmarshal block range payload peer=%s from=%d to=%d err=%v",
-						syncPeer, from, to, err,
-					)
-					fetchFailed = true
-					break
-				}
-				br, err = decodeBlockRangeResponse(chunkBytes)
-				if err != nil {
-					core.LogWarn(
-						core.LogCategorySync,
-						"Failed to unmarshal block range response into struct peer=%s from=%d to=%d err=%v",
-						syncPeer, from, to, err,
-					)
-					fetchFailed = true
-					break
-				}
-				if err := p.expandSyncBlockRange(&br); err != nil {
-					core.LogWarn(core.LogCategorySync, "Bad compressed block range peer=%s from=%d to=%d err=%v", syncPeer, from, to, err)
-					fetchFailed = true
-					break
-				}
-				if len(br.Blocks) > SyncChunkSize {
-					core.LogWarn(core.LogCategorySync, "Oversized block range peer=%s from=%d to=%d blocks=%d", syncPeer, from, to, len(br.Blocks))
-					fetchFailed = true
-					break
-				}
-				if len(br.Blocks) == 0 {
-					core.LogWarn(
-						core.LogCategorySync,
-						"Peer %s returned empty block list for range %d-%d",
-						syncPeer, from, to,
-					)
-					fetchFailed = true
-					break
-				}
-
-				peerIP, _, errSplit := net.SplitHostPort(syncPeer)
-				if errSplit != nil || peerIP == "" {
-					peerIP = syncPeer
-				}
-
-				// Validate start index and contiguous linkage in received partial range [HIGH-09]
-				if br.Blocks[0].Index != from {
-					fmt.Printf("[P2P] [!] Received unexpected block range start index %d (expected %d) from %s\n", br.Blocks[0].Index, from, syncPeer)
-					p.AddBanScore(peerIP, 20)
-					_ = p.RecordPeerFailure(syncPeer)
-					fetchFailed = true
-					break
-				}
-				segmentContiguous := true
-				for i := 1; i < len(br.Blocks); i++ {
-					if br.Blocks[i].Index != br.Blocks[i-1].Index+1 {
-						fmt.Printf("[P2P] [!] Received non-contiguous block range segment (height mismatch) from %s\n", syncPeer)
-						segmentContiguous = false
-						break
-					}
-					if br.Blocks[i].PrevHash != br.Blocks[i-1].Hash {
-						fmt.Printf("[P2P] [!] Received non-contiguous block range segment (hash mismatch) from %s\n", syncPeer)
-						segmentContiguous = false
-						break
-					}
-				}
-				if !segmentContiguous {
-					p.AddBanScore(peerIP, 50)
-					_ = p.RecordPeerFailure(syncPeer)
-					fetchFailed = true
-					break
-				}
-				// Check the work of each segment as it arrives, before it is buffered and before its
-				// claimed targets count towards the batch chainwork.
-				if i := firstBlockWithoutWork(br.Blocks); i >= 0 {
-					core.LogWarn(core.LogCategorySync, "Invalid proof of work in block range peer=%s block=%d", syncPeer, br.Blocks[i].Index)
-					p.AddBanScore(peerIP, 50)
-					_ = p.RecordPeerFailure(syncPeer)
-					fetchFailed = true
-					break
-				}
-
-				batchBlocks = append(batchBlocks, br.Blocks...)
-				for i := range br.Blocks {
-					batchBytes += br.Blocks[i].Size()
-				}
-				batchWork.Add(batchWork, core.CalculateChainwork(br.Blocks))
-				from += len(br.Blocks)
-				time.Sleep(10 * time.Millisecond) // Fast pipeline pacing
+		var segmentErr error
+		batchDeadline := time.Now().Add(syncBatchTimeout)
+		for from := currentAncestor + 1; from <= hr.Height; {
+			// Safeguard: bound batch by block count and canonical byte budget (MaxSyncBatchBytes = 8 MiB,
+			// MaxForkSyncBatchBytes for a fork batch that is not yet heavier than the local chain).
+			if syncBatchFull(len(batchBlocks), MaxSyncBlocksPerRequest, batchBytes, isForkBatch, batchWork, localSuffixWork) {
+				break
 			}
-
-			if len(batchBlocks) == 0 {
-				syncCompletedCleanly = false
+			if p.isShuttingDown() {
+				return syncSkipped
+			}
+			if time.Now().After(batchDeadline) {
+				tooSlow = true
 				break
 			}
 
-			if p.isShuttingDown() {
-				return
+			to := min(from+SyncChunkSize-1, hr.Height)
+			blocks, err := p.fetchSyncSegment(syncPeer, from, to, prevHash, syncPeer == peerAddress)
+			if err != nil {
+				core.LogWarn(core.LogCategorySync, "Cannot use blocks #%d-#%d from peer %s: %v", from, to, syncPeer, err)
+				segmentErr = err
+				break
 			}
+
+			batchBlocks = append(batchBlocks, blocks...)
+			for i := range blocks {
+				batchBytes += blocks[i].Size()
+			}
+			batchWork.Add(batchWork, core.CalculateChainwork(blocks))
+			prevHash = blocks[len(blocks)-1].Hash
+			from += len(blocks)
+			time.Sleep(10 * time.Millisecond) // Fast pipeline pacing
+		}
+
+		// Stop before the batch is applied once shutdown starts, so a long catch-up never applies a
+		// batch while the chain is being saved and closed.
+		if p.isShuttingDown() {
+			return syncSkipped
+		}
+
+		// An interrupted fork batch that does not outweigh the local blocks yet is discarded, and
+		// the next peer starts again at the fork point.
+		usable := len(batchBlocks) > 0
+		if isForkBatch && (segmentErr != nil || tooSlow) && batchWork.Cmp(localSuffixWork) <= 0 {
+			usable = false
+		}
+		if usable {
 			// 4. Resolve fork or catch-up atomically using ResolveFork for this batch [N-14, HIGH-09]
 			if err := p.Blockchain.ResolveFork(currentAncestor, batchBlocks); err != nil {
 				fmt.Printf("[P2P] ResolveFork with peer %s failed: %v\n", syncPeer, err)
-				_ = p.RecordPeerFailure(syncPeer)
-				if !strings.Contains(err.Error(), "chainwork") {
-					peerIP, _, errSplit := net.SplitHostPort(syncPeer)
-					if errSplit != nil || peerIP == "" {
-						peerIP = syncPeer
+				insufficientWork := strings.Contains(err.Error(), "chainwork")
+				switch {
+				case p.tipMovedFrom(tipBefore):
+					// The local chain changed while the batch was in flight; nobody is at fault.
+				case insufficientWork && syncPeer != peerAddress:
+					// A failover peer never claimed to have more work than the local chain.
+				default:
+					_ = p.RecordPeerFailure(syncPeer)
+					if !insufficientWork {
+						p.handleBlockValidationError(extractHost(syncPeer), "", err)
 					}
-					p.handleBlockValidationError(peerIP, "", err)
 				}
-				return
+				return outcome
+			}
+			if syncPeer == peerAddress {
+				delivered = true
 			}
 
 			for _, blk := range batchBlocks {
@@ -7976,103 +7964,20 @@ func (p *PeerServer) RequestChainSync(peerAddress string) {
 			p.isBlockSeenOrMark(latest.Hash)
 			p.processOrphans(latest.Hash)
 			p.processOrphanTxs()
-
-			if fetchFailed {
-				syncCompletedCleanly = false
-				break
-			}
 		}
-		if syncCompletedCleanly {
-			p.Blockchain.Lock.RLock()
-			tipIdx := p.Blockchain.GetLatestBlockUnsafe().Index
-			tipCW := p.Blockchain.GetTotalChainworkUnsafe()
-			p.Blockchain.Lock.RUnlock()
-			if tipIdx >= hr.Height-1 || (peerChainwork.Sign() > 0 && tipCW.Cmp(peerChainwork) >= 0) {
-				p.markSyncCaughtUp()
-			}
+
+		if tooSlow {
+			return outcome
 		}
-		return
-	} else {
-		p.markSyncCaughtUp()
-		if hr.Height >= 0 && hr.Height < localLatest.Index {
-			// Remote peer is behind; stream missing blocks over a persistent connection [N-02]
-			fmt.Printf("[P2P] Remote peer %s is behind (Peer: #%d, Local: #%d). Streaming missing blocks...\n",
-				peerAddress, hr.Height, localLatest.Index)
-
-			conn, release, err := p.DialPeer(peerAddress, 15*time.Second)
-			if err != nil {
-				return
+		if segmentErr != nil || !usable {
+			next := p.nextFailoverPeer(triedHosts, currentAncestor+1)
+			if next == "" {
+				return outcome
 			}
-			quitCh, unregisterStream, ok := p.registerStreamConn(conn)
-			if !ok {
-				_ = conn.Close()
-				release()
-				return
-			}
-			defer func() {
-				unregisterStream()
-				_ = conn.Close()
-				release()
-			}()
-
-			for from := hr.Height + 1; from > 0 && from <= localLatest.Index; from += SyncChunkSize {
-				if p.isShuttingDown() {
-					return
-				}
-				remaining := localLatest.Index - from
-				chunkMax := SyncChunkSize
-				if remaining < SyncChunkSize-1 {
-					chunkMax = remaining + 1
-				}
-				to := from + chunkMax - 1
-
-				p.Blockchain.Lock.RLock()
-				var chunk []core.Block
-				if from >= 0 && from < len(p.Blockchain.Chain) {
-					end := to
-					if end >= len(p.Blockchain.Chain) {
-						end = len(p.Blockchain.Chain) - 1
-					}
-					if end >= from {
-						count := end - from + 1
-						if count > 0 && count <= SyncChunkSize {
-							chunk = make([]core.Block, count)
-							copy(chunk, p.Blockchain.Chain[from:end+1])
-						}
-					}
-				}
-				p.Blockchain.Lock.RUnlock()
-
-				for _, blk := range chunk {
-					if p.isShuttingDown() {
-						return
-					}
-					msgBytes, err := json.Marshal(Message{
-						NetworkID: p.GetNetworkID(),
-						Type:      "NEW_BLOCK",
-						Payload:   blk,
-					})
-					if err == nil {
-						_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-						if _, err := conn.Write(append(msgBytes, '\n')); err != nil {
-							return
-						}
-					}
-					// Pacing 50 msgs/s, well within NEW_BLOCK budget of 80/s [T1]
-					if quitCh != nil {
-						timer := time.NewTimer(20 * time.Millisecond)
-						select {
-						case <-timer.C:
-						case <-quitCh:
-							timer.Stop()
-							return
-						}
-					} else {
-						time.Sleep(20 * time.Millisecond)
-					}
-				}
-			}
+			core.LogInfo(core.LogCategorySync, "Continuing the sync with alternative peer %s at block #%d", next, currentAncestor+1)
+			syncPeer = next
 		}
-		return
 	}
+	complete = true
+	return outcome
 }

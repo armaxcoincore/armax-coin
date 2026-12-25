@@ -19,18 +19,8 @@ import (
 // start at height 1, in answer to GET_BLOCK_RANGE.
 func startSyncPeer(t *testing.T, blocks []core.Block) string {
 	t.Helper()
-	tlsConfig, err := EnsureNodeTLSConfig(t.TempDir())
-	if err != nil {
-		t.Fatalf("EnsureNodeTLSConfig: %v", err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-
 	netID := core.NetworkID()
-	respond := func(msg rawInboundMessage) *Message {
+	return startScriptedPeer(t, func(msg rawInboundMessage) *Message {
 		switch msg.Type {
 		case "GET_HEIGHT":
 			return &Message{NetworkID: netID, Type: "HEIGHT_RESPONSE", Payload: HeightResponse{
@@ -48,7 +38,26 @@ func startSyncPeer(t *testing.T, blocks []core.Block) string {
 			}}
 		}
 		return nil
+	})
+}
+
+// closeConnection is returned by a scripted peer to close the connection instead of answering.
+var closeConnection = &Message{}
+
+// startScriptedPeer runs a TLS peer that answers each message with the result of respond, which can
+// run concurrently for several connections. A nil result sends no answer.
+func startScriptedPeer(t *testing.T, respond func(msg rawInboundMessage) *Message) string {
+	t.Helper()
+	tlsConfig, err := EnsureNodeTLSConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureNodeTLSConfig: %v", err)
 	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
 	go func() {
 		for {
 			raw, err := ln.Accept()
@@ -73,7 +82,9 @@ func startSyncPeer(t *testing.T, blocks []core.Block) string {
 					if json.Unmarshal([]byte(line), &msg) != nil {
 						return
 					}
-					if resp := respond(msg); resp != nil {
+					if resp := respond(msg); resp == closeConnection {
+						return
+					} else if resp != nil {
 						data, _ := json.Marshal(resp)
 						if _, err := conn.Write(append(data, '\n')); err != nil {
 							return
