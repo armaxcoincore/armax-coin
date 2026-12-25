@@ -28,8 +28,7 @@ func newPinTestServer(t *testing.T, dir string) *PeerServer {
 type queuedWriterContext struct {
 	context.Context
 	ps     *PeerServer
-	queued atomic.Int32
-	ran    atomic.Int32
+	queued atomic.Int32 // writers that were left waiting
 }
 
 func (c *queuedWriterContext) Err() error {
@@ -37,16 +36,21 @@ func (c *queuedWriterContext) Err() error {
 		c.ps.lifecycleLock.Unlock()
 		return nil
 	}
-	c.queued.Add(1)
+	var ran atomic.Bool
 	go func() {
 		c.ps.lifecycleLock.Lock()
 		defer c.ps.lifecycleLock.Unlock()
-		c.ran.Add(1)
+		ran.Store(true)
 	}()
 	for c.ps.lifecycleLock.TryRLock() {
 		c.ps.lifecycleLock.RUnlock()
+		if ran.Load() {
+			// The caller does not hold the lock. It was only taken for a moment by an earlier writer.
+			return nil
+		}
 		time.Sleep(time.Millisecond)
 	}
+	c.queued.Add(1)
 	return nil
 }
 

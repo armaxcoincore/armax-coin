@@ -466,9 +466,7 @@ func TestEvictionRollbackStateResetAndRPCHygiene(t *testing.T) {
 	}
 
 	// /api/supply must report the instance's network ticker rather than global core.NetworkID().
-	testBC := core.NewBlockchain(1)
-	defer testBC.Close()
-	handler := NewRPCHandler(testBC, nil, nil, &ServerConfig{NetworkID: "ARMX-TESTNET-1"})
+	handler := NewRPCHandler(bc, nil, nil, &ServerConfig{NetworkID: "ARMX-TESTNET-1"})
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/supply", nil))
 	if rec.Code != http.StatusOK {
@@ -478,7 +476,7 @@ func TestEvictionRollbackStateResetAndRPCHygiene(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode /api/supply: %v", err)
 	}
-	wantTicker := core.TickerForNetworkID(testBC.GetNetworkID())
+	wantTicker := core.TickerForNetworkID(bc.GetNetworkID())
 	if body["symbol"] != wantTicker {
 		t.Fatalf("/api/supply symbol = %v, want %q", body["symbol"], wantTicker)
 	}
