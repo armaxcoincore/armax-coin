@@ -7,11 +7,16 @@ import (
 	"testing"
 )
 
+// bindingTestTxs returns a coinbase followed by n-1 user transactions.
 func bindingTestTxs(n int) []Transaction {
 	txs := make([]Transaction, n)
 	for i := range txs {
+		sender := TestnetGenesisMiner
+		if i == 0 {
+			sender = "SYSTEM"
+		}
 		txs[i] = Transaction{
-			Sender:    "SYSTEM",
+			Sender:    sender,
 			Recipient: TestnetGenesisMiner,
 			Amount:    int64(1000 + i),
 			Nonce:     int64(i + 1),

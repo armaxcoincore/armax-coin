@@ -255,7 +255,8 @@ func readU16Bytes(data []byte, off *int) ([]byte, error) {
 
 // MarshalBinary encodes the transaction into the compact TxBinaryV1 wire format.
 // Regular ML-DSA-65 transactions serialize in ~5,320 bytes; Coinbase transactions omit
-// ML-DSA-65 keys/signatures and serialize in ~60 bytes.
+// ML-DSA-65 keys/signatures and serialize in ~60 bytes. A Coinbase that carries a sender public
+// key has no binary form and returns an error.
 func (tx *Transaction) MarshalBinary() ([]byte, error) {
 	return tx.marshalBinaryWithHRP(ActiveAddressHRP())
 }
@@ -268,6 +269,10 @@ func (tx *Transaction) marshalBinaryWithHRP(hrp string) ([]byte, error) {
 	}
 
 	isCoinbase := tx.IsCoinbase()
+	if isCoinbase && tx.SenderPub != "" {
+		// TxBinaryV1 has no field for it, and dropping it would encode a different transaction.
+		return nil, errors.New("coinbase transaction must not carry a sender public key")
+	}
 	hasExtended := (tx.Type != "" && tx.Type != TxTypeStandard) || tx.HashLock != "" || tx.TimeLock != 0 || tx.Preimage != ""
 
 	var flags byte
