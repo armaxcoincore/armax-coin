@@ -142,7 +142,7 @@ func TestConstantTimeAuthentication(t *testing.T) {
 	cookieAuth := base64.StdEncoding.EncodeToString([]byte("__cookie__:" + cookieVal))
 	reqCookie := httptest.NewRequest("POST", "/peers", nil)
 	reqCookie.Header.Set("Authorization", "Basic "+cookieAuth)
-	reqCookie.RemoteAddr = "10.0.0.5:12345"
+	reqCookie.RemoteAddr = "127.0.0.1:12345" // the cookie is valid only on the local machine
 
 	if !Authenticate(reqCookie) {
 		t.Errorf("Expected valid cookie token to pass Authenticate")

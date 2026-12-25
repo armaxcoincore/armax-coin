@@ -3,6 +3,7 @@
 package node
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/armaxcoincore/armax-coin/core"
@@ -32,5 +33,37 @@ func TestN20_ProfileBasedSeedPeers(t *testing.T) {
 	}
 	if cfgTest.P2PPort != core.TestnetP2PPort {
 		t.Fatalf("[N-20] Expected P2PPort %s on testnet, got %s", core.TestnetP2PPort, cfgTest.P2PPort)
+	}
+}
+
+// TestDefaultConfig_SeedsOnlyForPublicNetworks verifies that the default configuration of a private
+// network names no seed, so such a node never contacts the public network by default.
+func TestDefaultConfig_SeedsOnlyForPublicNetworks(t *testing.T) {
+	core.LockNetworkForTesting(t)
+	core.SetNetworkForTesting(true)
+
+	seedsOf := func(network string) []string {
+		t.Helper()
+		if err := core.SetNetwork(network); err != nil {
+			t.Fatalf("SetNetwork(%s): %v", network, err)
+		}
+		return DefaultConfig().SeedPeers
+	}
+	for _, private := range []string{"regtest", "soak"} {
+		if seeds := seedsOf(private); len(seeds) != 0 {
+			t.Errorf("default seeds on %s = %v, want none", private, seeds)
+		}
+	}
+	if got, want := seedsOf("testnet"), core.TestnetProfile.DefaultSeeds; !slices.Equal(got, want) {
+		t.Errorf("default seeds on testnet = %v, want %v", got, want)
+	}
+	if got, want := seedsOf("mainnet"), core.MainnetProfile.DefaultSeeds; !slices.Equal(got, want) {
+		t.Errorf("default seeds on mainnet = %v, want %v", got, want)
+	}
+
+	core.EnableLocalMainnet()
+	defer core.DisableLocalMainnet()
+	if seeds := seedsOf("mainnet"); len(seeds) != 0 {
+		t.Errorf("default seeds on local mainnet = %v, want none", seeds)
 	}
 }

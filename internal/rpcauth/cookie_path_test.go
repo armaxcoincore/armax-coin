@@ -41,6 +41,27 @@ func TestCookiePath_NetworkScopedUnderDataDir(t *testing.T) {
 	}
 }
 
+// TestCookiePathIn_PrefersExplicitDataDir verifies that an explicit data directory takes precedence
+// over ARMX_DATA_DIR with the same layout, and that an empty one falls back to it.
+func TestCookiePathIn_PrefersExplicitDataDir(t *testing.T) {
+	envDir := t.TempDir()
+	t.Setenv("ARMX_DATA_DIR", envDir)
+	nodeDir := filepath.Join(t.TempDir(), "node")
+	cases := []struct{ dataDir, want string }{
+		{nodeDir, filepath.Join(nodeDir, "testnet", "armax.cookie")},
+		{filepath.Join(nodeDir, "testnet"), filepath.Join(nodeDir, "testnet", "armax.cookie")},
+		{"", filepath.Join(envDir, "testnet", "armax.cookie")},
+	}
+	for _, tc := range cases {
+		if got := CookiePathIn(tc.dataDir, "testnet"); got != tc.want {
+			t.Errorf("CookiePathIn(%q) = %q, want %q", tc.dataDir, got, tc.want)
+		}
+	}
+	if _, err := os.Stat(nodeDir); !os.IsNotExist(err) {
+		t.Errorf("CookiePathIn created a directory: %v", err)
+	}
+}
+
 func TestCookiePathReadOnly_DoesNotCreateDirAndHandlesCase(t *testing.T) {
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "nested")

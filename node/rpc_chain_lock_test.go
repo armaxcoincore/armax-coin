@@ -10,9 +10,9 @@ import (
 	"github.com/armaxcoincore/armax-coin/core"
 )
 
-// TestRPCHandler_ConcurrentStatsAndMiningInfoChainRace verifies that /stats and /getmininginfo
-// read bc.Chain only under the chain read lock while blocks are appended concurrently. The data
-// race it guards against is reported by the race detector (go test -race).
+// TestRPCHandler_ConcurrentStatsAndMiningInfoChainRace verifies that /stats, /getmininginfo, /chain
+// and /history read bc.Chain only under the chain read lock while blocks are appended concurrently.
+// The data race it guards against is reported by the race detector (go test -race).
 func TestRPCHandler_ConcurrentStatsAndMiningInfoChainRace(t *testing.T) {
 	t.Setenv("ARMX_DATA_DIR", t.TempDir())
 
@@ -65,8 +65,12 @@ func TestRPCHandler_ConcurrentStatsAndMiningInfoChainRace(t *testing.T) {
 	}()
 
 	var wg sync.WaitGroup
-	statusErrs := make(chan string, 2*appended)
-	for _, path := range []string{"/stats", "/getmininginfo"} {
+	paths := []string{
+		"/stats", "/getmininginfo", "/chain?limit=20",
+		"/history?address=" + core.GenesisMiner, "/history?format=paged&address=" + core.GenesisMiner,
+	}
+	statusErrs := make(chan string, len(paths)*appended)
+	for _, path := range paths {
 		wg.Add(1)
 		go func(path string) {
 			defer wg.Done()

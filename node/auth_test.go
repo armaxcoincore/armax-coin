@@ -85,6 +85,7 @@ func TestRPCAuth_ValidationLogic(t *testing.T) {
 	cookieAuthVal := "Basic " + base64.StdEncoding.EncodeToString([]byte("__cookie__:"+token))
 	req2 := httptest.NewRequest(http.MethodPost, "/rpc", nil)
 	req2.Header.Set("Authorization", cookieAuthVal)
+	req2.RemoteAddr = "127.0.0.1:12345" // the cookie is valid only on the local machine
 	if !Authenticate(req2) {
 		t.Fatalf("Authenticate failed on valid Cookie Auth token")
 	}
@@ -101,6 +102,7 @@ func TestRPCAuth_ValidationLogic(t *testing.T) {
 	wrongCookieVal := "Basic " + base64.StdEncoding.EncodeToString([]byte("__cookie__:00000000000000000000000000000000"))
 	req4 := httptest.NewRequest(http.MethodPost, "/rpc", nil)
 	req4.Header.Set("Authorization", wrongCookieVal)
+	req4.RemoteAddr = "127.0.0.1:12345"
 	if Authenticate(req4) {
 		t.Fatalf("Authenticate accepted incorrect cookie token!")
 	}
