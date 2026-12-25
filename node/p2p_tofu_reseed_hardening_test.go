@@ -40,12 +40,6 @@ func TestTOFUPinPreservedAcrossFailureEvictionAndPrune(t *testing.T) {
 			t.Fatalf("expected peer %s to be evicted from address book after %d failures", peerAddr, MaxPeerFailures)
 		}
 
-		if pins := ps.pinnedInboundFingerprints("203.0.113.41"); pins == nil {
-			t.Fatal("expected inbound pin to remain after liveness eviction")
-		} else if _, ok := pins[fp1]; !ok {
-			t.Fatalf("expected fp1 in pinnedInboundFingerprints after eviction, got %v", pins)
-		}
-
 		if err := ps.VerifyOrRecordTOFU(peerAddr, &mockTLSConn{fingerprint: fp2}); err == nil {
 			t.Fatal("expected VerifyOrRecordTOFU to reject alternate fingerprint after failure eviction")
 		}
@@ -242,7 +236,7 @@ func TestInboundPinsIPv6ZoneAndNilTLSConfigFallback(t *testing.T) {
 
 	fp := strings.Repeat("12", 32)
 	ps.Lock.Lock()
-	ps.recordTOFUPinLocked("[fe80::1]:19333", fp)
+	ps.triedPeers["[fe80::1]:19333"] = &PeerInfo{Address: "[fe80::1]:19333", LastSeen: time.Now(), CertFingerprint: fp}
 	ps.Lock.Unlock()
 
 	for _, remote := range []string{"fe80::1%eth0", "[fe80::1%eth0]", "fe80::1"} {

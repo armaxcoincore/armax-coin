@@ -444,18 +444,6 @@ func dialEncryptedWithFallbackForNetwork(netID string, addr string, timeout time
 }
 
 func dialEncryptedWithFallbackForNetworkContext(ctx context.Context, netID string, addr string, timeout time.Duration, allowPlaintext bool, clientIdentity *tls.Certificate) (net.Conn, bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var dialCtx context.Context
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		dialCtx, cancel = context.WithTimeout(ctx, timeout)
-	} else {
-		dialCtx, cancel = context.WithCancel(ctx)
-	}
-	defer cancel()
-
 	isMainnet := false
 	if netID != "" {
 		canon, _, err := parseNetworkID(netID)
@@ -483,7 +471,7 @@ func dialEncryptedWithFallbackForNetworkContext(ctx context.Context, netID strin
 	}
 
 	if isMainnet && core.IsLocalMainnet() {
-		resolvedTargets, serverName, err := resolveAndValidateLoopbackContext(dialCtx, addr)
+		resolvedTargets, serverName, err := resolveAndValidateLoopbackContext(ctx, addr)
 		if err != nil {
 			return nil, false, err
 		}
@@ -495,6 +483,8 @@ func dialEncryptedWithFallbackForNetworkContext(ctx context.Context, netID strin
 		targets = []string{addr}
 	}
 
+	// The timeout covers one attempt (for TLS including the handshake), so the plaintext fallback and
+	// the next target are not left without time. Cancelling ctx ends the attempt in progress.
 	dialer := &net.Dialer{Timeout: timeout}
 
 	// 1. Try TLS on verified target IPs
@@ -502,7 +492,7 @@ func dialEncryptedWithFallbackForNetworkContext(ctx context.Context, netID strin
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsConf}
 		var lastTLSErr error
 		for _, target := range targets {
-			tlsConn, err := tlsDialer.DialContext(dialCtx, "tcp", target)
+			tlsConn, err := tlsDialer.DialContext(ctx, "tcp", target)
 			if err == nil {
 				return tlsConn, true, nil
 			}
@@ -520,7 +510,7 @@ func dialEncryptedWithFallbackForNetworkContext(ctx context.Context, netID strin
 	// 2. Fallback to standard TCP on verified target IPs
 	var lastTCPErr error
 	for _, target := range targets {
-		tcpConn, err := dialer.DialContext(dialCtx, "tcp", target)
+		tcpConn, err := dialer.DialContext(ctx, "tcp", target)
 		if err == nil {
 			return tcpConn, false, nil
 		}

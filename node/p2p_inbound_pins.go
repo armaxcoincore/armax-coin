@@ -60,9 +60,13 @@ func parseIPWithoutZone(raw string) net.IP {
 }
 
 // pinnedInboundFingerprints returns every certificate fingerprint pinned for remoteIP on any
-// port: operator seed pins and TOFU pins of handshake-verified peers. Inbound connections come
-// from an ephemeral source port, so pins are matched by IP only. Loopback is exempt because
-// several local nodes share it and each has its own identity.
+// port: operator seed pins and TOFU pins of seeds and of handshake-verified peers in the address
+// book. Inbound connections come from an ephemeral source port, so pins are matched by IP only.
+// Loopback is exempt because several local nodes share it and each has its own identity.
+//
+// Pins kept for peers that left the address book apply only to outbound connections. An inbound
+// session gains no trust from its address, while the address may belong to another node by now, or
+// to the same node with a new identity, which must be able to join.
 func (p *PeerServer) pinnedInboundFingerprints(remoteIP string) map[string]struct{} {
 	ip := parseIPWithoutZone(remoteIP)
 	if ip == nil || ip.IsLoopback() {
@@ -92,8 +96,11 @@ func (p *PeerServer) pinnedInboundFingerprints(remoteIP string) map[string]struc
 	p.seedPinMu.RUnlock()
 
 	p.Lock.RLock()
-	for endpoint, fp := range p.tofuPins {
-		add(endpoint, fp)
+	for endpoint, pin := range p.tofuPins {
+		// Seeds are pinned even while they have no verified entry in the address book.
+		if endpointHostIsIP(endpoint, ip) && p.isSeedEndpoint(endpoint) {
+			add(endpoint, pin.fp)
+		}
 	}
 	for endpoint, info := range p.triedPeers {
 		if info != nil {

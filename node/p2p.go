@@ -383,7 +383,7 @@ type PeerServer struct {
 	tofuLock                sync.Mutex                   // [P1 Final Fix] Serializes first-contact TOFU pinning per peer address
 	pendingTOFU             map[string]*pendingPin       // [P1 Final Fix] In-flight first-contact persistence attempts per peer
 	failedPins              map[string]string            // [P1 Final Fix] peerAddr -> cert fingerprint that failed persistence; prevents silent repinning
-	tofuPins                map[string]string            // protected by Lock; normalized endpoint -> lowercase SPKI fingerprint, survives liveness eviction
+	tofuPins                map[string]tofuPin           // protected by Lock; normalized endpoint -> pinned identity, survives liveness eviction
 	banLock                 sync.RWMutex                 // [N-15] Ban and rate limit mutex
 	banScores               map[string]banScoreEntry     // [N-15] Misbehavior ban scores per IP
 	bannedIPs               map[string]time.Time         // [N-15] Active IP bans and expiry (<= maxBannedIPs)
@@ -543,7 +543,6 @@ const (
 	maxRateTrackers            = 4096
 	maxBanScores               = 8192
 	maxSkewStrikes             = 4096
-	maxTOFUPins                = 4096
 	maxSeenTxs                 = 10000
 	maxSeenBlks                = 5000
 	maxRelayedTxs              = 10000
@@ -712,6 +711,12 @@ func (s *outboundPeerSession) lastActivity() time.Time {
 func (p *PeerServer) isShuttingDown() bool {
 	p.lifecycleLock.RLock()
 	defer p.lifecycleLock.RUnlock()
+	return p.isShuttingDownLocked()
+}
+
+// isShuttingDownLocked is isShuttingDown for a caller that holds lifecycleLock. Such a caller must not
+// use isShuttingDown: a second read lock blocks forever once a writer such as StopWithTimeout waits.
+func (p *PeerServer) isShuttingDownLocked() bool {
 	if p.state == ServerStateStopping {
 		return true
 	}
@@ -1178,6 +1183,7 @@ func (p *PeerServer) reseedPeers(ctx context.Context, verbose bool) {
 		return
 	}
 	stopped := func() bool { return ctx.Err() != nil || p.isShuttingDown() }
+	stoppedLocked := func() bool { return ctx.Err() != nil || p.isShuttingDownLocked() }
 	p.seedMu.Lock()
 	p.seedRefreshGen++
 	refreshGen := p.seedRefreshGen
@@ -1259,7 +1265,7 @@ func (p *PeerServer) reseedPeers(ctx context.Context, verbose bool) {
 	applyReseededState := func() bool {
 		p.lifecycleLock.RLock()
 		defer p.lifecycleLock.RUnlock()
-		if stopped() {
+		if stoppedLocked() {
 			return false
 		}
 		p.savePeersLock.Lock()
@@ -1339,7 +1345,7 @@ func (p *PeerServer) reseedPeers(ctx context.Context, verbose bool) {
 
 	p.lifecycleLock.RLock()
 	defer p.lifecycleLock.RUnlock()
-	if stopped() || !p.isSeedRefreshCurrent(refreshGen) {
+	if stoppedLocked() || !p.isSeedRefreshCurrent(refreshGen) {
 		return
 	}
 	p.savePeersLock.Lock()
@@ -3039,7 +3045,7 @@ func NewPeerServer(port string, bc *core.Blockchain, opts ...string) *PeerServer
 		rateTrackers:        make(map[string]*peerRateTracker),
 		pendingTOFU:         make(map[string]*pendingPin),
 		failedPins:          make(map[string]string),
-		tofuPins:            make(map[string]string),
+		tofuPins:            make(map[string]tofuPin),
 		quitChan:            make(chan struct{}),
 		outboundSessions:    make(map[string]*outboundPeerSession),
 		inflightDials:       make(map[string]*inflightPeerDial),
@@ -3054,13 +3060,16 @@ func NewPeerServer(port string, bc *core.Blockchain, opts ...string) *PeerServer
 	ps.loadPeers()
 	ps.loadWhitelist()
 	ps.loadBans()
-
-	// Seed DHT routing table with known peers
-	for _, p := range ps.Peers {
-		ps.DHT.Update(p)
-	}
+	ps.seedRoutingTable()
 
 	return ps
+}
+
+// seedRoutingTable adds the known peers to the DHT routing table after the peer store was loaded.
+func (p *PeerServer) seedRoutingTable() {
+	for _, peer := range p.GetPeers() {
+		p.DHT.Update(peer)
+	}
 }
 
 // GetState returns the current lifecycle state of the server [P1-A Lifecycle Hardening].
@@ -3694,61 +3703,6 @@ func (p *PeerServer) HasPeer(addr string) bool {
 	return false
 }
 
-// recordTOFUPinLocked stores a peer's TOFU fingerprint in the persistent pin table without
-// displacing existing entries. Caller holds p.Lock.Lock().
-func (p *PeerServer) recordTOFUPinLocked(addr, fp string) {
-	key := normalizePeerEndpoint(addr)
-	if key == "" {
-		key = strings.TrimSpace(addr)
-	}
-	val := strings.ToLower(strings.TrimSpace(fp))
-	if key == "" || val == "" {
-		return
-	}
-	if p.tofuPins == nil {
-		p.tofuPins = make(map[string]string)
-	}
-	if _, exists := p.tofuPins[key]; !exists && len(p.tofuPins) >= maxTOFUPins {
-		return
-	}
-	p.tofuPins[key] = val
-}
-
-// lookupTOFUPinLocked returns the normalized lowercase TOFU fingerprint for addr, checking
-// tofuPins first and falling back to triedPeers/newPeers. Caller holds p.Lock.RLock() or Lock().
-func (p *PeerServer) lookupTOFUPinLocked(addr string) string {
-	norm := normalizePeerEndpoint(addr)
-	if norm == "" {
-		norm = strings.TrimSpace(addr)
-	}
-	if p.tofuPins != nil {
-		if fp := strings.ToLower(strings.TrimSpace(p.tofuPins[norm])); fp != "" {
-			return fp
-		}
-		if addr != norm {
-			if fp := strings.ToLower(strings.TrimSpace(p.tofuPins[addr])); fp != "" {
-				return fp
-			}
-		}
-	}
-	for _, table := range []map[string]*PeerInfo{p.triedPeers, p.newPeers} {
-		if table == nil {
-			continue
-		}
-		for _, key := range []string{norm, addr} {
-			if key == "" {
-				continue
-			}
-			if info := table[key]; info != nil {
-				if fp := strings.ToLower(strings.TrimSpace(info.CertFingerprint)); fp != "" {
-					return fp
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // flushDirtyPeers persists any deferred peer metadata updates to disk.
 func (p *PeerServer) flushDirtyPeers() {
 	if p == nil {
@@ -3893,14 +3847,7 @@ func (p *PeerServer) RecordPeerSuccess(addr string, height int, networkID string
 		} else {
 			delete(p.newPeers, addr)
 		}
-		if hadOldPin {
-			if p.tofuPins == nil {
-				p.tofuPins = make(map[string]string)
-			}
-			p.tofuPins[normAddr] = oldPin
-		} else if p.tofuPins != nil {
-			delete(p.tofuPins, normAddr)
-		}
+		p.restoreTOFUPinLocked(normAddr, oldPin, hadOldPin)
 		p.rebuildPeersListLocked()
 		p.Lock.Unlock()
 		return fmt.Errorf("failed to persist peer store on peer success for %s: %w", addr, err)
@@ -3997,14 +3944,7 @@ func (p *PeerServer) RecordPeerFailure(addr string) error {
 				}
 				p.newPeers[addr] = oldNewCopy
 			}
-			if hadOldPin {
-				if p.tofuPins == nil {
-					p.tofuPins = make(map[string]string)
-				}
-				p.tofuPins[normAddr] = oldPin
-			} else if p.tofuPins != nil {
-				delete(p.tofuPins, normAddr)
-			}
+			p.restoreTOFUPinLocked(normAddr, oldPin, hadOldPin)
 			p.rebuildPeersListLocked()
 			p.Lock.Unlock()
 			return fmt.Errorf("failed to persist peer store on peer eviction for %s: %w", addr, err)
@@ -4064,7 +4004,7 @@ func (p *PeerServer) PruneStalePeers() (int, error) {
 	oldTried := make(map[string]*PeerInfo, len(toEvict))
 	oldNew := make(map[string]*PeerInfo, len(toEvict))
 	oldPins := make(map[string]struct {
-		val    string
+		pin    tofuPin
 		exists bool
 	}, len(toEvict))
 	for _, addr := range toEvict {
@@ -4073,11 +4013,11 @@ func (p *PeerServer) PruneStalePeers() (int, error) {
 			normAddr = strings.TrimSpace(addr)
 		}
 		if _, seen := oldPins[normAddr]; !seen {
-			val, exists := p.tofuPins[normAddr]
+			pin, exists := p.tofuPins[normAddr]
 			oldPins[normAddr] = struct {
-				val    string
+				pin    tofuPin
 				exists bool
-			}{val: val, exists: exists}
+			}{pin: pin, exists: exists}
 		}
 		if info := p.triedPeers[addr]; info != nil {
 			cp := *info
@@ -4114,11 +4054,7 @@ func (p *PeerServer) PruneStalePeers() (int, error) {
 			p.newPeers[addr] = info
 		}
 		for normAddr, prev := range oldPins {
-			if prev.exists {
-				p.tofuPins[normAddr] = prev.val
-			} else if p.tofuPins != nil {
-				delete(p.tofuPins, normAddr)
-			}
+			p.restoreTOFUPinLocked(normAddr, prev.pin, prev.exists)
 		}
 		p.rebuildPeersListLocked()
 		p.Lock.Unlock()
@@ -4150,6 +4086,7 @@ type VersionedPeerStore struct {
 	Peers               []*PeerInfo       `json:"peers"`
 	InboundFingerprints []string          `json:"inbound_fingerprints,omitempty"`
 	TOFUPins            map[string]string `json:"tofu_pins,omitempty"`
+	TOFUPinTimes        map[string]int64  `json:"tofu_pin_times,omitempty"` // Unix time of the last use of each entry in TOFUPins
 }
 
 // GetPeerStoreInitErr returns any error encountered while creating or deriving the peer store path [P1-A]
@@ -4199,8 +4136,6 @@ func (p *PeerServer) SetDataDir(dir string) error {
 	p.banPersistWg.Wait() // pending ban writes belong to the old directory
 
 	p.savePeersLock.Lock()
-	p.lastPeerStoreSave = time.Time{}
-	p.peerStoreDirty = false
 	defer p.savePeersLock.Unlock()
 
 	p.tofuLock.Lock()
@@ -4220,14 +4155,27 @@ func (p *PeerServer) SetDataDir(dir string) error {
 		p.Lock.Unlock()
 		return err
 	}
-	// Clear existing in-memory peers so missing or new store does not inherit pins from previous store!
+	p.Lock.Unlock()
+
+	p.reloadStoreState()
+	return nil
+}
+
+// reloadStoreState replaces everything that belongs to the previous data directory or network by the
+// contents of the current one, so that a missing or new store does not inherit pins, bans or peers.
+// The caller holds lifecycleLock for writing, savePeersLock and tofuLock.
+func (p *PeerServer) reloadStoreState() {
+	p.lastPeerStoreSave = time.Time{}
+	p.peerStoreDirty = false
+
+	p.Lock.Lock()
 	p.newPeers = make(map[string]*PeerInfo)
 	p.triedPeers = make(map[string]*PeerInfo)
 	p.Peers = []string{}
 	p.dialablePeers = nil
 	p.failedPins = make(map[string]string)
 	p.pendingTOFU = make(map[string]*pendingPin)
-	p.tofuPins = make(map[string]string)
+	p.tofuPins = make(map[string]tofuPin)
 	p.peerStoreCorrupted = false
 	p.DHT = NewRoutingTable(":" + p.Port)
 	p.Lock.Unlock()
@@ -4256,7 +4204,7 @@ func (p *PeerServer) SetDataDir(dir string) error {
 	p.loadPeers()
 	p.loadWhitelist()
 	p.loadBans()
-	return nil
+	p.seedRoutingTable()
 }
 
 // SetNetworkID updates the instance network ID and refreshes the peer store path [P1-A]
@@ -4275,8 +4223,6 @@ func (p *PeerServer) SetNetworkID(netID string) error {
 	p.banPersistWg.Wait() // pending ban writes belong to the old network
 
 	p.savePeersLock.Lock()
-	p.lastPeerStoreSave = time.Time{}
-	p.peerStoreDirty = false
 	defer p.savePeersLock.Unlock()
 
 	p.tofuLock.Lock()
@@ -4300,42 +4246,9 @@ func (p *PeerServer) SetNetworkID(netID string) error {
 		p.Lock.Unlock()
 		return err
 	}
-	// Clear existing in-memory peers so missing or new store does not inherit pins from previous store!
-	p.newPeers = make(map[string]*PeerInfo)
-	p.triedPeers = make(map[string]*PeerInfo)
-	p.Peers = []string{}
-	p.dialablePeers = nil
-	p.failedPins = make(map[string]string)
-	p.pendingTOFU = make(map[string]*pendingPin)
-	p.tofuPins = make(map[string]string)
-	p.peerStoreCorrupted = false
-	p.DHT = NewRoutingTable(":" + p.Port)
 	p.Lock.Unlock()
 
-	p.banLock.Lock()
-	p.bannedIPs = make(map[string]time.Time)
-	p.banScores = make(map[string]banScoreEntry)
-	p.rateTrackers = make(map[string]*peerRateTracker)
-	p.handshakeTrackers = make(map[string]tokenBucket)
-	p.skewStrikes = make(map[string][]time.Time)
-	p.banLock.Unlock()
-
-	p.syncStateMu.Lock()
-	p.peerTipClaims = make(map[string]peerTipClaim)
-	p.syncFailures = make(map[string]syncFailure)
-	p.initialSyncDone = false
-	p.lastSyncSuccess = time.Time{}
-	p.syncStateMu.Unlock()
-
-	p.inboundIdentityMu.Lock()
-	p.inboundFingerprints = make(map[string]struct{})
-	p.inboundFingerprintOrder = nil
-	p.inboundIdentityMu.Unlock()
-
-	p.closeOutboundSessions(nil)
-	p.loadPeers()
-	p.loadWhitelist()
-	p.loadBans()
+	p.reloadStoreState()
 	return nil
 }
 
@@ -4380,9 +4293,6 @@ func (p *PeerServer) loadPeers() {
 	if p.triedPeers == nil {
 		p.triedPeers = make(map[string]*PeerInfo)
 	}
-	if p.tofuPins == nil {
-		p.tofuPins = make(map[string]string)
-	}
 
 	// 1. Attempt to unmarshal into VersionedPeerStore
 	var store VersionedPeerStore
@@ -4426,6 +4336,7 @@ func (p *PeerServer) loadPeers() {
 			p.inboundIdentityMu.Unlock()
 		}
 
+		now := time.Now()
 		for addr, fp := range store.TOFUPins {
 			if addr == "" || fp == "" || p.isSelfPeerAddress(addr) {
 				continue
@@ -4435,10 +4346,9 @@ func (p *PeerServer) loadPeers() {
 					continue
 				}
 			}
-			p.recordTOFUPinLocked(addr, fp)
+			p.storeTOFUPinLocked(addr, fp, storedPinUse(store.TOFUPinTimes[addr], now))
 		}
 
-		now := time.Now()
 		for _, info := range store.Peers {
 			if info == nil || info.Address == "" || p.isSelfPeerAddress(info.Address) {
 				continue
@@ -4578,14 +4488,7 @@ func (p *PeerServer) savePeersLocked() error {
 		NetworkID: p.getNetworkIDLocked(),
 		Peers:     make([]*PeerInfo, 0, len(p.triedPeers)+len(p.newPeers)),
 	}
-	if len(p.tofuPins) > 0 {
-		store.TOFUPins = make(map[string]string, len(p.tofuPins))
-		for addr, fp := range p.tofuPins {
-			if addr != "" && fp != "" {
-				store.TOFUPins[addr] = fp
-			}
-		}
-	}
+	store.TOFUPins, store.TOFUPinTimes = p.exportTOFUPinsLocked()
 	// Deep-copy every PeerInfo value while holding p.Lock.RLock() [P1 Final Blocker]
 	for _, info := range p.triedPeers {
 		if info != nil && info.Address != "" {
@@ -6116,9 +6019,6 @@ func (p *PeerServer) addPeer(peerAddress string, persist bool) (changed bool, er
 	if p.triedPeers == nil {
 		p.triedPeers = make(map[string]*PeerInfo)
 	}
-	if p.tofuPins == nil {
-		p.tofuPins = make(map[string]string)
-	}
 
 	// Do not duplicate exact or equivalent endpoints (DNS seed vs resolved IP) [v1.0.6 dashboard fix]
 	if _, exists := p.triedPeers[peerAddress]; exists {
@@ -6757,11 +6657,6 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 		p.Lock.Unlock()
 		return nil
 	}
-	if _, known := p.tofuPins[normAddr]; !known && len(p.tofuPins) >= maxTOFUPins {
-		p.Lock.Unlock()
-		saveErr = fmt.Errorf("P2P TOFU fail-closed: pin table at capacity (%d); refusing to store new fingerprint for %s", maxTOFUPins, peerAddr)
-		return saveErr
-	}
 	var oldTriedCopy *PeerInfo
 	if pi := p.triedPeers[normAddr]; pi != nil {
 		cp := *pi
@@ -6836,11 +6731,7 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 		} else {
 			delete(p.newPeers, normAddr)
 		}
-		if hadOldPin {
-			p.tofuPins[normAddr] = oldPin
-		} else {
-			delete(p.tofuPins, normAddr)
-		}
+		p.restoreTOFUPinLocked(normAddr, oldPin, hadOldPin)
 		p.rebuildPeersListLocked()
 		p.Lock.Unlock()
 
@@ -7413,7 +7304,12 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 	p.prunePushCooldownsLocked(now)
 	p.pushCooldownMu.Unlock()
 
-	// 8. Deferred peer store metadata writes
+	// 8. Identity pins of peers that left the address book long ago (Lock)
+	p.Lock.Lock()
+	p.pruneTOFUPinsLocked(now)
+	p.Lock.Unlock()
+
+	// 9. Deferred peer store metadata writes
 	p.flushDirtyPeersIfDue(now)
 }
 
@@ -8370,6 +8266,11 @@ func (p *PeerServer) syncFromPeer(peerAddress string) (outcome syncOutcome) {
 				switch {
 				case core.IsLocalStorageError(err):
 					core.LogError(core.LogCategorySync, "Local storage failure syncing from peer %s (no peer penalty): %v", syncPeer, err)
+					if !delivered {
+						// The blocks were fine, so the peer keeps its claim. Without it this node would
+						// count as synchronized although it cannot save the blocks it is missing.
+						return syncSkipped
+					}
 				case p.tipMovedFrom(tipBefore):
 					// The local chain changed while the batch was in flight; nobody is at fault.
 				case insufficientWork && syncPeer != peerAddress:
