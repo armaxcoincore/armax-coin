@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
@@ -49,7 +50,7 @@ func (m *RPCAuthManager) lockoutTracker() *authLockoutTracker {
 
 var (
 	GlobalAuth             = &RPCAuthManager{}
-	AllowInsecureLocalhost = false // [N-19] Opt-in flag for unauthenticated localhost requests
+	AllowInsecureLocalhost atomic.Bool // [N-19] Opt-in flag for unauthenticated localhost requests
 )
 
 type authFailureRecord struct {
@@ -324,7 +325,7 @@ func (m *RPCAuthManager) authenticate(r *http.Request) bool {
 	// [N-19] Insecure localhost bypass mode is allowed ONLY if explicitly opted in via AllowInsecureLocalhost
 	authHeader := r.Header.Get("Authorization")
 	if authHeader == "" {
-		if AllowInsecureLocalhost && isTrustedLocal {
+		if AllowInsecureLocalhost.Load() && isTrustedLocal {
 			return true
 		}
 		lockout.recordFailure(clientIP)

@@ -423,7 +423,7 @@ func (tx *Transaction) verifyMultisigSignatures(r chainRules) error {
 	msg := tx.HashForNetwork(r.hashNetworkID())
 	for i, s := range signers {
 		if !pqsig.Verify(s.pub, msg, s.sig) {
-			return fmt.Errorf("multisig signature %d verification failed (invalid signature for network/message)", i)
+			return fmt.Errorf("multisig signature %d: %w", i, ErrInvalidTxSignature)
 		}
 	}
 	return nil

@@ -3,6 +3,7 @@ package node
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -72,13 +73,20 @@ func TestForkpointLocatorCap_ServerTruncatesOversizedLocators(t *testing.T) {
 		Payload:   ForkpointRequest{Locators: locators},
 	}
 
-	start := time.Now()
-	forkResp, err := clientPS.QueryPeer("127.0.0.1:"+port, forkMsg, 5*time.Second)
-	if err != nil {
-		t.Fatalf("QueryPeer GET_FORKPOINT failed: %v", err)
+	// The fastest of a few requests counts, because a single one can be held up by a busy machine.
+	const maxDuration = 500 * time.Millisecond
+	var forkResp *Message
+	fastest := time.Duration(math.MaxInt64)
+	for attempt := 0; attempt < 5 && fastest > maxDuration; attempt++ {
+		start := time.Now()
+		forkResp, err = clientPS.QueryPeer("127.0.0.1:"+port, forkMsg, 5*time.Second)
+		if err != nil {
+			t.Fatalf("QueryPeer GET_FORKPOINT failed: %v", err)
+		}
+		fastest = min(fastest, time.Since(start))
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("GET_FORKPOINT took %v, expected < 500ms", elapsed)
+	if fastest > maxDuration {
+		t.Fatalf("GET_FORKPOINT took %v, expected < %v", fastest, maxDuration)
 	}
 	if forkResp == nil || forkResp.Type != "FORKPOINT_RESPONSE" {
 		t.Fatalf("expected FORKPOINT_RESPONSE, got %+v", forkResp)

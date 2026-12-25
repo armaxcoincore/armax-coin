@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"math/big"
@@ -18,6 +19,15 @@ const (
 	// MaxReorganizationDepth defines the maximum depth of reorganization allowed (prevents deep 51% history overwrites, 720 blocks = ~1 day at 120s) [D-05]
 	MaxReorganizationDepth = 720
 )
+
+// ErrLocalStorageFailure marks a local database persistence error during block or fork
+// application so callers can distinguish local disk/store faults from invalid peer data.
+var ErrLocalStorageFailure = errors.New("local storage persistence failed")
+
+// IsLocalStorageError reports whether err represents a local storage persistence failure.
+func IsLocalStorageError(err error) bool {
+	return errors.Is(err, ErrLocalStorageFailure)
+}
 
 // Checkpoints maintains backward compatibility for legacy callers.
 // Deprecated: Use GetCheckpoint or GetNetworkCheckpoints for network-aware checkpoint resolution.
@@ -679,7 +689,7 @@ func (bc *Blockchain) ValidateAndAddBlockWithError(newBlock Block) (bool, error)
 				newBlock.Index,
 				err,
 			)
-			return false, err
+			return false, fmt.Errorf("%w: %w", ErrLocalStorageFailure, err)
 		}
 	} else {
 		bc.undoLock.Lock()
@@ -1049,7 +1059,7 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 			bc.undoLock.Lock()
 			bc.undoHistory = prevUndos
 			bc.undoLock.Unlock()
-			return fmt.Errorf("failed to persist blockchain state to disk after reorg: %w", err)
+			return fmt.Errorf("%w: failed to persist blockchain state to disk after reorg: %w", ErrLocalStorageFailure, err)
 		}
 	}
 

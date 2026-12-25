@@ -88,11 +88,13 @@ func TestN14_ForkpointLocatorDiscovery(t *testing.T) {
 	}
 
 	portA := getFreePort(t)
-	psA := NewPeerServer(portA, bcA)
+	psA := NewPeerServer(portA, bcA, filepath.Join(baseDir, "nodeA"))
+	t.Cleanup(psA.Stop)
 	go psA.StartServer()
 
 	portB := getFreePort(t)
-	psB := NewPeerServer(portB, bcB)
+	psB := NewPeerServer(portB, bcB, filepath.Join(baseDir, "nodeB"))
+	t.Cleanup(psB.Stop)
 	go psB.StartServer()
 
 	time.Sleep(100 * time.Millisecond)
@@ -239,16 +241,21 @@ func TestN14_ThreeNodeForkHealingAndIBD(t *testing.T) {
 		bc3.ValidateAndAddBlock(blk)
 	}
 
+	// The servers stop before their databases are closed. Otherwise a block that is still being pushed
+	// fails to be stored, and the sender is banned for it.
 	port1 := getFreePort(t)
-	ps1 := NewPeerServer(port1, bc1)
+	ps1 := NewPeerServer(port1, bc1, filepath.Join(baseDir, "node1"))
+	t.Cleanup(ps1.Stop)
 	go ps1.StartServer()
 
 	port2 := getFreePort(t)
-	ps2 := NewPeerServer(port2, bc2)
+	ps2 := NewPeerServer(port2, bc2, filepath.Join(baseDir, "node2"))
+	t.Cleanup(ps2.Stop)
 	go ps2.StartServer()
 
 	port3 := getFreePort(t)
-	ps3 := NewPeerServer(port3, bc3)
+	ps3 := NewPeerServer(port3, bc3, filepath.Join(baseDir, "node3"))
+	t.Cleanup(ps3.Stop)
 	go ps3.StartServer()
 
 	time.Sleep(200 * time.Millisecond)

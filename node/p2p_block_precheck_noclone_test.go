@@ -56,7 +56,7 @@ func TestT2_JunkBlocksDoNotTriggerStateCloneAndPenalize(t *testing.T) {
 // in negative cache using recalculated hash, stopping spoofed payload repetitions [T2].
 func TestT2_NegativeCacheRecordsRecalculatedHash(t *testing.T) {
 	ps := &PeerServer{
-		banScores:    make(map[string]int),
+		banScores:    make(map[string]banScoreEntry),
 		bannedIPs:    make(map[string]time.Time),
 		rateTrackers: make(map[string]*peerRateTracker),
 	}

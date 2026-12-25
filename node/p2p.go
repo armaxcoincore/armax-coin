@@ -14,7 +14,6 @@ import (
 	"io"
 	"math"
 	"math/big"
-	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
@@ -58,7 +57,6 @@ const (
 	DefaultBanDuration            = 12 * time.Hour   // Misbehavior ban duration (reduced from 24h to 12h) [v1.0.10]
 	MaxPeerInactivityDuration     = 2 * time.Hour    // Unresponsive non-seed peer eviction threshold [v1.0.10]
 	maxRebroadcastTxsPerCycle     = 100              // Cap mempool txs rebroadcast per sync cycle
-	maxConcurrentRebroadcasts     = 16               // Bounded worker pool for RebroadcastMempool
 )
 
 const (
@@ -183,7 +181,7 @@ func derivePeerStorePath(baseDataDir string, networkID string) (string, error) {
 		}
 	}
 
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	if err := os.MkdirAll(targetDir, 0700); err != nil {
 		return "", fmt.Errorf("failed to create peer store directory %s: %w", targetDir, err)
 	}
 
@@ -349,6 +347,7 @@ type PeerServer struct {
 	syncCooldowns           map[string]time.Time     // [T3] Peer IP -> last sync trigger time
 	relayLock               sync.Mutex
 	relayedTxs              map[string]map[string]time.Time
+	txSendSchedule          map[string]time.Time // peer -> end of the send slots reserved so far (relayLock), see reserveTxSend
 	syncMu                  sync.Mutex
 	syncingHosts            map[string]bool // host -> whether the running sync holds the sync gate
 	rebroadcastMu           sync.Mutex
@@ -358,7 +357,7 @@ type PeerServer struct {
 	seedAddrs               map[string]struct{} // resolved seed addresses, never evicted from the peer store
 	seedHostToIPs           map[string][]string // DNS seed endpoint -> resolved IP endpoints mapping [v1.0.6 dashboard fix]
 	seedIPToHosts           map[string][]string // resolved IP endpoint -> DNS seed endpoints mapping [v1.0.6 dashboard fix]
-	resolveSeed             func(string, bool) []string
+	resolveSeed             seedResolver        // nil means resolveDNSSeed
 	seedRefreshGen          uint64
 	inboundSessionsMu       sync.RWMutex
 	activeInboundConns      map[net.Conn]string // active inbound connections -> remote address [v1.0.6 dashboard fix]
@@ -379,17 +378,21 @@ type PeerServer struct {
 	tlsConfig               *tls.Config                  // Instance TLS config for concurrent safety
 	peerStoreCorrupted      bool                         // [Phase 5, Follow-up Point 4] Fail-closed flag when peer store file is corrupt
 	savePeersLock           sync.Mutex                   // [P1 Final Blocker] Serializes peer-store snapshot -> marshal -> write -> sync -> rename transactions
+	lastPeerStoreSave       time.Time                    // protected by savePeersLock; throttles metadata-only RecordPeerSuccess writes
+	peerStoreDirty          bool                         // protected by savePeersLock; true when metadata-only updates await flush
 	tofuLock                sync.Mutex                   // [P1 Final Fix] Serializes first-contact TOFU pinning per peer address
 	pendingTOFU             map[string]*pendingPin       // [P1 Final Fix] In-flight first-contact persistence attempts per peer
 	failedPins              map[string]string            // [P1 Final Fix] peerAddr -> cert fingerprint that failed persistence; prevents silent repinning
+	tofuPins                map[string]tofuPin           // protected by Lock; normalized endpoint -> pinned identity, survives liveness eviction
 	banLock                 sync.RWMutex                 // [N-15] Ban and rate limit mutex
-	banScores               map[string]int               // [N-15] Misbehavior ban scores per IP
-	bannedIPs               map[string]time.Time         // [N-15] Active IP bans and expiry
+	banScores               map[string]banScoreEntry     // [N-15] Misbehavior ban scores per IP
+	bannedIPs               map[string]time.Time         // [N-15] Active IP bans and expiry (<= maxBannedIPs)
 	skewStrikes             map[string][]time.Time       // [F-04] Timestamp strikes for minor clock skew
 	banFileMu               sync.Mutex                   // serializes writes of bans.json
 	banPersistWg            sync.WaitGroup               // tracks async persistBans writes for clean shutdown
-	whitelistLock           sync.RWMutex                 // [P2P Whitelist] guards whitelistIPs
+	whitelistLock           sync.RWMutex                 // [P2P Whitelist] guards whitelistIPs and staticWhitelistIPs
 	whitelistIPs            map[string]struct{}          // [P2P Whitelist] Operator-whitelisted IP addresses (exempt from bans/rate-limits)
+	staticWhitelistIPs      map[string]struct{}          // [P2P Whitelist] Config/API whitelisted IPs preserved across whitelist.json reloads
 	whitelistModTime        time.Time                    // [P2P Whitelist] last modified time of whitelist.json
 	pushMu                  sync.Mutex                   // serializes PUSH_BLOCKS application
 	pushSessionsMu          sync.Mutex
@@ -398,6 +401,8 @@ type PeerServer struct {
 	pushCooldowns           map[string]time.Time           // peer address -> last chain push
 	activeChainPushes       atomic.Int32                   // running pushChainToPeer sessions (<= MaxConcurrentChainPushes)
 	mempoolSyncRunning      atomic.Bool                    // one SyncMempool/RebroadcastMempool round at a time
+	newPeerProbesRunning    atomic.Bool                    // one probeNewPeers round at a time
+	inboundProbeBudgets     map[string]probeBudget         // probes of self-announced endpoints per source (reachabilityMu)
 	peerStoreWrites         atomic.Int64                   // completed peers.json writes (fsync + rename)
 	seedPinMu               sync.RWMutex                   // guards seedPins, seedHostPins, seedHostResolvedIPs, seedIPPins
 	seedPins                map[string]string              // normalized endpoint -> pinned SPKI fp (backwards-compatible lookup)
@@ -405,6 +410,7 @@ type PeerServer struct {
 	seedHostResolvedIPs     map[string][]string            // normalized seed host:port -> last resolved ip:port endpoints
 	seedIPPins              map[string]map[string]struct{} // normalized resolved ip:port -> set of distinct pinned SPKI fps
 	rateTrackers            map[string]*peerRateTracker    // [N-15] Token bucket and endpoint trackers
+	handshakeTrackers       map[string]tokenBucket         // inbound connection attempts per subnet (banLock)
 	BlockRangeBurst         float64                        // Configurable burst for GET_BLOCK_RANGE (token-bucket limiter; default 120.0)
 	BlockRangeRefillRate    float64                        // Configurable refill rate/sec for GET_BLOCK_RANGE (default 20.0)
 	listener                net.Listener                   // [T-06] Active TCP listener
@@ -450,6 +456,7 @@ type PeerServer struct {
 	largePayloadNotify chan struct{}
 	pushDecompressMu   sync.Mutex
 	pushDecompressSem  chan struct{}
+	rangeCompressSem   chan struct{} // slots of compressRange (created under pushDecompressMu)
 }
 
 // SyncStatus describes whether the P2P node is caught up enough to safely mine public blocks.
@@ -493,8 +500,8 @@ type peerRateTracker struct {
 	lastForkpointRefill  time.Time
 	mempoolTokens        float64
 	lastMempoolRefill    time.Time
-	handshakeTokens      float64 // inbound connection attempts, charged before the TLS handshake
-	lastHandshakeRefill  time.Time
+	newTx                tokenBucket // NEW_TX messages that are processed
+	newTxExcess          tokenBucket // NEW_TX messages above that limit that are dropped without ban score
 }
 
 func (tr *peerRateTracker) lastActive() time.Time {
@@ -507,46 +514,13 @@ func (tr *peerRateTracker) lastActive() time.Time {
 		tr.lastBlockRangeRefill,
 		tr.lastForkpointRefill,
 		tr.lastMempoolRefill,
-		tr.lastHandshakeRefill,
+		tr.newTx.last,
 	} {
 		if ts.After(latest) {
 			latest = ts
 		}
 	}
 	return latest
-}
-
-const (
-	// inboundHandshakeMsgType is the AllowMessage bucket for inbound connection attempts.
-	inboundHandshakeMsgType = "INBOUND_HANDSHAKE"
-	// inboundHandshakeBurst and inboundHandshakeRefillPerSec bound inbound attempts per subnet.
-	inboundHandshakeBurst        = 30.0
-	inboundHandshakeRefillPerSec = 5.0
-)
-
-// inboundHandshakeKeyPrefix marks rateTrackers entries that hold a subnet's inbound handshake
-// bucket, so they can never collide with a per-IP message tracker.
-const inboundHandshakeKeyPrefix = "handshake-subnet|"
-
-// allowInboundHandshake charges one inbound connection attempt to the remote subnet (/24 IPv4,
-// /48 IPv6, the same grouping as tryReserveInboundSlot) before any TLS work.
-//
-// The bucket is per subnet, not per IP: one tracker per raw TCP connect from a fresh IP let an
-// attacker rotating through IPv6 addresses fill rateTrackers, force a full sweep and sort under
-// banLock on every new connection, and get a fresh burst after each eviction. Whitelisted hosts
-// and disabled rate limiting are honoured, and an actively banned host is refused.
-func (p *PeerServer) allowInboundHandshake(remoteAddr string) bool {
-	host := extractHost(remoteAddr)
-	if p.isRateLimitDisabled() || p.isWhitelisted(host) {
-		return true
-	}
-	p.banLock.Lock()
-	banned := p.isIPActivelyBannedLocked(host, time.Now())
-	p.banLock.Unlock()
-	if banned {
-		return false
-	}
-	return p.AllowMessage(inboundHandshakeKeyPrefix+extractSubnet(remoteAddr), inboundHandshakeMsgType)
 }
 
 const (
@@ -564,18 +538,20 @@ const (
 	maxNewPeersPerMessage      = 16
 
 	// Periodic runtime map GC intervals, stale-entry TTLs, and hard size ceilings
-	runtimeMapGCInterval = 3 * time.Minute
-	maxRateTrackers      = 4096
-	maxBanScores         = 8192
-	maxSeenTxs           = 10000
-	maxSeenBlks          = 5000
-	maxRelayedTxs        = 10000
-	rateTrackerIdleTTL   = 15 * time.Minute
-	banScoreIdleTTL      = 1 * time.Hour
-	skewStrikeWindow     = 10 * time.Minute
-	seenTxTTL            = 10 * time.Minute
-	seenBlkTTL           = 30 * time.Minute
-	syncCooldownTTL      = 30 * time.Second
+	runtimeMapGCInterval       = 3 * time.Minute
+	peerSuccessPersistInterval = 5 * time.Minute
+	maxRateTrackers            = 4096
+	maxBanScores               = 8192
+	maxSkewStrikes             = 4096
+	maxSeenTxs                 = 10000
+	maxSeenBlks                = 5000
+	maxRelayedTxs              = 10000
+	rateTrackerIdleTTL         = 15 * time.Minute
+	banScoreIdleTTL            = 1 * time.Hour
+	skewStrikeWindow           = 10 * time.Minute
+	seenTxTTL                  = 10 * time.Minute
+	seenBlkTTL                 = 30 * time.Minute
+	syncCooldownTTL            = 30 * time.Second
 )
 
 var (
@@ -735,6 +711,12 @@ func (s *outboundPeerSession) lastActivity() time.Time {
 func (p *PeerServer) isShuttingDown() bool {
 	p.lifecycleLock.RLock()
 	defer p.lifecycleLock.RUnlock()
+	return p.isShuttingDownLocked()
+}
+
+// isShuttingDownLocked is isShuttingDown for a caller that holds lifecycleLock. Such a caller must not
+// use isShuttingDown: a second read lock blocks forever once a writer such as StopWithTimeout waits.
+func (p *PeerServer) isShuttingDownLocked() bool {
 	if p.state == ServerStateStopping {
 		return true
 	}
@@ -748,15 +730,25 @@ func (p *PeerServer) isShuttingDown() bool {
 	return false
 }
 
-func isOwnPublicInterfaceIP(host string) bool {
-	ip := net.ParseIP(strings.TrimSpace(host))
-	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || !ip.IsGlobalUnicast() {
-		return false
+const ownPublicIPsTTL = 60 * time.Second
+
+var (
+	ownPublicIPsMu sync.Mutex
+	ownPublicIPs   []net.IP
+	ownPublicIPsAt time.Time
+)
+
+func cachedOwnPublicIPs() []net.IP {
+	ownPublicIPsMu.Lock()
+	defer ownPublicIPsMu.Unlock()
+	if !ownPublicIPsAt.IsZero() && time.Since(ownPublicIPsAt) < ownPublicIPsTTL {
+		return ownPublicIPs
 	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return false
+		return ownPublicIPs
 	}
+	var ips []net.IP
 	for _, a := range addrs {
 		var ifaceIP net.IP
 		switch v := a.(type) {
@@ -765,7 +757,22 @@ func isOwnPublicInterfaceIP(host string) bool {
 		case *net.IPAddr:
 			ifaceIP = v.IP
 		}
-		if ifaceIP != nil && ifaceIP.Equal(ip) {
+		if ifaceIP != nil && !ifaceIP.IsLoopback() && !ifaceIP.IsPrivate() && ifaceIP.IsGlobalUnicast() {
+			ips = append(ips, ifaceIP)
+		}
+	}
+	ownPublicIPs = ips
+	ownPublicIPsAt = time.Now()
+	return ownPublicIPs
+}
+
+func isOwnPublicInterfaceIP(host string) bool {
+	ip := parseIPWithoutZone(host)
+	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || !ip.IsGlobalUnicast() {
+		return false
+	}
+	for _, ifaceIP := range cachedOwnPublicIPs() {
+		if ifaceIP.Equal(ip) {
 			return true
 		}
 	}
@@ -799,13 +806,24 @@ func isSamePeerOrHost(peerAddr, senderAddr string) bool {
 	if peerAddr == senderAddr {
 		return true
 	}
-	peerHost := extractHost(peerAddr)
-	senderHost := extractHost(senderAddr)
-	if peerHost == "" || senderHost == "" || peerHost != senderHost {
+	normPeer := normalizePeerEndpoint(peerAddr)
+	normSender := normalizePeerEndpoint(senderAddr)
+	if normPeer != "" && normPeer == normSender {
+		return true
+	}
+	peerHost := extractHost(normPeer)
+	senderHost := extractHost(normSender)
+	if peerHost == "" || senderHost == "" {
 		return false
 	}
-	if peerHost == "127.0.0.1" || peerHost == "::1" || strings.EqualFold(peerHost, "localhost") {
-		_, senderPort, err := net.SplitHostPort(senderAddr)
+	peerIP := parseIPWithoutZone(peerHost)
+	senderIP := parseIPWithoutZone(senderHost)
+	sameHost := strings.EqualFold(peerHost, senderHost) || (peerIP != nil && senderIP != nil && peerIP.Equal(senderIP))
+	if !sameHost {
+		return false
+	}
+	if isLoopbackIP(peerIP) || strings.EqualFold(peerHost, "localhost") {
+		_, senderPort, err := net.SplitHostPort(normSender)
 		if err == nil && senderPort != "" {
 			return false
 		}
@@ -823,13 +841,7 @@ func (p *PeerServer) markPeerUnreachable(addr string, ttl time.Duration) {
 		p.unreachablePeers = make(map[string]time.Time)
 	}
 	now := time.Now()
-	if len(p.unreachablePeers) > MaxAddressBookSize {
-		for k, exp := range p.unreachablePeers {
-			if now.After(exp) {
-				delete(p.unreachablePeers, k)
-			}
-		}
-	}
+	p.makeUnreachableRoomLocked(now)
 	p.unreachablePeers[addr] = now.Add(ttl)
 	norm := normalizePeerEndpoint(addr)
 	if norm != "" && norm != addr {
@@ -858,24 +870,23 @@ func (p *PeerServer) clearAllPeerUnreachable() {
 	p.unreachablePeers = nil
 }
 
-// MarkConfiguredSeeds records whether any non-empty seed endpoints were configured
-// before async DNS seeding begins, eliminating startup race windows in sync gating.
-func (p *PeerServer) MarkConfiguredSeeds(seeds []string) {
-	has := false
-	for _, s := range seeds {
-		if strings.TrimSpace(s) != "" {
-			has = true
-			break
-		}
-	}
-	p.syncStateMu.Lock()
-	p.hasConfiguredSeeds = has
-	p.syncStateMu.Unlock()
-}
-
 // SetSeedPeers records the configured seed list so the node can re-dial it after
 // losing connectivity. Seeds are protected from eviction and are re-added on demand.
 func (p *PeerServer) SetSeedPeers(seeds []string) {
+	p.setSeedPeers(context.Background(), seeds)
+}
+
+// setSeedPeers is SetSeedPeers with a context that stops the seed lookup and leaves the address
+// book and its file untouched from then on.
+func (p *PeerServer) setSeedPeers(ctx context.Context, seeds []string) {
+	p.recordSeedPeers(seeds)
+	p.reseedPeers(ctx, true)
+}
+
+// recordSeedPeers stores the configured seed list without looking the seeds up. A server that
+// resolves them in the background calls it before StartServer, so that the sync gate knows from the
+// start that seeds exist and stored seed addresses keep their protection.
+func (p *PeerServer) recordSeedPeers(seeds []string) {
 	uniqueSeeds := make([]string, 0, len(seeds))
 	seen := make(map[string]struct{}, len(seeds))
 	for _, seed := range seeds {
@@ -898,8 +909,6 @@ func (p *PeerServer) SetSeedPeers(seeds []string) {
 	p.syncStateMu.Lock()
 	p.hasConfiguredSeeds = len(uniqueSeeds) > 0
 	p.syncStateMu.Unlock()
-
-	p.reseedPeers(true)
 }
 
 func (p *PeerServer) isSeedPeer(addr string) bool {
@@ -924,12 +933,14 @@ func (p *PeerServer) isSeedPeer(addr string) bool {
 }
 
 // ReseedPeers (re)resolves the configured seeds and puts them back in the address book,
-// clearing any unreachable cooldown on them.
+// clearing any unreachable cooldown on them. A lookup in progress ends when the server stops, so a
+// slow or offline DNS server cannot hold up the shutdown.
 func (p *PeerServer) ReseedPeers() {
-	p.reseedPeers(false)
+	ctx, cancel := p.cycleContext()
+	defer cancel()
+	p.reseedPeers(ctx, false)
 }
 
-// reseedPeers prints the resolved addresses only when verbose (first call at startup).
 // IsLocalMainnet reports whether this PeerServer instance represents an isolated local Mainnet node.
 func (p *PeerServer) IsLocalMainnet() bool {
 	if p == nil {
@@ -960,18 +971,23 @@ func normalizePeerEndpoint(addr string) string {
 		host = "127.0.0.1"
 	}
 
-	if ip := net.ParseIP(host); ip != nil {
+	baseHost, zone, hasZone := strings.Cut(host, "%")
+	if ip := net.ParseIP(baseHost); ip != nil {
 		if ip4 := ip.To4(); ip4 != nil {
 			if port != "" {
 				return ip4.String() + ":" + port
 			}
 			return ip4.String()
 		}
-		// Canonical compressed IPv6 format
-		if port != "" {
-			return "[" + ip.String() + "]:" + port
+		// Canonical compressed IPv6 format (preserving any non-empty zone ID inside brackets)
+		zoneSuffix := ""
+		if hasZone && zone != "" {
+			zoneSuffix = "%" + zone
 		}
-		return "[" + ip.String() + "]"
+		if port != "" {
+			return "[" + ip.String() + zoneSuffix + "]:" + port
+		}
+		return "[" + ip.String() + zoneSuffix + "]"
 	}
 
 	lowerHost := strings.ToLower(host)
@@ -979,6 +995,22 @@ func normalizePeerEndpoint(addr string) string {
 		return lowerHost + ":" + port
 	}
 	return lowerHost
+}
+
+// isIPLiteralEndpoint reports whether endpoint is a valid ip:port (or [ipv6]:port) literal.
+func isIPLiteralEndpoint(endpoint string) bool {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(endpoint))
+	if err != nil || port == "" {
+		return false
+	}
+	return parseIPWithoutZone(host) != nil
+}
+
+// isSeedRefreshCurrent reports whether refreshGen is still the latest seed refresh generation.
+func (p *PeerServer) isSeedRefreshCurrent(refreshGen uint64) bool {
+	p.seedMu.RLock()
+	defer p.seedMu.RUnlock()
+	return p.seedRefreshGen == refreshGen
 }
 
 func (p *PeerServer) areEndpointsEquivalent(addr1, addr2 string) bool {
@@ -1144,10 +1176,14 @@ func (p *PeerServer) isSeedEndpoint(addr string) bool {
 	return false
 }
 
-func (p *PeerServer) reseedPeers(verbose bool) {
+// reseedPeers prints the resolved addresses only when verbose (first call at startup). It gives up
+// once ctx is cancelled or the server is stopping.
+func (p *PeerServer) reseedPeers(ctx context.Context, verbose bool) {
 	if p.IsLocalMainnet() {
 		return
 	}
+	stopped := func() bool { return ctx.Err() != nil || p.isShuttingDown() }
+	stoppedLocked := func() bool { return ctx.Err() != nil || p.isShuttingDownLocked() }
 	p.seedMu.Lock()
 	p.seedRefreshGen++
 	refreshGen := p.seedRefreshGen
@@ -1163,24 +1199,23 @@ func (p *PeerServer) reseedPeers(verbose bool) {
 	ipToUniqueHosts := make(map[string]map[string]struct{})
 	seedAddrs := make(map[string]struct{})
 	seenSeeds := make(map[string]struct{})
-	for _, seed := range seeds {
-		if p.isShuttingDown() {
-			return
-		}
-		seedKey := normalizePeerEndpoint(seed)
-		if _, exists := seenSeeds[seedKey]; exists {
-			continue
-		}
-		seenSeeds[seedKey] = struct{}{}
-		seedHost, _, splitErr := net.SplitHostPort(seedKey)
-		isHostnameSeed := splitErr == nil && net.ParseIP(seedHost) == nil
+	dnsFailedSeeds := make(map[string]string)
+
+	recordResolved := func(seed, seedKey string, isHostnameSeed bool, addrs []string) int {
 		uniqueIPs := make(map[string]struct{})
-		for _, addr := range resolveSeed(seed, verbose) {
+		count := 0
+		for _, addr := range addrs {
 			addr = strings.TrimSpace(addr)
 			if addr == "" {
 				continue
 			}
 			normalized := normalizePeerEndpoint(addr)
+			if normalized == "" {
+				continue
+			}
+			if isHostnameSeed && !isIPLiteralEndpoint(normalized) {
+				continue
+			}
 			if _, exists := uniqueIPs[normalized]; exists {
 				continue
 			}
@@ -1193,7 +1228,7 @@ func (p *PeerServer) reseedPeers(verbose bool) {
 			if normalized != addr {
 				ipToHosts[normalized] = append(ipToHosts[normalized], seed)
 			}
-			if isHostnameSeed && normalized != "" {
+			if isHostnameSeed {
 				if ipToUniqueHosts[normalized] == nil {
 					ipToUniqueHosts[normalized] = make(map[string]struct{})
 				}
@@ -1201,52 +1236,122 @@ func (p *PeerServer) reseedPeers(verbose bool) {
 			}
 			seedAddrs[addr] = struct{}{}
 			seedAddrs[normalized] = struct{}{}
+			count++
+		}
+		return count
+	}
+
+	for _, seed := range seeds {
+		if stopped() {
+			return
+		}
+		seedKey := normalizePeerEndpoint(seed)
+		if _, exists := seenSeeds[seedKey]; exists {
+			continue
+		}
+		seenSeeds[seedKey] = struct{}{}
+		seedHost, _, splitErr := net.SplitHostPort(seedKey)
+		isHostnameSeed := splitErr == nil && parseIPWithoutZone(seedHost) == nil
+		resolved := resolveSeed(ctx, seed, verbose)
+		if recordResolved(seed, seedKey, isHostnameSeed, resolved) == 0 && isHostnameSeed {
+			dnsFailedSeeds[seedKey] = seed
 		}
 	}
-
-	p.seedMu.Lock()
-	if refreshGen != p.seedRefreshGen {
-		p.seedMu.Unlock()
+	if stopped() {
+		// An interrupted lookup falls back to the unresolved name; do not record that.
 		return
 	}
-	oldAddrs := p.seedAddrs
-	p.seedAddrs = seedAddrs
-	p.seedHostToIPs = hostToIPs
-	p.seedIPToHosts = ipToHosts
-	p.seedMu.Unlock()
 
-	p.syncSeedPinsFromHostMap(hostToIPs)
+	applyReseededState := func() bool {
+		p.lifecycleLock.RLock()
+		defer p.lifecycleLock.RUnlock()
+		if stoppedLocked() {
+			return false
+		}
+		p.savePeersLock.Lock()
+		defer p.savePeersLock.Unlock()
 
-	removedStalePeers := false
-	if len(oldAddrs) > 0 {
-		p.Lock.Lock()
-		for staleAddr := range oldAddrs {
-			if _, stillSeeded := seedAddrs[staleAddr]; stillSeeded {
-				continue
+		p.seedMu.Lock()
+		if refreshGen != p.seedRefreshGen {
+			p.seedMu.Unlock()
+			return false
+		}
+		// Retain previously resolved seed IPs and pins when DNS temporarily fails.
+		for seedKey, seed := range dnsFailedSeeds {
+			var prev []string
+			for _, candidate := range p.seedHostToIPs[seed] {
+				if isIPLiteralEndpoint(normalizePeerEndpoint(candidate)) {
+					prev = append(prev, candidate)
+				}
 			}
-			if _, trusted := p.triedPeers[staleAddr]; !trusted {
-				if _, exists := p.newPeers[staleAddr]; exists {
-					delete(p.newPeers, staleAddr)
-					removedStalePeers = true
+			for _, candidate := range p.seedHostToIPs[seedKey] {
+				if isIPLiteralEndpoint(normalizePeerEndpoint(candidate)) {
+					prev = append(prev, candidate)
+				}
+			}
+			if recordResolved(seed, seedKey, true, prev) == 0 {
+				seedAddrs[seed] = struct{}{}
+				if seedKey != "" {
+					seedAddrs[seedKey] = struct{}{}
 				}
 			}
 		}
-		p.rebuildPeersListLocked()
-		p.Lock.Unlock()
-	}
-	if removedStalePeers {
-		if err := p.savePeers(); err != nil {
-			fmt.Printf("[P2P] Failed to persist removal of stale DNS seed peers: %v\n", err)
+		oldAddrs := p.seedAddrs
+		p.seedAddrs = seedAddrs
+		p.seedHostToIPs = hostToIPs
+		p.seedIPToHosts = ipToHosts
+		p.seedMu.Unlock()
+
+		p.syncSeedPinsFromHostMap(hostToIPs)
+
+		removedStalePeers := false
+		if len(oldAddrs) > 0 {
+			p.Lock.Lock()
+			for staleAddr := range oldAddrs {
+				if _, stillSeeded := seedAddrs[staleAddr]; stillSeeded {
+					continue
+				}
+				if _, trusted := p.triedPeers[staleAddr]; !trusted {
+					if _, exists := p.newPeers[staleAddr]; exists {
+						delete(p.newPeers, staleAddr)
+						removedStalePeers = true
+					}
+				}
+			}
+			p.rebuildPeersListLocked()
+			p.Lock.Unlock()
 		}
+		if removedStalePeers {
+			if err := p.savePeersLocked(); err != nil {
+				fmt.Printf("[P2P] Failed to persist removal of stale DNS seed peers: %v\n", err)
+			}
+		}
+		return true
+	}
+
+	if !applyReseededState() {
+		return
 	}
 
 	for addr := range seedAddrs {
+		if stopped() || !p.isSeedRefreshCurrent(refreshGen) {
+			return
+		}
 		p.clearPeerUnreachable(addr)
 		if err := p.AddPeer(addr); err != nil {
 			fmt.Printf("[P2P] Failed to refresh DNS seed peer %s: %v\n", addr, err)
 		}
 	}
 
+	p.lifecycleLock.RLock()
+	defer p.lifecycleLock.RUnlock()
+	if stoppedLocked() || !p.isSeedRefreshCurrent(refreshGen) {
+		return
+	}
+	p.savePeersLock.Lock()
+	defer p.savePeersLock.Unlock()
+
+	seedHostChanged := false
 	if len(ipToUniqueHosts) > 0 {
 		p.Lock.Lock()
 		for addr := range seedAddrs {
@@ -1267,16 +1372,25 @@ func (p *PeerServer) reseedPeers(verbose bool) {
 						continue
 					}
 					if info := table[key]; info != nil {
-						if len(hosts) > 1 {
-							info.SeedHost = ""
-						} else if assignedHost != "" {
-							info.SeedHost = assignedHost
+						nextHost := ""
+						if len(hosts) == 1 {
+							nextHost = assignedHost
+						}
+						if info.SeedHost != nextHost {
+							info.SeedHost = nextHost
+							seedHostChanged = true
 						}
 					}
 				}
 			}
 		}
 		p.Lock.Unlock()
+	}
+
+	if seedHostChanged {
+		if err := p.savePeersLocked(); err != nil {
+			fmt.Printf("[P2P] Failed to persist refreshed DNS seed peers: %v\n", err)
+		}
 	}
 }
 
@@ -1312,14 +1426,24 @@ func (p *PeerServer) isPeerStale(addr string) bool {
 	if addr == "" || p.isSeedPeer(addr) {
 		return false
 	}
+	norm := normalizePeerEndpoint(addr)
 	p.Lock.RLock()
 	defer p.Lock.RUnlock()
 	var info *PeerInfo
-	if p.triedPeers != nil {
-		info = p.triedPeers[addr]
-	}
-	if info == nil && p.newPeers != nil {
-		info = p.newPeers[addr]
+	for _, table := range []map[string]*PeerInfo{p.triedPeers, p.newPeers} {
+		if table == nil {
+			continue
+		}
+		if pi := table[addr]; pi != nil {
+			info = pi
+			break
+		}
+		if norm != "" && norm != addr {
+			if pi := table[norm]; pi != nil {
+				info = pi
+				break
+			}
+		}
 	}
 	if info == nil {
 		return false
@@ -1343,16 +1467,20 @@ func (p *PeerServer) isPeerVerified(addr string) bool {
 	if p.isSeedPeer(addr) {
 		return true
 	}
+	norm := normalizePeerEndpoint(addr)
 	p.Lock.RLock()
 	defer p.Lock.RUnlock()
-	if p.triedPeers != nil {
-		if pi, ok := p.triedPeers[addr]; ok && pi != nil && !pi.LastSeen.IsZero() {
+	for _, table := range []map[string]*PeerInfo{p.triedPeers, p.newPeers} {
+		if table == nil {
+			continue
+		}
+		if pi, ok := table[addr]; ok && pi != nil && !pi.LastSeen.IsZero() {
 			return true
 		}
-	}
-	if p.newPeers != nil {
-		if pi, ok := p.newPeers[addr]; ok && pi != nil && !pi.LastSeen.IsZero() {
-			return true
+		if norm != "" && norm != addr {
+			if pi, ok := table[norm]; ok && pi != nil && !pi.LastSeen.IsZero() {
+				return true
+			}
 		}
 	}
 	return false
@@ -1382,10 +1510,6 @@ func (p *PeerServer) shouldSelfAnnounceTo(target string) bool {
 // from the outside before adding it to the address book and DHT. If unreachable (behind NAT/firewall),
 // it caches the address in unreachablePeers so the node never wastes connections or spams logs.
 func (p *PeerServer) verifyAndAddInboundPeer(candidateAddr string) {
-	if candidateAddr == "" || p.isShuttingDown() || p.isSelfPeerAddress(candidateAddr) || p.HasPeer(candidateAddr) || p.isPeerUnreachable(candidateAddr) {
-		return
-	}
-
 	host, portStr, err := net.SplitHostPort(candidateAddr)
 	if err != nil || host == "" || portStr == "" {
 		return
@@ -1394,18 +1518,15 @@ func (p *PeerServer) verifyAndAddInboundPeer(candidateAddr string) {
 	if err != nil || port < 1 || port > 65535 {
 		return
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if p.IsLocalMainnet() && !isLoopbackIP(ip) {
-			return
-		}
-		p.Lock.RLock()
-		allowPrivate := p.AllowPrivatePeers
-		p.Lock.RUnlock()
-		isPrivateOrLoopback := ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
-		if isPrivateOrLoopback && !allowPrivate {
-			return
-		}
-	} else if p.IsLocalMainnet() && !strings.EqualFold(host, "localhost") {
+	candidateAddr = net.JoinHostPort(host, strconv.Itoa(port))
+	if p.isShuttingDown() || p.isSelfPeerAddress(candidateAddr) || p.HasPeer(candidateAddr) || p.isPeerUnreachable(candidateAddr) {
+		return
+	}
+	ip := net.ParseIP(host)
+	if p.IsLocalMainnet() && !isLoopbackIP(ip) && !strings.EqualFold(host, "localhost") {
+		return
+	}
+	if !p.networkAllowsPeerHost(host, ip) || p.IsBanned(host) {
 		return
 	}
 
@@ -1413,14 +1534,15 @@ func (p *PeerServer) verifyAndAddInboundPeer(candidateAddr string) {
 	if p.probingPeers == nil {
 		p.probingPeers = make(map[string]bool)
 	}
-	if p.probingPeers[candidateAddr] || len(p.probingPeers) >= maxConcurrentInboundProbes {
+	if p.probingPeers[candidateAddr] || len(p.probingPeers) >= maxConcurrentInboundProbes ||
+		!p.takeInboundProbeLocked(ip, time.Now()) {
 		p.reachabilityMu.Unlock()
 		return
 	}
 	p.probingPeers[candidateAddr] = true
 	p.reachabilityMu.Unlock()
 
-	go func() {
+	if !p.goTracked(func() {
 		defer func() {
 			p.reachabilityMu.Lock()
 			delete(p.probingPeers, candidateAddr)
@@ -1438,6 +1560,10 @@ func (p *PeerServer) verifyAndAddInboundPeer(candidateAddr string) {
 		if err != nil || resp == nil || resp.Type != "HEIGHT_RESPONSE" {
 			// Local outbound slot saturation must not blacklist honest inbound peers for 2 hours.
 			if errors.Is(err, errOutboundLimitExceeded) {
+				// Keep the address, so that a later round of probeNewPeers can check it.
+				if err := p.AddPeer(candidateAddr); err != nil {
+					core.LogDebug(core.LogCategoryDiscovery, "Failed to store announced peer %s: %v", candidateAddr, err)
+				}
 				return
 			}
 			// Peer port is closed / behind NAT / unreachable; cache negative result to prevent retry spam.
@@ -1454,12 +1580,21 @@ func (p *PeerServer) verifyAndAddInboundPeer(candidateAddr string) {
 		_ = json.Unmarshal(b, &hr)
 
 		p.clearPeerUnreachable(candidateAddr)
-		if err := p.AddPeer(candidateAddr); err == nil {
-			_ = p.RecordPeerSuccess(candidateAddr, hr.Height, resp.NetworkID)
-			p.DHT.Update(candidateAddr)
+		if err := p.AddPeer(candidateAddr); err != nil {
+			return
+		}
+		// The address book may have no room for the peer even now that it is verified.
+		if err := p.RecordPeerSuccess(candidateAddr, hr.Height, resp.NetworkID); err == nil && p.HasPeer(candidateAddr) {
+			if p.DHT != nil {
+				p.DHT.Update(candidateAddr)
+			}
 			core.LogInfo(core.LogCategoryDiscovery, "Verified reachable public peer %s (height #%d) and added as relay node", candidateAddr, hr.Height)
 		}
-	}()
+	}) {
+		p.reachabilityMu.Lock()
+		delete(p.probingPeers, candidateAddr)
+		p.reachabilityMu.Unlock()
+	}
 }
 
 func (p *PeerServer) registerOutboundConnSession(
@@ -1467,7 +1602,8 @@ func (p *PeerServer) registerOutboundConnSession(
 	conn net.Conn,
 	release func(),
 ) (*outboundPeerSession, error) {
-	// Acquire lifecycleLock (Level 1) BEFORE outboundMu to strictly respect the lock hierarchy.
+	// Acquire lifecycleLock (Level 1) BEFORE outboundMu and hold it through outboundSessions
+	// insertion so StopWithTimeout cannot close sessions between the check and registration.
 	p.lifecycleLock.RLock()
 	if p.state == ServerStateStopping {
 		p.lifecycleLock.RUnlock()
@@ -1494,7 +1630,6 @@ func (p *PeerServer) registerOutboundConnSession(
 		}
 		cycle.connsMu.Unlock()
 	}
-	p.lifecycleLock.RUnlock()
 
 	session := &outboundPeerSession{
 		peerAddress: peerAddress,
@@ -1515,6 +1650,7 @@ func (p *PeerServer) registerOutboundConnSession(
 	}
 	p.outboundSessions[peerAddress] = session
 	p.outboundMu.Unlock()
+	p.lifecycleLock.RUnlock()
 
 	if oldSession != nil {
 		oldSession.close()
@@ -1660,14 +1796,12 @@ func (p *PeerServer) dropOutboundSession(
 	}
 }
 
-// evictIdleOutboundSession closes and removes the least-recently-used idle outbound session
-// (preferring non-seed sessions without recent non-heartbeat traffic) to free an outbound slot.
-// Candidate snapshots are released from outboundMu before calling isSeedEndpoint and sess.close()
-// so lock ordering never nests outboundMu -> seedMu/cycle.connsMu/connLock.
-func (p *PeerServer) evictIdleOutboundSession(excludeAddr string) bool {
-	if p == nil {
-		return false
-	}
+// evictOutboundSession closes and removes the least-recently-used idle outbound session among those
+// that mayEvict accepts (preferring non-seed sessions without recent non-heartbeat traffic) to free
+// an outbound slot. Candidate snapshots are released from outboundMu before calling mayEvict,
+// isSeedEndpoint and sess.close() so lock ordering never nests
+// outboundMu -> Lock/seedMu/cycle.connsMu/connLock.
+func (p *PeerServer) evictOutboundSession(excludeAddr string, mayEvict func(addr string) bool) bool {
 	type evictCandidate struct {
 		addr     string
 		sess     *outboundPeerSession
@@ -1691,12 +1825,16 @@ func (p *PeerServer) evictIdleOutboundSession(excludeAddr string) bool {
 	}
 	p.outboundMu.Unlock()
 
+	allowed := candidates[:0]
+	for _, c := range candidates {
+		if mayEvict(c.addr) {
+			c.isSeed = p.isSeedEndpoint(c.addr)
+			allowed = append(allowed, c)
+		}
+	}
+	candidates = allowed
 	if len(candidates) == 0 {
 		return false
-	}
-
-	for i := range candidates {
-		candidates[i].isSeed = p.isSeedEndpoint(candidates[i].addr)
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
@@ -1778,10 +1916,13 @@ func (s *outboundPeerSession) roundTrip(
 	msgData []byte,
 	timeout time.Duration,
 ) (string, error) {
+	if s == nil {
+		return "", errSessionClosed
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s == nil || s.closed.Load() || s.conn == nil || s.reader == nil {
+	if s.closed.Load() || s.conn == nil || s.reader == nil {
 		return "", errSessionClosed
 	}
 
@@ -1811,10 +1952,13 @@ func (s *outboundPeerSession) roundTrip(
 }
 
 func (s *outboundPeerSession) readNextLine(timeout time.Duration) (string, error) {
+	if s == nil {
+		return "", errSessionClosed
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s == nil || s.closed.Load() || s.conn == nil || s.reader == nil {
+	if s.closed.Load() || s.conn == nil || s.reader == nil {
 		return "", errSessionClosed
 	}
 
@@ -1842,10 +1986,13 @@ func (s *outboundPeerSession) send(
 	msgData []byte,
 	timeout time.Duration,
 ) error {
+	if s == nil {
+		return errSessionClosed
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s == nil || s.closed.Load() || s.conn == nil {
+	if s.closed.Load() || s.conn == nil {
 		return errSessionClosed
 	}
 
@@ -1934,7 +2081,7 @@ func (p *PeerServer) markTxSeen(txHash string) {
 			}
 		}
 		if len(p.seenTxs) >= maxSeenTxs {
-			evictOldestTimeMapEntries(p.seenTxs, maxSeenTxs-1)
+			evictOldestTimeMapEntries(p.seenTxs, batchEvictionTarget(maxSeenTxs))
 		}
 	}
 	p.seenTxs[txHash] = now
@@ -1942,7 +2089,8 @@ func (p *PeerServer) markTxSeen(txHash string) {
 
 const txRelayRetryTTL = 10 * time.Minute
 
-// pruneRelayedTxsLocked purges expired relay claims and enforces targetMax under p.relayLock.
+// pruneRelayedTxsLocked purges expired relay claims and, when more than targetMax transactions remain,
+// evicts the oldest down to batchEvictionTarget(targetMax). The caller holds p.relayLock.
 func (p *PeerServer) pruneRelayedTxsLocked(now time.Time, targetMax int) {
 	if len(p.relayedTxs) == 0 {
 		return
@@ -1978,7 +2126,7 @@ func (p *PeerServer) pruneRelayedTxsLocked(now time.Time, targetMax int) {
 			}
 			return buckets[i].hash < buckets[j].hash
 		})
-		excess := len(p.relayedTxs) - targetMax
+		excess := len(p.relayedTxs) - batchEvictionTarget(targetMax)
 		for i := 0; i < excess && i < len(buckets); i++ {
 			delete(p.relayedTxs, buckets[i].hash)
 		}
@@ -2062,10 +2210,13 @@ func (p *PeerServer) isBlockSeen(blkHash string) bool {
 func (p *PeerServer) markBlockSeen(blkHash string) {
 	p.seenLock.Lock()
 	defer p.seenLock.Unlock()
+	p.markBlockSeenLocked(blkHash, time.Now())
+}
+
+func (p *PeerServer) markBlockSeenLocked(blkHash string, now time.Time) {
 	if p.seenBlks == nil {
 		p.seenBlks = make(map[string]time.Time)
 	}
-	now := time.Now()
 	if _, exists := p.seenBlks[blkHash]; !exists && len(p.seenBlks) >= maxSeenBlks {
 		for h, t := range p.seenBlks {
 			if now.Sub(t) > seenBlkTTL {
@@ -2073,18 +2224,26 @@ func (p *PeerServer) markBlockSeen(blkHash string) {
 			}
 		}
 		if len(p.seenBlks) >= maxSeenBlks {
-			evictOldestTimeMapEntries(p.seenBlks, maxSeenBlks-1)
+			evictOldestTimeMapEntries(p.seenBlks, batchEvictionTarget(maxSeenBlks))
 		}
 	}
 	p.seenBlks[blkHash] = now
 }
 
-// isBlockSeenOrMark checks if seen and marks (provided for backwards compatibility)
+// isBlockSeenOrMark atomically checks if blkHash was recently seen and marks it if not.
 func (p *PeerServer) isBlockSeenOrMark(blkHash string) bool {
-	if p.isBlockSeen(blkHash) {
-		return true
+	p.seenLock.Lock()
+	defer p.seenLock.Unlock()
+	now := time.Now()
+	if p.seenBlks != nil {
+		if seenAt, exists := p.seenBlks[blkHash]; exists {
+			if now.Sub(seenAt) <= seenBlkTTL {
+				return true
+			}
+			delete(p.seenBlks, blkHash)
+		}
 	}
-	p.markBlockSeen(blkHash)
+	p.markBlockSeenLocked(blkHash, now)
 	return false
 }
 
@@ -2523,6 +2682,19 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 		return false
 	}
 
+	// Signing is randomized, so a sender can make any number of valid copies of one transaction that
+	// differ only in their signature. Copies of a transaction this node already holds are dropped
+	// before the signature check. A held orphan has passed that check itself, so it cannot hide a
+	// valid copy; the copy is not marked seen, because it was not checked.
+	if p.HasOrphanTx(txHash) {
+		return true
+	}
+	if next := p.Blockchain.GetPendingNonce(tx.Sender) + 1; tx.Nonce < next {
+		core.LogDebug(core.LogCategoryMempool, "Dropped transaction %s from peer %s: nonce %d is already used (next: %d)",
+			txHash, peerIP, tx.Nonce, next)
+		return false
+	}
+
 	success, msg := p.Blockchain.AddTransaction(tx)
 	if success {
 		core.LogInfo(core.LogCategoryMempool, "Accepted transaction %s from peer %s",
@@ -2534,8 +2706,13 @@ func (p *PeerServer) ProcessIncomingTx(tx core.Transaction, peerIP string) bool 
 		return true
 	}
 
-	// Hold out-of-order nonces in orphan pool bounded by global MaxOrphanTxs and per-peer MaxOrphanTxsPerPeer [N-17]
-	if strings.Contains(strings.ToLower(msg), "nonce") {
+	if msg == core.TxRejectInvalidSignature && peerIP != "" {
+		p.AddBanScore(extractHost(peerIP), invalidTxSignatureBanScore)
+	}
+
+	// Hold out-of-order nonces in orphan pool bounded by global MaxOrphanTxs and per-peer MaxOrphanTxsPerPeer [N-17].
+	// Only this message says that every other check passed; other messages can quote fields of tx.
+	if strings.HasPrefix(msg, core.TxRejectNoncePrefix) {
 		if err := p.checkOrphanTxNonce(&tx); err != nil {
 			core.LogWarn(core.LogCategoryMempool, "Rejected transaction %s from peer %s: %v", txHash, peerIP, err)
 			return false
@@ -2769,10 +2946,7 @@ func (p *PeerServer) processOrphanTxsWithDepth(depth int) {
 func (p *PeerServer) GetBanScore(ip string) int {
 	p.banLock.RLock()
 	defer p.banLock.RUnlock()
-	if p.banScores == nil {
-		return 0
-	}
-	return p.banScores[ip]
+	return p.banScores[ip].score
 }
 
 // GetNetworkID returns the synchronized network protocol ID for this PeerServer instance [C-33].
@@ -2863,13 +3037,15 @@ func NewPeerServer(port string, bc *core.Blockchain, opts ...string) *PeerServer
 		expectedChains:      make(map[string]time.Time),
 		orphanBlocks:        make(map[string]*orphanBlockEntry),
 		orphanTxs:           make(map[string]*orphanTxEntry),
-		banScores:           make(map[string]int),
+		banScores:           make(map[string]banScoreEntry),
 		bannedIPs:           make(map[string]time.Time),
 		skewStrikes:         make(map[string][]time.Time),
 		whitelistIPs:        make(map[string]struct{}),
+		staticWhitelistIPs:  make(map[string]struct{}),
 		rateTrackers:        make(map[string]*peerRateTracker),
 		pendingTOFU:         make(map[string]*pendingPin),
 		failedPins:          make(map[string]string),
+		tofuPins:            make(map[string]tofuPin),
 		quitChan:            make(chan struct{}),
 		outboundSessions:    make(map[string]*outboundPeerSession),
 		inflightDials:       make(map[string]*inflightPeerDial),
@@ -2884,13 +3060,16 @@ func NewPeerServer(port string, bc *core.Blockchain, opts ...string) *PeerServer
 	ps.loadPeers()
 	ps.loadWhitelist()
 	ps.loadBans()
-
-	// Seed DHT routing table with known peers
-	for _, p := range ps.Peers {
-		ps.DHT.Update(p)
-	}
+	ps.seedRoutingTable()
 
 	return ps
+}
+
+// seedRoutingTable adds the known peers to the DHT routing table after the peer store was loaded.
+func (p *PeerServer) seedRoutingTable() {
+	for _, peer := range p.GetPeers() {
+		p.DHT.Update(peer)
+	}
 }
 
 // GetState returns the current lifecycle state of the server [P1-A Lifecycle Hardening].
@@ -2988,8 +3167,9 @@ func (p *PeerServer) StopWithTimeout(timeout time.Duration) bool {
 // Stop gracefully closes the listener, aborts active connections, waits for server goroutines,
 // and terminates background tasks with default 5-second timeout [T-06, P1-A, v1.0.6].
 func (p *PeerServer) Stop() {
-	_ = p.StopWithTimeout(5 * time.Second)
-	p.banPersistWg.Wait()
+	if p.StopWithTimeout(5 * time.Second) {
+		p.banPersistWg.Wait()
+	}
 }
 
 var (
@@ -3019,7 +3199,8 @@ func (p *PeerServer) isIPActivelyBannedLocked(ip string, now time.Time) bool {
 	return ok && now.Before(exp)
 }
 
-// pruneRateTrackersLocked sweeps idle non-banned rateTrackers and enforces targetMax under p.banLock.
+// pruneRateTrackersLocked sweeps idle non-banned rateTrackers and, when more than targetMax remain,
+// evicts the least recently active down to batchEvictionTarget(targetMax). The caller holds p.banLock.
 func (p *PeerServer) pruneRateTrackersLocked(now time.Time, targetMax int) {
 	if len(p.rateTrackers) == 0 {
 		return
@@ -3057,29 +3238,26 @@ func (p *PeerServer) pruneRateTrackersLocked(now time.Time, targetMax int) {
 			return list[i].ip < list[j].ip
 		})
 	}
+	keep := batchEvictionTarget(targetMax)
 	sortByAge(nonBanned)
-	for i := 0; i < len(nonBanned) && len(p.rateTrackers) > targetMax; i++ {
+	for i := 0; i < len(nonBanned) && len(p.rateTrackers) > keep; i++ {
 		delete(p.rateTrackers, nonBanned[i].ip)
 	}
 	if len(p.rateTrackers) > targetMax && len(banned) > 0 {
 		sortByAge(banned)
-		for i := 0; i < len(banned) && len(p.rateTrackers) > targetMax; i++ {
+		for i := 0; i < len(banned) && len(p.rateTrackers) > keep; i++ {
 			delete(p.rateTrackers, banned[i].ip)
 		}
 	}
 }
 
-// pruneBanScoresLocked removes idle non-banned banScores and enforces maxBanScores under p.banLock.
+// pruneBanScoresLocked removes the expired scores of IPs that are not banned and, when more than
+// maxBanScores remain, evicts the lowest down to batchEvictionTarget(maxBanScores). A score lives on
+// its own clock, not on that of rateTrackers: malformed or foreign messages add score without ever
+// creating a tracker. The caller holds p.banLock.
 func (p *PeerServer) pruneBanScoresLocked(now time.Time) {
-	if len(p.banScores) == 0 {
-		return
-	}
-	for ip := range p.banScores {
-		if p.isIPActivelyBannedLocked(ip, now) {
-			continue
-		}
-		tr := p.rateTrackers[ip]
-		if tr == nil || now.Sub(tr.lastActive()) >= banScoreIdleTTL {
+	for ip, entry := range p.banScores {
+		if entry.expired(now) && !p.isIPActivelyBannedLocked(ip, now) {
 			delete(p.banScores, ip)
 		}
 	}
@@ -3087,48 +3265,73 @@ func (p *PeerServer) pruneBanScoresLocked(now time.Time) {
 		return
 	}
 	type scoreEntry struct {
-		ip    string
-		score int
+		ip string
+		banScoreEntry
 	}
 	candidates := make([]scoreEntry, 0, len(p.banScores))
-	for ip, score := range p.banScores {
+	for ip, entry := range p.banScores {
 		if p.isIPActivelyBannedLocked(ip, now) {
 			continue
 		}
-		candidates = append(candidates, scoreEntry{ip: ip, score: score})
+		candidates = append(candidates, scoreEntry{ip, entry})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].score != candidates[j].score {
-			return candidates[i].score < candidates[j].score
+		a, b := candidates[i], candidates[j]
+		if a.score != b.score {
+			return a.score < b.score
 		}
-		return candidates[i].ip < candidates[j].ip
+		if !a.updated.Equal(b.updated) {
+			return a.updated.Before(b.updated)
+		}
+		return a.ip < b.ip
 	})
-	for i := 0; i < len(candidates) && len(p.banScores) > maxBanScores; i++ {
+	keep := batchEvictionTarget(maxBanScores)
+	for i := 0; i < len(candidates) && len(p.banScores) > keep; i++ {
 		delete(p.banScores, candidates[i].ip)
 	}
 }
 
-// AddBanScore increments the misbehavior score of an IP and bans it for 24h if threshold >= 100 [N-15]
+// AddBanScore increments the misbehavior score of an IP and bans it for DefaultBanDuration once the
+// score reaches banScoreThreshold [N-15]
 func (p *PeerServer) AddBanScore(ip string, score int) {
 	if p.isRateLimitDisabled() || p.isWhitelisted(ip) {
 		return
 	}
 	p.banLock.Lock()
 	defer p.banLock.Unlock()
-	if p.banScores == nil {
-		p.banScores = make(map[string]int)
+	p.addBanScoreLocked(ip, score, time.Now())
+}
+
+// pruneSkewStrikesLocked drops expired clock skew strikes and caps the map size.
+// The caller holds p.banLock.
+func (p *PeerServer) pruneSkewStrikesLocked(now time.Time) {
+	cutoff := now.Add(-skewStrikeWindow)
+	latest := make(map[string]time.Time, len(p.skewStrikes))
+	for ip, strikes := range p.skewStrikes {
+		active := strikes[:0]
+		var newest time.Time
+		for _, ts := range strikes {
+			if ts.After(cutoff) {
+				active = append(active, ts)
+				if ts.After(newest) {
+					newest = ts
+				}
+			}
+		}
+		if len(active) == 0 {
+			delete(p.skewStrikes, ip)
+		} else {
+			p.skewStrikes[ip] = active
+			latest[ip] = newest
+		}
 	}
-	if p.bannedIPs == nil {
-		p.bannedIPs = make(map[string]time.Time)
-	}
-	now := time.Now()
-	p.banScores[ip] += score
-	if p.banScores[ip] >= 100 {
-		p.banIPLocked(ip, now.Add(DefaultBanDuration))
-		fmt.Printf("[P2P] [!] Banned peer IP %s for 12h (ban score: %d)\n", ip, p.banScores[ip])
-	}
-	if len(p.banScores) > maxBanScores {
-		p.pruneBanScoresLocked(now)
+	if len(p.skewStrikes) > maxSkewStrikes {
+		evictOldestTimeMapEntries(latest, batchEvictionTarget(maxSkewStrikes))
+		for ip := range p.skewStrikes {
+			if _, keep := latest[ip]; !keep {
+				delete(p.skewStrikes, ip)
+			}
+		}
 	}
 }
 
@@ -3145,6 +3348,9 @@ func (p *PeerServer) recordClockSkewViolation(ip string) {
 		p.skewStrikes = make(map[string][]time.Time)
 	}
 	now := time.Now()
+	if _, known := p.skewStrikes[ip]; !known && len(p.skewStrikes) >= maxSkewStrikes {
+		p.pruneSkewStrikesLocked(now)
+	}
 	cutoff := now.Add(-skewStrikeWindow)
 	var active []time.Time
 	for _, t := range p.skewStrikes[ip] {
@@ -3155,20 +3361,7 @@ func (p *PeerServer) recordClockSkewViolation(ip string) {
 	active = append(active, now)
 	p.skewStrikes[ip] = active
 	if len(active) >= 3 {
-		if p.banScores == nil {
-			p.banScores = make(map[string]int)
-		}
-		p.banScores[ip] += 2
-		if p.banScores[ip] >= 100 {
-			if p.bannedIPs == nil {
-				p.bannedIPs = make(map[string]time.Time)
-			}
-			p.banIPLocked(ip, now.Add(DefaultBanDuration))
-			fmt.Printf("[P2P] [!] Banned peer IP %s for 12h (ban score: %d)\n", ip, p.banScores[ip])
-		}
-		if len(p.banScores) > maxBanScores {
-			p.pruneBanScoresLocked(now)
-		}
+		p.addBanScoreLocked(ip, 2, now)
 	}
 }
 
@@ -3183,6 +3376,10 @@ func (p *PeerServer) recordClockSkewViolation(ip string) {
 // b was validated as the successor of the tip. If the tip moved meanwhile, for example because the
 // same block arrived through a sync, the failure is a race and nobody is penalised.
 func (p *PeerServer) handleIncomingBlockRejection(remoteIP string, b *core.Block, calcHash string, err error) {
+	if core.IsLocalStorageError(err) {
+		core.LogError(core.LogCategoryValidation, "Local storage failure applying block #%d from %s (no peer penalty): %v", b.Index, remoteIP, err)
+		return
+	}
 	if p.tipMovedFrom(b.PrevHash) {
 		debugLogf("[P2P] Dropped block #%d from %s without penalty: the tip moved during validation: %v", b.Index, remoteIP, err)
 		return
@@ -3218,6 +3415,10 @@ func (p *PeerServer) boundBlockHash(b *core.Block) string {
 // handleBlockValidationError applies the unified 3-tier future-timestamp policy when
 // rejecting incoming blocks or candidate forks, falling back to +20 ban score for other errors.
 func (p *PeerServer) handleBlockValidationError(remoteIP, blockHash string, err error) {
+	if core.IsLocalStorageError(err) {
+		core.LogError(core.LogCategoryValidation, "Local storage failure from %s (no peer penalty): %v", remoteIP, err)
+		return
+	}
 	if core.IsFutureTimestampError(err) {
 		skew := core.GetFutureTimestampSkew(err)
 		if skew > 600 {
@@ -3256,7 +3457,9 @@ func (p *PeerServer) IsBanned(ip string) bool {
 	return false
 }
 
-// AllowMessage checks token bucket (20 msgs/s) and specific endpoint limits (GET_BLOCK_RANGE 5/min, GET_FORKPOINT 5/min) [N-15]
+// AllowMessage charges one message to the token buckets of ip. NEW_TX, NEW_BLOCK, GET_BLOCK_RANGE,
+// GET_FORKPOINT and GET_MEMPOOL have their own bucket; every other type shares a general one (burst
+// 30, 20 msgs/s) [N-15]
 func (p *PeerServer) AllowMessage(ip string, msgType string) bool {
 	if p.isRateLimitDisabled() || p.isWhitelisted(ip) {
 		return true
@@ -3294,29 +3497,12 @@ func (p *PeerServer) AllowMessage(ip string, msgType string) bool {
 			lastForkpointRefill:  now,
 			mempoolTokens:        6.0,
 			lastMempoolRefill:    now,
-			handshakeTokens:      inboundHandshakeBurst,
-			lastHandshakeRefill:  now,
 		}
 		p.rateTrackers[ip] = tracker
 	}
 
-	// Inbound connection attempts per subnet (see allowInboundHandshake), checked before any TLS work (ML-KEM and signature
-	// operations make the handshake the most expensive step for an unauthenticated peer).
-	// Exhaustion only refuses the connection; it does not add ban score, so NAT'd honest peers
-	// recover as the bucket refills.
-	if msgType == inboundHandshakeMsgType {
-		if elapsed := now.Sub(tracker.lastHandshakeRefill).Seconds(); elapsed > 0 {
-			tracker.handshakeTokens += elapsed * inboundHandshakeRefillPerSec
-			if tracker.handshakeTokens > inboundHandshakeBurst {
-				tracker.handshakeTokens = inboundHandshakeBurst
-			}
-			tracker.lastHandshakeRefill = now
-		}
-		if tracker.handshakeTokens < 1.0 {
-			return false
-		}
-		tracker.handshakeTokens -= 1.0
-		return true
+	if msgType == "NEW_TX" {
+		return p.allowNewTxLocked(ip, tracker, now)
 	}
 
 	// Dedicated token bucket for NEW_BLOCK messages during block sync [T1]
@@ -3331,19 +3517,7 @@ func (p *PeerServer) AllowMessage(ip string, msgType string) bool {
 			tracker.lastBlockRefill = now
 		}
 		if tracker.blockTokens < 1.0 {
-			if p.banScores == nil {
-				p.banScores = make(map[string]int)
-			}
-			p.banScores[ip] += 5
-			if p.banScores[ip] >= 100 {
-				if p.bannedIPs == nil {
-					p.bannedIPs = make(map[string]time.Time)
-				}
-				p.banIPLocked(ip, now.Add(DefaultBanDuration))
-			}
-			if len(p.banScores) > maxBanScores {
-				p.pruneBanScoresLocked(now)
-			}
+			p.addBanScoreLocked(ip, 5, now)
 			return false
 		}
 		tracker.blockTokens -= 1.0
@@ -3419,19 +3593,7 @@ func (p *PeerServer) AllowMessage(ip string, msgType string) bool {
 
 	if tracker.tokens < 1.0 {
 		// Rate limited on global packet rate
-		if p.banScores == nil {
-			p.banScores = make(map[string]int)
-		}
-		p.banScores[ip] += 5
-		if p.banScores[ip] >= 100 {
-			if p.bannedIPs == nil {
-				p.bannedIPs = make(map[string]time.Time)
-			}
-			p.banIPLocked(ip, now.Add(DefaultBanDuration))
-		}
-		if len(p.banScores) > maxBanScores {
-			p.pruneBanScoresLocked(now)
-		}
+		p.addBanScoreLocked(ip, 5, now)
 		return false
 	}
 	tracker.tokens -= 1.0
@@ -3541,7 +3703,46 @@ func (p *PeerServer) HasPeer(addr string) bool {
 	return false
 }
 
-// RecordPeerSuccess promotes peer from new to tried table upon valid handshake and persists to disk [N-16, F-01]
+// flushDirtyPeers persists any deferred peer metadata updates to disk.
+func (p *PeerServer) flushDirtyPeers() {
+	if p == nil {
+		return
+	}
+	p.lifecycleLock.RLock()
+	defer p.lifecycleLock.RUnlock()
+	p.savePeersLock.Lock()
+	defer p.savePeersLock.Unlock()
+	if !p.peerStoreDirty {
+		return
+	}
+	if err := p.savePeersLocked(); err != nil {
+		debugLogf("[P2P] Failed to flush deferred peer store updates: %v", err)
+	}
+}
+
+// flushDirtyPeersIfDue persists deferred peer metadata updates once peerSuccessPersistInterval has elapsed.
+func (p *PeerServer) flushDirtyPeersIfDue(now time.Time) {
+	if p == nil {
+		return
+	}
+	p.lifecycleLock.RLock()
+	defer p.lifecycleLock.RUnlock()
+	p.savePeersLock.Lock()
+	defer p.savePeersLock.Unlock()
+	if !p.peerStoreDirty {
+		return
+	}
+	if !p.lastPeerStoreSave.IsZero() && now.Sub(p.lastPeerStoreSave) < peerSuccessPersistInterval {
+		return
+	}
+	if err := p.savePeersLocked(); err != nil {
+		debugLogf("[P2P] Failed to flush deferred peer store updates: %v", err)
+	}
+}
+
+// RecordPeerSuccess promotes peer from new to tried table upon valid handshake and persists to disk [N-16, F-01].
+// Metadata-only refreshes (LastSeen/Height) for an already-persisted tried peer are throttled to
+// peerSuccessPersistInterval to avoid excessive fsync storms.
 func (p *PeerServer) RecordPeerSuccess(addr string, height int, networkID string) error {
 	p.lifecycleLock.RLock()
 	defer p.lifecycleLock.RUnlock()
@@ -3567,8 +3768,13 @@ func (p *PeerServer) RecordPeerSuccess(addr string, height int, networkID string
 			oldNewCopy = &cp
 		}
 	}
+	normAddr := normalizePeerEndpoint(addr)
+	if normAddr == "" {
+		normAddr = strings.TrimSpace(addr)
+	}
+	oldPin, hadOldPin := p.tofuPins[normAddr]
 
-	// F-01: Preserve existing pinned certificate fingerprint and SeedHost if already recorded in tried or new peers
+	// F-01: Preserve existing pinned certificate fingerprint and SeedHost if already recorded in tried, new, or tofuPins
 	existingFP := ""
 	existingSeedHost := ""
 	if oldTriedCopy != nil {
@@ -3578,15 +3784,26 @@ func (p *PeerServer) RecordPeerSuccess(addr string, height int, networkID string
 	if existingFP == "" && oldNewCopy != nil {
 		existingFP = oldNewCopy.CertFingerprint
 	}
+	if existingFP == "" {
+		existingFP = p.lookupTOFUPinLocked(addr)
+	}
 	if existingSeedHost == "" && oldNewCopy != nil {
 		existingSeedHost = oldNewCopy.SeedHost
 	}
 
+	if !p.admitAddressLocked(addr, true) {
+		// The peer works, but the address book has no room for it.
+		p.Lock.Unlock()
+		return nil
+	}
 	if p.newPeers != nil {
 		delete(p.newPeers, addr)
 	}
 	if p.triedPeers == nil {
 		p.triedPeers = make(map[string]*PeerInfo)
+	}
+	if existingFP != "" {
+		p.recordTOFUPinLocked(addr, existingFP)
 	}
 	p.triedPeers[addr] = &PeerInfo{
 		Address:         addr,
@@ -3599,6 +3816,19 @@ func (p *PeerServer) RecordPeerSuccess(addr string, height int, networkID string
 	}
 	p.rebuildPeersListLocked()
 	p.Lock.Unlock()
+
+	needsImmediateSave := oldTriedCopy == nil ||
+		oldNewCopy != nil ||
+		oldTriedCopy.Failures > 0 ||
+		oldTriedCopy.NetworkID != networkID ||
+		oldTriedCopy.CertFingerprint != existingFP ||
+		oldTriedCopy.SeedHost != existingSeedHost
+
+	if !needsImmediateSave && !p.lastPeerStoreSave.IsZero() && time.Since(p.lastPeerStoreSave) < peerSuccessPersistInterval {
+		p.peerStoreDirty = true
+		p.clearPeerUnreachable(addr)
+		return nil
+	}
 
 	if err := p.savePeersLocked(); err != nil {
 		// Roll back in-memory state so persistence failure does not leave inconsistent state.
@@ -3617,6 +3847,7 @@ func (p *PeerServer) RecordPeerSuccess(addr string, height int, networkID string
 		} else {
 			delete(p.newPeers, addr)
 		}
+		p.restoreTOFUPinLocked(normAddr, oldPin, hadOldPin)
 		p.rebuildPeersListLocked()
 		p.Lock.Unlock()
 		return fmt.Errorf("failed to persist peer store on peer success for %s: %w", addr, err)
@@ -3664,6 +3895,11 @@ func (p *PeerServer) RecordPeerFailure(addr string) error {
 		cp := *info
 		oldNewCopy = &cp
 	}
+	normAddr := normalizePeerEndpoint(addr)
+	if normAddr == "" {
+		normAddr = strings.TrimSpace(addr)
+	}
+	oldPin, hadOldPin := p.tofuPins[normAddr]
 
 	info.Failures++
 	isSeed := p.isSeedPeer(addr)
@@ -3678,6 +3914,10 @@ func (p *PeerServer) RecordPeerFailure(addr string) error {
 
 	evicted := false
 	if !isSeed && (info.Failures >= MaxPeerFailures || isUnresponsive2h || unverifiedFailed) {
+		// Preserve TOFU pin across liveness eviction so a transient outage cannot clear identity pins.
+		if info.CertFingerprint != "" {
+			p.recordTOFUPinLocked(addr, info.CertFingerprint)
+		}
 		// Evict dead or long-unresponsive peer [N-16, v1.0.10]
 		if inTried {
 			delete(p.triedPeers, addr)
@@ -3690,13 +3930,6 @@ func (p *PeerServer) RecordPeerFailure(addr string) error {
 	p.Lock.Unlock()
 
 	if evicted {
-		p.markPeerUnreachable(addr, EvictedPeerCooldown)
-		if sess := p.getExistingOutboundSession(addr); sess != nil {
-			p.dropOutboundSession(addr, sess)
-		}
-		if p.DHT != nil {
-			p.DHT.Remove(addr)
-		}
 		if err := p.savePeersLocked(); err != nil {
 			// Roll back eviction on persistence failure so memory matches disk
 			p.Lock.Lock()
@@ -3711,9 +3944,17 @@ func (p *PeerServer) RecordPeerFailure(addr string) error {
 				}
 				p.newPeers[addr] = oldNewCopy
 			}
+			p.restoreTOFUPinLocked(normAddr, oldPin, hadOldPin)
 			p.rebuildPeersListLocked()
 			p.Lock.Unlock()
 			return fmt.Errorf("failed to persist peer store on peer eviction for %s: %w", addr, err)
+		}
+		p.markPeerUnreachable(addr, EvictedPeerCooldown)
+		if sess := p.getExistingOutboundSession(addr); sess != nil {
+			p.dropOutboundSession(addr, sess)
+		}
+		if p.DHT != nil {
+			p.DHT.Remove(addr)
 		}
 	}
 	return nil
@@ -3754,15 +3995,71 @@ func (p *PeerServer) PruneStalePeers() (int, error) {
 
 	if len(toEvict) == 0 {
 		p.Lock.Unlock()
+		if p.DHT != nil {
+			p.DHT.PruneStale(MaxPeerInactivityDuration)
+		}
 		return 0, nil
 	}
 
+	oldTried := make(map[string]*PeerInfo, len(toEvict))
+	oldNew := make(map[string]*PeerInfo, len(toEvict))
+	oldPins := make(map[string]struct {
+		pin    tofuPin
+		exists bool
+	}, len(toEvict))
 	for _, addr := range toEvict {
+		normAddr := normalizePeerEndpoint(addr)
+		if normAddr == "" {
+			normAddr = strings.TrimSpace(addr)
+		}
+		if _, seen := oldPins[normAddr]; !seen {
+			pin, exists := p.tofuPins[normAddr]
+			oldPins[normAddr] = struct {
+				pin    tofuPin
+				exists bool
+			}{pin: pin, exists: exists}
+		}
+		if info := p.triedPeers[addr]; info != nil {
+			cp := *info
+			oldTried[addr] = &cp
+			if info.CertFingerprint != "" {
+				p.recordTOFUPinLocked(addr, info.CertFingerprint)
+			}
+		}
+		if info := p.newPeers[addr]; info != nil {
+			cp := *info
+			oldNew[addr] = &cp
+			if info.CertFingerprint != "" {
+				p.recordTOFUPinLocked(addr, info.CertFingerprint)
+			}
+		}
 		delete(p.triedPeers, addr)
 		delete(p.newPeers, addr)
 	}
 	p.rebuildPeersListLocked()
 	p.Lock.Unlock()
+
+	if err := p.savePeersLocked(); err != nil {
+		p.Lock.Lock()
+		for addr, info := range oldTried {
+			if p.triedPeers == nil {
+				p.triedPeers = make(map[string]*PeerInfo)
+			}
+			p.triedPeers[addr] = info
+		}
+		for addr, info := range oldNew {
+			if p.newPeers == nil {
+				p.newPeers = make(map[string]*PeerInfo)
+			}
+			p.newPeers[addr] = info
+		}
+		for normAddr, prev := range oldPins {
+			p.restoreTOFUPinLocked(normAddr, prev.pin, prev.exists)
+		}
+		p.rebuildPeersListLocked()
+		p.Lock.Unlock()
+		return 0, err
+	}
 
 	for _, addr := range toEvict {
 		p.markPeerUnreachable(addr, EvictedPeerCooldown)
@@ -3778,19 +4075,18 @@ func (p *PeerServer) PruneStalePeers() (int, error) {
 		p.DHT.PruneStale(MaxPeerInactivityDuration)
 	}
 
-	if err := p.savePeersLocked(); err != nil {
-		return len(toEvict), err
-	}
 	core.LogInfo(core.LogCategoryDiscovery, "Pruned %d stale public peer(s) unresponsive for >= %v", len(toEvict), MaxPeerInactivityDuration)
 	return len(toEvict), nil
 }
 
 // VersionedPeerStore represents the on-disk peer storage format [Phase 5]
 type VersionedPeerStore struct {
-	Version             int         `json:"version"`
-	NetworkID           string      `json:"network_id"`
-	Peers               []*PeerInfo `json:"peers"`
-	InboundFingerprints []string    `json:"inbound_fingerprints,omitempty"`
+	Version             int               `json:"version"`
+	NetworkID           string            `json:"network_id"`
+	Peers               []*PeerInfo       `json:"peers"`
+	InboundFingerprints []string          `json:"inbound_fingerprints,omitempty"`
+	TOFUPins            map[string]string `json:"tofu_pins,omitempty"`
+	TOFUPinTimes        map[string]int64  `json:"tofu_pin_times,omitempty"` // Unix time of the last use of each entry in TOFUPins
 }
 
 // GetPeerStoreInitErr returns any error encountered while creating or deriving the peer store path [P1-A]
@@ -3837,6 +4133,7 @@ func (p *PeerServer) SetDataDir(dir string) error {
 	if p.state != ServerStateStopped {
 		return fmt.Errorf("cannot change data directory after server has started (state: %s, only allowed when stopped)", p.state)
 	}
+	p.banPersistWg.Wait() // pending ban writes belong to the old directory
 
 	p.savePeersLock.Lock()
 	defer p.savePeersLock.Unlock()
@@ -3858,15 +4155,45 @@ func (p *PeerServer) SetDataDir(dir string) error {
 		p.Lock.Unlock()
 		return err
 	}
-	// Clear existing in-memory peers so missing or new store does not inherit pins from previous store!
+	p.Lock.Unlock()
+
+	p.reloadStoreState()
+	return nil
+}
+
+// reloadStoreState replaces everything that belongs to the previous data directory or network by the
+// contents of the current one, so that a missing or new store does not inherit pins, bans or peers.
+// The caller holds lifecycleLock for writing, savePeersLock and tofuLock.
+func (p *PeerServer) reloadStoreState() {
+	p.lastPeerStoreSave = time.Time{}
+	p.peerStoreDirty = false
+
+	p.Lock.Lock()
 	p.newPeers = make(map[string]*PeerInfo)
 	p.triedPeers = make(map[string]*PeerInfo)
 	p.Peers = []string{}
 	p.dialablePeers = nil
 	p.failedPins = make(map[string]string)
 	p.pendingTOFU = make(map[string]*pendingPin)
+	p.tofuPins = make(map[string]tofuPin)
 	p.peerStoreCorrupted = false
+	p.DHT = NewRoutingTable(":" + p.Port)
 	p.Lock.Unlock()
+
+	p.banLock.Lock()
+	p.bannedIPs = make(map[string]time.Time)
+	p.banScores = make(map[string]banScoreEntry)
+	p.rateTrackers = make(map[string]*peerRateTracker)
+	p.handshakeTrackers = make(map[string]tokenBucket)
+	p.skewStrikes = make(map[string][]time.Time)
+	p.banLock.Unlock()
+
+	p.syncStateMu.Lock()
+	p.peerTipClaims = make(map[string]peerTipClaim)
+	p.syncFailures = make(map[string]syncFailure)
+	p.initialSyncDone = false
+	p.lastSyncSuccess = time.Time{}
+	p.syncStateMu.Unlock()
 
 	p.inboundIdentityMu.Lock()
 	p.inboundFingerprints = make(map[string]struct{})
@@ -3877,7 +4204,7 @@ func (p *PeerServer) SetDataDir(dir string) error {
 	p.loadPeers()
 	p.loadWhitelist()
 	p.loadBans()
-	return nil
+	p.seedRoutingTable()
 }
 
 // SetNetworkID updates the instance network ID and refreshes the peer store path [P1-A]
@@ -3893,6 +4220,7 @@ func (p *PeerServer) SetNetworkID(netID string) error {
 	if p.state != ServerStateStopped {
 		return fmt.Errorf("cannot change network ID after server has started (state: %s, only allowed when stopped)", p.state)
 	}
+	p.banPersistWg.Wait() // pending ban writes belong to the old network
 
 	p.savePeersLock.Lock()
 	defer p.savePeersLock.Unlock()
@@ -3918,25 +4246,9 @@ func (p *PeerServer) SetNetworkID(netID string) error {
 		p.Lock.Unlock()
 		return err
 	}
-	// Clear existing in-memory peers so missing or new store does not inherit pins from previous store!
-	p.newPeers = make(map[string]*PeerInfo)
-	p.triedPeers = make(map[string]*PeerInfo)
-	p.Peers = []string{}
-	p.dialablePeers = nil
-	p.failedPins = make(map[string]string)
-	p.pendingTOFU = make(map[string]*pendingPin)
-	p.peerStoreCorrupted = false
 	p.Lock.Unlock()
 
-	p.inboundIdentityMu.Lock()
-	p.inboundFingerprints = make(map[string]struct{})
-	p.inboundFingerprintOrder = nil
-	p.inboundIdentityMu.Unlock()
-
-	p.closeOutboundSessions(nil)
-	p.loadPeers()
-	p.loadWhitelist()
-	p.loadBans()
+	p.reloadStoreState()
 	return nil
 }
 
@@ -4025,6 +4337,18 @@ func (p *PeerServer) loadPeers() {
 		}
 
 		now := time.Now()
+		for addr, fp := range store.TOFUPins {
+			if addr == "" || fp == "" || p.isSelfPeerAddress(addr) {
+				continue
+			}
+			if p.IsLocalMainnet() {
+				if err := ValidateLoopbackAddress(addr); err != nil {
+					continue
+				}
+			}
+			p.storeTOFUPinLocked(addr, fp, storedPinUse(store.TOFUPinTimes[addr], now))
+		}
+
 		for _, info := range store.Peers {
 			if info == nil || info.Address == "" || p.isSelfPeerAddress(info.Address) {
 				continue
@@ -4033,6 +4357,9 @@ func (p *PeerServer) loadPeers() {
 				if err := ValidateLoopbackAddress(info.Address); err != nil {
 					continue // Silently ignore non-loopback cached peers in local mainnet mode without mutating cache file
 				}
+			}
+			if info.CertFingerprint != "" {
+				p.recordTOFUPinLocked(info.Address, info.CertFingerprint)
 			}
 			// Skip stale public peers that have failed without verification or have not been seen for >= 2 hours [v1.0.10]
 			if !p.isSeedPeer(info.Address) && info.Failures > 0 {
@@ -4161,6 +4488,7 @@ func (p *PeerServer) savePeersLocked() error {
 		NetworkID: p.getNetworkIDLocked(),
 		Peers:     make([]*PeerInfo, 0, len(p.triedPeers)+len(p.newPeers)),
 	}
+	store.TOFUPins, store.TOFUPinTimes = p.exportTOFUPinsLocked()
 	// Deep-copy every PeerInfo value while holding p.Lock.RLock() [P1 Final Blocker]
 	for _, info := range p.triedPeers {
 		if info != nil && info.Address != "" {
@@ -4285,18 +4613,21 @@ func (p *PeerServer) savePeersLocked() error {
 		return fmt.Errorf("failed to rename temporary peer store file: %w", err)
 	}
 	tmpPath = "" // rename succeeded atomically
+	p.lastPeerStoreSave = time.Now()
+	p.peerStoreDirty = false
 	p.peerStoreWrites.Add(1)
 	return nil
 }
 
 // ingestPeerAddresses processes inbound PEERS_LIST entries with bounded slice length, bounded new disk
-// persistence writes, and at most one self-announcement reachability probe per message.
-func (p *PeerServer) ingestPeerAddresses(peers []string, selfRemoteIP string, quitCh <-chan struct{}) {
+// persistence writes, and at most one self-announcement reachability probe per message. remoteHost is
+// the peer that sent the list; only a peer that connected to this node (inbound) may announce itself.
+func (p *PeerServer) ingestPeerAddresses(peers []string, remoteHost string, inbound bool, quitCh <-chan struct{}) {
 	if len(peers) > maxInboundPeersPerMessage {
 		peers = peers[:maxInboundPeersPerMessage]
 	}
 	addedNew := 0
-	selfAnnounced := false
+	selfAnnounced := !inbound || remoteHost == ""
 	// Peers from one message are saved with a single peer store write.
 	var added []string
 	defer func() { p.persistGossipedPeers(added) }()
@@ -4312,31 +4643,29 @@ func (p *PeerServer) ingestPeerAddresses(peers []string, selfRemoteIP string, qu
 		if trimmedPeer == "" {
 			continue
 		}
-		if selfRemoteIP != "" {
-			host, portStr, splitErr := net.SplitHostPort(trimmedPeer)
-			if splitErr == nil && (host == "" || host == "0.0.0.0" || host == "::") && portStr != "" {
-				if !selfAnnounced {
-					candidate := net.JoinHostPort(selfRemoteIP, portStr)
-					p.verifyAndAddInboundPeer(candidate)
-					selfAnnounced = true
-					if addedNew >= maxNewPeersPerMessage {
-						return
-					}
+		host, portStr, splitErr := net.SplitHostPort(trimmedPeer)
+		if splitErr == nil && (host == "" || host == "0.0.0.0" || host == "::") && portStr != "" {
+			if !selfAnnounced {
+				p.verifyAndAddInboundPeer(net.JoinHostPort(remoteHost, portStr))
+				selfAnnounced = true
+				if addedNew >= maxNewPeersPerMessage {
+					return
 				}
-				continue
 			}
+			continue
 		}
 		if addedNew >= maxNewPeersPerMessage {
-			if selfRemoteIP == "" || selfAnnounced {
+			if selfAnnounced {
 				return
 			}
 			continue
 		}
-		if !p.isPeerUnreachable(trimmedPeer) && !p.isSelfPeerAddress(trimmedPeer) {
-			if changed, err := p.addPeer(trimmedPeer, false); err == nil && changed {
-				added = append(added, trimmedPeer)
+		peer, ok := p.gossipAddress(trimmedPeer, remoteHost)
+		if ok && !p.isPeerUnreachable(peer) && !p.isSelfPeerAddress(peer) {
+			if changed, err := p.addPeer(peer, false); err == nil && changed {
+				added = append(added, peer)
 				addedNew++
-				if addedNew >= maxNewPeersPerMessage && (selfRemoteIP == "" || selfAnnounced) {
+				if addedNew >= maxNewPeersPerMessage && selfAnnounced {
 					return
 				}
 			}
@@ -4344,8 +4673,9 @@ func (p *PeerServer) ingestPeerAddresses(peers []string, selfRemoteIP string, qu
 	}
 }
 
-// ingestDHTNodes processes inbound DHT_NODES entries capped at KademliaK and maxNewPeersPerMessage new inserts.
-func (p *PeerServer) ingestDHTNodes(nodes []DHTNodeInfo, quitCh <-chan struct{}) {
+// ingestDHTNodes processes DHT_NODES entries from the peer at remoteHost, capped at KademliaK and
+// maxNewPeersPerMessage new inserts.
+func (p *PeerServer) ingestDHTNodes(nodes []DHTNodeInfo, remoteHost string, quitCh <-chan struct{}) {
 	if len(nodes) > KademliaK {
 		nodes = nodes[:KademliaK]
 	}
@@ -4360,21 +4690,22 @@ func (p *PeerServer) ingestDHTNodes(nodes []DHTNodeInfo, quitCh <-chan struct{})
 			default:
 			}
 		}
-		if p.isPeerUnreachable(node.Address) || p.isSelfPeerAddress(node.Address) {
+		peer, ok := p.gossipAddress(node.Address, remoteHost)
+		if !ok || p.isPeerUnreachable(peer) || p.isSelfPeerAddress(peer) {
 			continue
 		}
-		if !p.HasPeer(node.Address) {
+		if !p.HasPeer(peer) {
 			if addedNew >= maxNewPeersPerMessage {
 				return
 			}
 			// The routing table learns the node only after addPeer accepted it (address,
 			// private-range, subnet and capacity checks); addPeer updates the DHT itself.
-			if changed, err := p.addPeer(node.Address, false); err == nil && changed {
-				added = append(added, node.Address)
+			if changed, err := p.addPeer(peer, false); err == nil && changed {
+				added = append(added, peer)
 				addedNew++
 			}
-		} else {
-			p.DHT.Update(node.Address)
+		} else if p.DHT != nil && !p.isPeerStale(peer) {
+			p.DHT.Update(peer)
 		}
 	}
 }
@@ -4399,23 +4730,17 @@ func (p *PeerServer) startPeerDiscoveryGossip(cycle *serverCycle) {
 			}
 		}
 
-		rawPeers := p.GetDialablePeers()
-		peers := make([]string, 0, len(rawPeers))
-		for _, peer := range rawPeers {
-			if p.isPeerUnreachable(peer) || p.isPeerStale(peer) {
-				continue
-			}
-			peers = append(peers, peer)
+		// Untested addresses are asked only while no verified peer is known; probeNewPeers checks them.
+		peers, untested := p.relayTargets()
+		if len(peers) == 0 {
+			peers = untested
 		}
 		if len(peers) == 0 {
 			continue
 		}
 
 		// Bound concurrency: randomly sample at most 8 peers per round to prevent goroutine explosion
-		if len(peers) > 8 {
-			rand.Shuffle(len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
-			peers = peers[:8]
-		}
+		peers = samplePeers(peers, 8)
 
 		for _, peer := range peers {
 			select {
@@ -4462,7 +4787,7 @@ func (p *PeerServer) startPeerDiscoveryGossip(cycle *serverCycle) {
 
 					if b, perr := resp.PayloadBytes(); perr == nil {
 						if peerList, derr := decodeJSONArrayPrefix[string](b, maxInboundPeersPerMessage); derr == nil {
-							p.ingestPeerAddresses(peerList, "", cycle.quitChan)
+							p.ingestPeerAddresses(peerList, extractHost(target), false, cycle.quitChan)
 						}
 					}
 				}
@@ -4490,7 +4815,7 @@ func (p *PeerServer) startPeerDiscoveryGossip(cycle *serverCycle) {
 
 					if b, perr := dhtResp.PayloadBytes(); perr == nil {
 						if discovered, derr := decodeJSONArrayPrefix[DHTNodeInfo](b, KademliaK); derr == nil {
-							p.ingestDHTNodes(discovered, cycle.quitChan)
+							p.ingestDHTNodes(discovered, extractHost(target), cycle.quitChan)
 						}
 					}
 				}
@@ -4548,10 +4873,18 @@ func (p *PeerServer) startSyncWorker(cycle *serverCycle) {
 
 // StartServer starts the hardened P2P TCP socket listener [P1-A Lifecycle Hardening].
 func (p *PeerServer) StartServer() {
+	cycle, ok := p.beginStartCycle()
+	if !ok {
+		return
+	}
+	p.listenAndRunCycle(cycle)
+}
+
+func (p *PeerServer) beginStartCycle() (*serverCycle, bool) {
 	p.lifecycleLock.Lock()
 	if p.state != ServerStateStopped {
 		p.lifecycleLock.Unlock()
-		return // Idempotent: already starting, running, or stopping
+		return nil, false // Idempotent: already starting, running, or stopping
 	}
 
 	p.Lock.RLock()
@@ -4560,7 +4893,7 @@ func (p *PeerServer) StartServer() {
 	if initErr != nil {
 		p.lifecycleLock.Unlock()
 		fmt.Printf("[P2P] CRITICAL: Refusing to start server due to peer store initialization failure: %v\n", initErr)
-		return
+		return nil, false
 	}
 
 	p.currentCycle++
@@ -4580,10 +4913,14 @@ func (p *PeerServer) StartServer() {
 	p.state = ServerStateStarting
 	p.serverStarted = false
 	p.lifecycleLock.Unlock()
+	return cycle, true
+}
 
+func (p *PeerServer) listenAndRunCycle(cycle *serverCycle) {
 	if serverStartingHook != nil {
 		serverStartingHook()
 	}
+	p.trimAddressBook()
 
 	listenHost := p.Bind
 	if listenHost == "" {
@@ -4857,6 +5194,9 @@ func (p *PeerServer) teardownCycle(cycle *serverCycle, listener net.Listener) {
 	// 4. Wait for all cycle workers to drain
 	cycle.wg.Wait()
 
+	// Persist any deferred metadata-only peer store updates before transitioning to Stopped.
+	p.flushDirtyPeers()
+
 	// 5. Unregister from registry and transition state only if this cycle is still the active owner!
 	p.lifecycleLock.Lock()
 	if p.activeCycle == cycle {
@@ -4973,7 +5313,12 @@ func (p *PeerServer) acquirePushDecompressSlot(deadline time.Time, quitCh <-chan
 	}
 	sem := p.pushDecompressSem
 	p.pushDecompressMu.Unlock()
+	return acquireSlot(sem, deadline, quitCh)
+}
 
+// acquireSlot takes a slot of sem, waiting at most LargePayloadAcquireTimeout and not beyond a
+// non-zero deadline. The returned function frees the slot and may be called more than once.
+func acquireSlot(sem chan struct{}, deadline time.Time, quitCh <-chan struct{}) (func(), bool) {
 	select {
 	case <-quitCh:
 		return func() {}, false
@@ -5383,7 +5728,7 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 			// Send response containing the real upper bound (end) processed
 			resp := BlockRangeResponse{FromIndex: req.FromIndex, ToIndex: end, Blocks: blocks}
 			if acceptsDeflate(req.Accept) {
-				if z := compressBlocks(blocks); z != "" {
+				if z := p.compressRange(blocks, sess.deadline, sess.quitCh); z != "" {
 					resp.Blocks, resp.Enc, resp.Z = nil, encDeflate, z
 				}
 			}
@@ -5475,21 +5820,19 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 		}
 
 	case "MEMPOOL_RESPONSE":
-		if len(msg.Payload) == 0 {
-			return true
-		}
-		// Only the first maxMempoolResponseTxs entries are decoded [T5].
-		if txList, err := decodeJSONArrayPrefix[core.Transaction](msg.Payload, maxMempoolResponseTxs); err == nil {
-			for _, tx := range txList {
-				p.ProcessIncomingTx(tx, sess.remoteIP)
-			}
-		}
+		// Ignored: SyncMempool asks only over its own outbound sessions, where QueryPeer reads the
+		// answer. One that arrives here was not requested, and processing it would let a single
+		// message carry many transactions past the NEW_TX limit.
 
 	case "GET_PEERS":
-		allPeers := p.GetPeers()
+		allPeers := p.GetDialablePeers()
 		peers := make([]string, 0, len(allPeers))
 		for _, candidate := range allPeers {
 			if p.isPeerUnreachable(candidate) || p.isSelfPeerAddress(candidate) {
+				continue
+			}
+			// Peers accept only addresses that pass this check, so do not offer any other.
+			if _, ok := p.gossipAddress(candidate, sess.remoteIP); !ok {
 				continue
 			}
 			if sess.remoteIP != "" && sess.remoteIP != "127.0.0.1" && sess.remoteIP != "::1" && extractHost(candidate) == sess.remoteIP {
@@ -5523,7 +5866,7 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 			return true
 		}
 		if peerList, err := decodeJSONArrayPrefix[string](msg.Payload, maxInboundPeersPerMessage); err == nil {
-			p.ingestPeerAddresses(peerList, sess.remoteIP, sess.quitCh)
+			p.ingestPeerAddresses(peerList, sess.remoteIP, true, sess.quitCh)
 		}
 
 	case "DHT_PING":
@@ -5562,7 +5905,7 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 			return true
 		}
 		if discovered, err := decodeJSONArrayPrefix[DHTNodeInfo](msg.Payload, KademliaK); err == nil {
-			p.ingestDHTNodes(discovered, sess.quitCh)
+			p.ingestDHTNodes(discovered, sess.remoteIP, sess.quitCh)
 		}
 	}
 
@@ -5571,11 +5914,15 @@ func (p *PeerServer) processInboundFrame(sess *inboundConnSession, rawLine []byt
 
 // ResolveDNSSeed resolves a domain-based or IP-based seed address (host:port) with timeout [N-11]
 func ResolveDNSSeed(seedAddr string) []string {
-	return resolveDNSSeed(seedAddr, true)
+	return resolveDNSSeed(context.Background(), seedAddr, true)
 }
 
+// seedResolver turns a seed (host:port) into peer addresses. It returns early, with any result,
+// once ctx is cancelled.
+type seedResolver func(ctx context.Context, seedAddr string, verbose bool) []string
+
 // resolveDNSSeed resolves a seed; quiet callers (periodic re-seeding) skip the console line.
-func resolveDNSSeed(seedAddr string, verbose bool) []string {
+func resolveDNSSeed(ctx context.Context, seedAddr string, verbose bool) []string {
 	if core.IsLocalMainnet() {
 		return nil
 	}
@@ -5591,7 +5938,7 @@ func resolveDNSSeed(seedAddr string, verbose bool) []string {
 		return []string{seedAddr}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	ips, err := net.DefaultResolver.LookupHost(ctx, host)
@@ -5646,23 +5993,12 @@ func (p *PeerServer) addPeer(peerAddress string, persist bool) (changed bool, er
 
 	// [N-05, N-16] Filter loopback and private IP addresses in public production mode
 	ip := net.ParseIP(host)
-	if ip != nil {
-		p.Lock.RLock()
-		allowPrivate := p.AllowPrivatePeers
-		p.Lock.RUnlock()
-		isPrivateOrLoopback := ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
-		if isPrivateOrLoopback && !allowPrivate {
-			return false, nil
-		}
+	if !p.networkAllowsPeerHost(host, ip) {
+		return false, nil
 	}
-
-	// Regtest profile strictly rejects non-loopback peers [L4-8]
-	if canon, _, err := parseNetworkID(p.GetNetworkID()); err == nil && canon == "ARMX-REGTEST-1" {
-		if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-			if ip == nil || !ip.IsLoopback() {
-				return false, nil
-			}
-		}
+	if ip != nil {
+		// One key per endpoint, so that different spellings cannot take several places.
+		peerAddress = net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	}
 
 	// Local Mainnet mode strictly rejects non-loopback peers
@@ -5712,7 +6048,9 @@ func (p *PeerServer) addPeer(peerAddress string, persist bool) (changed bool, er
 					info.SeedHost = normalizePeerEndpoint(existing)
 				}
 				p.rebuildPeersListLocked()
-				p.DHT.Update(peerAddress)
+				if p.DHT != nil {
+					p.DHT.Update(peerAddress)
+				}
 				replaced = true
 			}
 			p.Lock.Unlock()
@@ -5720,30 +6058,11 @@ func (p *PeerServer) addPeer(peerAddress string, persist bool) (changed bool, er
 		}
 	}
 
-	// [N-16] Address book capacity check (MaxAddressBookSize = 1000)
-	if len(p.newPeers)+len(p.triedPeers) >= MaxAddressBookSize {
+	// [N-12, N-16] Address book capacity (MaxAddressBookSize) and, against Sybil / Eclipse attacks,
+	// the number of peers from the same /24 subnet (MaxPeersPerSubnet).
+	if !p.admitAddressLocked(peerAddress, false) {
 		p.Lock.Unlock()
 		return false, nil
-	}
-
-	// Sybil / Eclipse attack defense: limit max peers from the same /24 subnet [N-12]
-	subnet := extractSubnet(peerAddress)
-	if !p.DisableSubnetLimit && subnet != "127.0.0.1" {
-		count := 0
-		for existing := range p.triedPeers {
-			if extractSubnet(existing) == subnet {
-				count++
-			}
-		}
-		for existing := range p.newPeers {
-			if extractSubnet(existing) == subnet {
-				count++
-			}
-		}
-		if count >= MaxPeersPerSubnet {
-			p.Lock.Unlock()
-			return false, nil
-		}
 	}
 
 	p.newPeers[peerAddress] = &PeerInfo{
@@ -5752,7 +6071,9 @@ func (p *PeerServer) addPeer(peerAddress string, persist bool) (changed bool, er
 		NetworkID: p.getNetworkIDLocked(),
 	}
 	p.rebuildPeersListLocked()
-	p.DHT.Update(peerAddress)
+	if p.DHT != nil {
+		p.DHT.Update(peerAddress)
+	}
 	p.Lock.Unlock()
 
 	if fn := getPeerStoreMutationHook(); fn != nil {
@@ -5810,46 +6131,41 @@ func (p *PeerServer) GetActivePeerEndpoints() []string {
 	if p == nil {
 		return nil
 	}
-	seen := make(map[string]struct{})
-	seenDisplay := make(map[string]struct{})
-	var result []string
+	type rawSession struct {
+		addr string
+		fp   string
+	}
+	var raw []rawSession
 
-	// 1. Live outbound sessions
 	p.outboundMu.Lock()
 	for addr, sess := range p.outboundSessions {
 		if sess != nil && !sess.isClosed() && sess.handshakeValidated.Load() {
-			fp := extractCertPubkeyFingerprint(sess.conn)
-			canonID := p.getCanonicalPeerID(addr, fp)
-			if _, exists := seen[canonID]; !exists {
-				seen[canonID] = struct{}{}
-				displayAddr := p.getDisplayAddress(addr)
-				if _, taken := seenDisplay[displayAddr]; taken {
-					displayAddr = normalizePeerEndpoint(addr)
-				}
-				seenDisplay[displayAddr] = struct{}{}
-				result = append(result, displayAddr)
-			}
+			raw = append(raw, rawSession{addr: addr, fp: extractCertPubkeyFingerprint(sess.conn)})
 		}
 	}
 	p.outboundMu.Unlock()
 
-	// 2. Live inbound sessions
 	p.inboundSessionsMu.RLock()
 	for conn, remoteAddr := range p.activeInboundConns {
-		fp := extractCertPubkeyFingerprint(conn)
-		canonID := p.getCanonicalPeerID(remoteAddr, fp)
+		raw = append(raw, rawSession{addr: remoteAddr, fp: extractCertPubkeyFingerprint(conn)})
+	}
+	p.inboundSessionsMu.RUnlock()
+
+	seen := make(map[string]struct{}, len(raw))
+	seenDisplay := make(map[string]struct{}, len(raw))
+	var result []string
+	for _, s := range raw {
+		canonID := p.getCanonicalPeerID(s.addr, s.fp)
 		if _, exists := seen[canonID]; !exists {
 			seen[canonID] = struct{}{}
-			displayAddr := p.getDisplayAddress(remoteAddr)
+			displayAddr := p.getDisplayAddress(s.addr)
 			if _, taken := seenDisplay[displayAddr]; taken {
-				displayAddr = normalizePeerEndpoint(remoteAddr)
+				displayAddr = normalizePeerEndpoint(s.addr)
 			}
 			seenDisplay[displayAddr] = struct{}{}
 			result = append(result, displayAddr)
 		}
 	}
-	p.inboundSessionsMu.RUnlock()
-
 	return result
 }
 
@@ -5858,53 +6174,43 @@ func (p *PeerServer) GetActivePeerDetails() []PeerEntry {
 	if p == nil {
 		return nil
 	}
-	seen := make(map[string]struct{})
-	var result []PeerEntry
+	type rawSession struct {
+		addr string
+		fp   string
+	}
+	var raw []rawSession
 
-	// 1. Live outbound sessions
 	p.outboundMu.Lock()
 	for addr, sess := range p.outboundSessions {
 		if sess != nil && !sess.isClosed() && sess.handshakeValidated.Load() {
-			fp := extractCertPubkeyFingerprint(sess.conn)
-			canonID := p.getCanonicalPeerID(addr, fp)
-			if _, exists := seen[canonID]; !exists {
-				seen[canonID] = struct{}{}
-				disp := p.getDisplayAddress(addr)
-				result = append(result, PeerEntry{
-					CanonicalID:     canonID,
-					DisplayAddress:  disp,
-					Endpoint:        normalizePeerEndpoint(addr),
-					CertFingerprint: fp,
-					AuthMode:        peerAuthMode(fp),
-					IsSeed:          p.isSeedEndpoint(addr),
-					IsActive:        true,
-				})
-			}
+			raw = append(raw, rawSession{addr: addr, fp: extractCertPubkeyFingerprint(sess.conn)})
 		}
 	}
 	p.outboundMu.Unlock()
 
-	// 2. Live inbound sessions
 	p.inboundSessionsMu.RLock()
 	for conn, remoteAddr := range p.activeInboundConns {
-		fp := extractCertPubkeyFingerprint(conn)
-		canonID := p.getCanonicalPeerID(remoteAddr, fp)
+		raw = append(raw, rawSession{addr: remoteAddr, fp: extractCertPubkeyFingerprint(conn)})
+	}
+	p.inboundSessionsMu.RUnlock()
+
+	seen := make(map[string]struct{}, len(raw))
+	var result []PeerEntry
+	for _, s := range raw {
+		canonID := p.getCanonicalPeerID(s.addr, s.fp)
 		if _, exists := seen[canonID]; !exists {
 			seen[canonID] = struct{}{}
-			disp := p.getDisplayAddress(remoteAddr)
 			result = append(result, PeerEntry{
 				CanonicalID:     canonID,
-				DisplayAddress:  disp,
-				Endpoint:        normalizePeerEndpoint(remoteAddr),
-				CertFingerprint: fp,
-				AuthMode:        peerAuthMode(fp),
-				IsSeed:          p.isSeedEndpoint(remoteAddr),
+				DisplayAddress:  p.getDisplayAddress(s.addr),
+				Endpoint:        normalizePeerEndpoint(s.addr),
+				CertFingerprint: s.fp,
+				AuthMode:        peerAuthMode(s.fp),
+				IsSeed:          p.isSeedEndpoint(s.addr),
 				IsActive:        true,
 			})
 		}
 	}
-	p.inboundSessionsMu.RUnlock()
-
 	return result
 }
 
@@ -5913,61 +6219,52 @@ func (p *PeerServer) GetPeerDetails() []PeerEntry {
 	if p == nil {
 		return nil
 	}
-	p.Lock.RLock()
-	defer p.Lock.RUnlock()
-
-	seen := make(map[string]struct{})
-	var result []PeerEntry
-
 	activeSet := make(map[string]struct{})
 	for _, ep := range p.GetActivePeerEndpoints() {
 		activeSet[ep] = struct{}{}
 	}
 
+	type rawPeer struct {
+		addr string
+		fp   string
+	}
+	p.Lock.RLock()
+	raw := make([]rawPeer, 0, len(p.triedPeers)+len(p.newPeers))
 	for addr, info := range p.triedPeers {
 		fp := ""
 		if info != nil {
 			fp = info.CertFingerprint
 		}
-		canonID := p.getCanonicalPeerID(addr, fp)
-		if _, exists := seen[canonID]; !exists {
-			seen[canonID] = struct{}{}
-			disp := p.getDisplayAddress(addr)
-			_, isActive := activeSet[disp]
-			result = append(result, PeerEntry{
-				CanonicalID:     canonID,
-				DisplayAddress:  disp,
-				Endpoint:        normalizePeerEndpoint(addr),
-				CertFingerprint: fp,
-				AuthMode:        peerAuthMode(fp),
-				IsSeed:          p.isSeedEndpoint(addr),
-				IsActive:        isActive,
-			})
-		}
+		raw = append(raw, rawPeer{addr: addr, fp: fp})
 	}
-
 	for addr, info := range p.newPeers {
 		fp := ""
 		if info != nil {
 			fp = info.CertFingerprint
 		}
-		canonID := p.getCanonicalPeerID(addr, fp)
+		raw = append(raw, rawPeer{addr: addr, fp: fp})
+	}
+	p.Lock.RUnlock()
+
+	seen := make(map[string]struct{}, len(raw))
+	var result []PeerEntry
+	for _, rp := range raw {
+		canonID := p.getCanonicalPeerID(rp.addr, rp.fp)
 		if _, exists := seen[canonID]; !exists {
 			seen[canonID] = struct{}{}
-			disp := p.getDisplayAddress(addr)
+			disp := p.getDisplayAddress(rp.addr)
 			_, isActive := activeSet[disp]
 			result = append(result, PeerEntry{
 				CanonicalID:     canonID,
 				DisplayAddress:  disp,
-				Endpoint:        normalizePeerEndpoint(addr),
-				CertFingerprint: fp,
-				AuthMode:        peerAuthMode(fp),
-				IsSeed:          p.isSeedEndpoint(addr),
+				Endpoint:        normalizePeerEndpoint(rp.addr),
+				CertFingerprint: rp.fp,
+				AuthMode:        peerAuthMode(rp.fp),
+				IsSeed:          p.isSeedEndpoint(rp.addr),
 				IsActive:        isActive,
 			})
 		}
 	}
-
 	return result
 }
 
@@ -6233,19 +6530,23 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 		return nil // Plaintext or unverified mode explicitly configured
 	}
 
-	fp := extractCertPubkeyFingerprint(conn)
+	normAddr := normalizePeerEndpoint(peerAddr)
+	if normAddr == "" {
+		normAddr = strings.TrimSpace(peerAddr)
+	}
+	fp := strings.ToLower(strings.TrimSpace(extractCertPubkeyFingerprint(conn)))
 	if fp == "" {
 		return fmt.Errorf("P2P TOFU fail-closed: peer %s connection lacks valid TLS certificate fingerprint", peerAddr)
 	}
-	if err := p.checkSeedPin(peerAddr, fp); err != nil {
+	if err := p.checkSeedPin(normAddr, fp); err != nil {
 		return err
 	}
 
 	p.tofuLock.Lock()
 
 	// 1. Never permit an alternate cert to be silently repinned after a failed save
-	if failedFP, hasFailed := p.failedPins[peerAddr]; hasFailed {
-		if fp != failedFP {
+	if failedFP, hasFailed := p.failedPins[normAddr]; hasFailed {
+		if !strings.EqualFold(fp, failedFP) {
 			p.tofuLock.Unlock()
 			return fmt.Errorf("P2P TOFU fail-closed: peer %s previously failed persistence with fingerprint %s; certificate fingerprint mismatch (refusing alternate %s)", peerAddr, failedFP, fp)
 		}
@@ -6253,12 +6554,12 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 
 	// 2. Wait for any concurrent in-flight first-contact persistence transaction
 	for {
-		pending, inFlight := p.pendingTOFU[peerAddr]
+		pending, inFlight := p.pendingTOFU[normAddr]
 		if !inFlight {
 			break
 		}
 		// Conflicting fingerprint while another is pending
-		if pending.fp != fp {
+		if !strings.EqualFold(pending.fp, fp) {
 			p.tofuLock.Unlock()
 			return fmt.Errorf("P2P TOFU fail-closed: peer %s presented conflicting fingerprint %s while %s is pending (certificate fingerprint mismatch)", peerAddr, fp, pending.fp)
 		}
@@ -6275,38 +6576,38 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 		}
 	}
 
-	// 3. Check if peer is already durably committed in triedPeers
+	// 3. Check if peer is already durably pinned in tofuPins, triedPeers, or newPeers
 	p.Lock.RLock()
-	var triedFP string
-	if info, exists := p.triedPeers[peerAddr]; exists && info != nil && info.CertFingerprint != "" {
-		triedFP = info.CertFingerprint
+	pinnedFP := p.lookupTOFUPinLocked(normAddr)
+	if pinnedFP == "" && peerAddr != normAddr {
+		pinnedFP = p.lookupTOFUPinLocked(peerAddr)
 	}
+	_, inPinTable := p.tofuPins[normAddr]
+	inTried := (p.triedPeers[normAddr] != nil && p.triedPeers[normAddr].CertFingerprint != "") ||
+		(peerAddr != normAddr && p.triedPeers[peerAddr] != nil && p.triedPeers[peerAddr].CertFingerprint != "")
 	p.Lock.RUnlock()
 
-	if triedFP != "" {
-		p.tofuLock.Unlock()
-		if triedFP != fp {
-			return fmt.Errorf("P2P TOFU verification failed for peer %s: certificate fingerprint mismatch (pinned %s, got %s)", peerAddr, triedFP, fp)
+	if pinnedFP != "" {
+		if !strings.EqualFold(pinnedFP, fp) {
+			p.tofuLock.Unlock()
+			return fmt.Errorf("P2P TOFU verification failed for peer %s: certificate fingerprint mismatch (pinned %s, got %s)", peerAddr, pinnedFP, fp)
 		}
-		p.Lock.Lock()
-		if info := p.triedPeers[peerAddr]; info != nil {
-			info.LastSeen = time.Now()
+		if inTried || inPinTable {
+			p.tofuLock.Unlock()
+			p.Lock.Lock()
+			p.recordTOFUPinLocked(normAddr, fp)
+			now := time.Now()
+			if info := p.triedPeers[normAddr]; info != nil {
+				info.LastSeen = now
+			}
+			if peerAddr != normAddr {
+				if info := p.triedPeers[peerAddr]; info != nil {
+					info.LastSeen = now
+				}
+			}
+			p.Lock.Unlock()
+			return nil
 		}
-		p.Lock.Unlock()
-		return nil
-	}
-
-	// If peer exists in newPeers with a fingerprint, check for mismatch
-	p.Lock.RLock()
-	var newFP string
-	if info, exists := p.newPeers[peerAddr]; exists && info != nil && info.CertFingerprint != "" {
-		newFP = info.CertFingerprint
-	}
-	p.Lock.RUnlock()
-
-	if newFP != "" && newFP != fp {
-		p.tofuLock.Unlock()
-		return fmt.Errorf("P2P TOFU verification failed for peer %s: certificate fingerprint mismatch (pinned %s, got %s)", peerAddr, newFP, fp)
 	}
 
 	// 4. Fail-closed gate: if peer store is corrupt, refuse to pin
@@ -6323,7 +6624,7 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 	if p.pendingTOFU == nil {
 		p.pendingTOFU = make(map[string]*pendingPin)
 	}
-	p.pendingTOFU[peerAddr] = currentPending
+	p.pendingTOFU[normAddr] = currentPending
 	p.tofuLock.Unlock()
 
 	var saveErr error
@@ -6331,15 +6632,15 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 		p.tofuLock.Lock()
 		currentPending.err = saveErr
 		close(currentPending.done)
-		delete(p.pendingTOFU, peerAddr)
+		delete(p.pendingTOFU, normAddr)
 		if saveErr != nil {
 			if p.failedPins == nil {
 				p.failedPins = make(map[string]string)
 			}
-			p.failedPins[peerAddr] = fp
+			p.failedPins[normAddr] = fp
 		} else {
 			if p.failedPins != nil {
-				delete(p.failedPins, peerAddr)
+				delete(p.failedPins, normAddr)
 			}
 		}
 		p.tofuLock.Unlock()
@@ -6350,18 +6651,30 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 
 	// Stage in memory under p.Lock
 	p.Lock.Lock()
+	if !p.admitAddressLocked(normAddr, true) {
+		// The connection may be used, but the peer is not remembered: a pin outside the address book
+		// limits would let one operator fill the book by presenting many addresses.
+		p.Lock.Unlock()
+		return nil
+	}
 	var oldTriedCopy *PeerInfo
-	if pi := p.triedPeers[peerAddr]; pi != nil {
+	if pi := p.triedPeers[normAddr]; pi != nil {
 		cp := *pi
 		oldTriedCopy = &cp
 	}
 	var oldNewCopy *PeerInfo
 	if p.newPeers != nil {
-		if pi := p.newPeers[peerAddr]; pi != nil {
+		if pi := p.newPeers[normAddr]; pi != nil {
 			cp := *pi
 			oldNewCopy = &cp
+		} else if peerAddr != normAddr {
+			if pi := p.newPeers[peerAddr]; pi != nil {
+				cp := *pi
+				oldNewCopy = &cp
+			}
 		}
 	}
+	oldPin, hadOldPin := p.tofuPins[normAddr]
 
 	existingSeedHost := ""
 	if oldTriedCopy != nil {
@@ -6371,24 +6684,27 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 		existingSeedHost = oldNewCopy.SeedHost
 	}
 	if existingSeedHost == "" {
-		normTarget := normalizePeerEndpoint(peerAddr)
-		if h, _, err := net.SplitHostPort(normTarget); err == nil && net.ParseIP(h) == nil {
-			existingSeedHost = normTarget
+		if h, _, err := net.SplitHostPort(normAddr); err == nil && parseIPWithoutZone(h) == nil {
+			existingSeedHost = normAddr
 		}
 	}
 
 	if p.triedPeers == nil {
 		p.triedPeers = make(map[string]*PeerInfo)
 	}
-	p.triedPeers[peerAddr] = &PeerInfo{
-		Address:         peerAddr,
+	p.triedPeers[normAddr] = &PeerInfo{
+		Address:         normAddr,
 		SeedHost:        existingSeedHost,
 		LastSeen:        time.Now(),
 		NetworkID:       p.getNetworkIDLocked(),
 		CertFingerprint: fp,
 	}
+	p.recordTOFUPinLocked(normAddr, fp)
 	if p.newPeers != nil {
-		delete(p.newPeers, peerAddr)
+		delete(p.newPeers, normAddr)
+		if peerAddr != normAddr {
+			delete(p.newPeers, peerAddr)
+		}
 	}
 	p.rebuildPeersListLocked()
 	p.Lock.Unlock()
@@ -6403,18 +6719,19 @@ func (p *PeerServer) verifyOrRecordTOFULocked(peerAddr string, conn net.Conn) er
 		// Roll back in-memory state on persistence failure
 		p.Lock.Lock()
 		if oldTriedCopy != nil {
-			p.triedPeers[peerAddr] = oldTriedCopy
+			p.triedPeers[normAddr] = oldTriedCopy
 		} else {
-			delete(p.triedPeers, peerAddr)
+			delete(p.triedPeers, normAddr)
 		}
 		if oldNewCopy != nil {
 			if p.newPeers == nil {
 				p.newPeers = make(map[string]*PeerInfo)
 			}
-			p.newPeers[peerAddr] = oldNewCopy
+			p.newPeers[normAddr] = oldNewCopy
 		} else {
-			delete(p.newPeers, peerAddr)
+			delete(p.newPeers, normAddr)
 		}
+		p.restoreTOFUPinLocked(normAddr, oldPin, hadOldPin)
 		p.rebuildPeersListLocked()
 		p.Lock.Unlock()
 
@@ -6432,36 +6749,69 @@ func (p *PeerServer) IsPeerStoreCorrupted() bool {
 }
 
 // DialPeer establishes an outbound connection to a peer address and reserves an outbound slot in ActiveConns [L4-8, Phase 5, P1 Final Fix].
-// It holds lifecycleLock in read mode across the entire outbound transaction (configuration snapshot ->
-// TLS handshake -> TOFU verification -> durable persistence) to ensure network identity and peer store
-// remain consistent throughout the handshake and verification, and cannot be mutated by concurrent setters.
+// Configuration is snapshotted under lifecycleLock.RLock(), the network dial runs outside lifecycleLock
+// with cancellation bound to the active cycle's quitChan, and lifecycleLock.RLock() is reacquired for
+// post-dial TOFU verification and durable persistence.
 func (p *PeerServer) DialPeer(peerAddress string, timeout time.Duration) (net.Conn, func(), error) {
 	if p.isPeerBanned(peerAddress) {
 		return nil, nil, errPeerBanned
 	}
 
 	p.lifecycleLock.RLock()
-	defer p.lifecycleLock.RUnlock()
-
-	if p.IsLocalMainnet() {
-		if err := ValidateLoopbackAddress(peerAddress); err != nil {
-			return nil, nil, fmt.Errorf("local mainnet mode strictly prohibits outbound connection to non-loopback peer %q: %w", peerAddress, err)
-		}
+	if p.state == ServerStateStopping {
+		p.lifecycleLock.RUnlock()
+		return nil, nil, errors.New("P2P server is stopping")
 	}
+	cycle := p.activeCycle
+	var quitCh <-chan struct{}
+	if cycle != nil {
+		quitCh = cycle.quitChan
+	}
+	netID := p.GetNetworkID()
+	localMainnet := p.IsLocalMainnet()
+	dataDir := p.DataDir
 
 	p.Lock.RLock()
 	if p.peerStoreInitErr != nil {
 		err := p.peerStoreInitErr
 		p.Lock.RUnlock()
+		p.lifecycleLock.RUnlock()
 		return nil, nil, fmt.Errorf("P2P TOFU fail-closed: peer store init error: %w", err)
 	}
 	if p.peerStoreCorrupted && p.P2PTOFU {
 		p.Lock.RUnlock()
+		p.lifecycleLock.RUnlock()
 		return nil, nil, errors.New("P2P TOFU fail-closed: peer store is in corrupt state")
 	}
 	requireTLS := p.RequireTLS
 	p2pTOFU := p.P2PTOFU
+	storePath := p.peerStorePath
+	tlsCfg := p.tlsConfig
 	p.Lock.RUnlock()
+	p.lifecycleLock.RUnlock()
+
+	if localMainnet {
+		if err := ValidateLoopbackAddress(peerAddress); err != nil {
+			return nil, nil, fmt.Errorf("local mainnet mode strictly prohibits outbound connection to non-loopback peer %q: %w", peerAddress, err)
+		}
+	}
+
+	dialCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if quitCh != nil {
+		select {
+		case <-quitCh:
+			return nil, nil, errors.New("P2P server is stopping")
+		default:
+		}
+		go func() {
+			select {
+			case <-quitCh:
+				cancel()
+			case <-dialCtx.Done():
+			}
+		}()
+	}
 
 	releaseSlot, ok := p.tryReserveOutboundSlot()
 	if !ok {
@@ -6481,10 +6831,10 @@ func (p *PeerServer) DialPeer(peerAddress string, timeout time.Duration) (net.Co
 
 	allowPlaintext := !requireTLS && !p2pTOFU && !IsStrictTLS()
 	var clientIdentity *tls.Certificate
-	if p.tlsConfig != nil && len(p.tlsConfig.Certificates) > 0 {
-		clientIdentity = &p.tlsConfig.Certificates[0]
+	if tlsCfg != nil && len(tlsCfg.Certificates) > 0 {
+		clientIdentity = &tlsCfg.Certificates[0]
 	}
-	conn, isTLS, err := dialEncryptedWithFallbackForNetwork(p.GetNetworkID(), peerAddress, timeout, allowPlaintext, clientIdentity)
+	conn, isTLS, err := dialEncryptedWithFallbackForNetworkContext(dialCtx, netID, peerAddress, timeout, allowPlaintext, clientIdentity)
 	if err != nil {
 		releaseSlot()
 		return nil, nil, err
@@ -6495,6 +6845,23 @@ func (p *PeerServer) DialPeer(peerAddress string, timeout time.Duration) (net.Co
 			releaseSlot()
 			return nil, nil, fmt.Errorf("P2P TOFU fail-closed: unencrypted plaintext connection to %s rejected when TOFU or TLS is active", peerAddress)
 		}
+	}
+
+	p.lifecycleLock.RLock()
+	defer p.lifecycleLock.RUnlock()
+
+	if p.state == ServerStateStopping || (cycle != nil && p.activeCycle != cycle) || p.GetNetworkID() != netID || p.DataDir != dataDir {
+		_ = conn.Close()
+		releaseSlot()
+		return nil, nil, errors.New("P2P server state changed during dial")
+	}
+	p.Lock.RLock()
+	curStorePath := p.peerStorePath
+	p.Lock.RUnlock()
+	if curStorePath != storePath {
+		_ = conn.Close()
+		releaseSlot()
+		return nil, nil, errors.New("P2P peer store changed during dial")
 	}
 
 	if dialPreTOFUHook != nil {
@@ -6859,26 +7226,10 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 
 	// 1. Ban & rate-limiting state (banLock)
 	p.banLock.Lock()
-	for ip, exp := range p.bannedIPs {
-		if !now.Before(exp) {
-			delete(p.bannedIPs, ip)
-		}
-	}
-	cutoff := now.Add(-skewStrikeWindow)
-	for ip, strikes := range p.skewStrikes {
-		active := strikes[:0]
-		for _, ts := range strikes {
-			if ts.After(cutoff) {
-				active = append(active, ts)
-			}
-		}
-		if len(active) == 0 {
-			delete(p.skewStrikes, ip)
-		} else {
-			p.skewStrikes[ip] = active
-		}
-	}
+	p.pruneBannedIPsLocked(now)
+	p.pruneSkewStrikesLocked(now)
 	p.pruneRateTrackersLocked(now, maxRateTrackers)
+	p.pruneHandshakeTrackersLocked(now)
 	p.pruneBanScoresLocked(now)
 	p.banLock.Unlock()
 
@@ -6924,11 +7275,17 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 			delete(p.unreachablePeers, key)
 		}
 	}
+	p.pruneInboundProbeBudgetsLocked(now)
 	p.reachabilityMu.Unlock()
 
-	// 4. Transaction relay attempt claims (relayLock)
+	// 4. Transaction relay attempt claims and send schedules (relayLock)
 	p.relayLock.Lock()
 	p.pruneRelayedTxsLocked(now, maxRelayedTxs)
+	for peer, end := range p.txSendSchedule {
+		if !end.After(now) {
+			delete(p.txSendSchedule, peer)
+		}
+	}
 	p.relayLock.Unlock()
 
 	// 5. Orphan block and transaction buffers (orphanLock, with seenLock nested for dropped txs)
@@ -6936,6 +7293,24 @@ func (p *PeerServer) pruneStaleRuntimeMaps() {
 	p.pruneOrphanBlocksLocked(now)
 	p.pruneOrphanTxsLocked(now)
 	p.orphanLock.Unlock()
+
+	// 6. Fork-push staging sessions (pushSessionsMu)
+	p.pushSessionsMu.Lock()
+	p.cleanupExpiredPushSessionsLocked()
+	p.pushSessionsMu.Unlock()
+
+	// 7. Fork-push cooldowns (pushCooldownMu)
+	p.pushCooldownMu.Lock()
+	p.prunePushCooldownsLocked(now)
+	p.pushCooldownMu.Unlock()
+
+	// 8. Identity pins of peers that left the address book long ago (Lock)
+	p.Lock.Lock()
+	p.pruneTOFUPinsLocked(now)
+	p.Lock.Unlock()
+
+	// 9. Deferred peer store metadata writes
+	p.flushDirtyPeersIfDue(now)
 }
 
 func (p *PeerServer) getExistingOutboundSession(
@@ -6986,7 +7361,7 @@ func (p *PeerServer) registerOutboundWork() (done func(), admitted bool) {
 
 // BroadcastBlock broadcasts a block to the specified peers using this PeerServer's TOFU transport [P1-A, v1.0.6]
 func (p *PeerServer) BroadcastBlock(peerAddresses []string, block core.Block) {
-	if p.isShuttingDown() {
+	if p.isShuttingDown() || len(peerAddresses) == 0 {
 		return
 	}
 	msg := Message{
@@ -6994,26 +7369,16 @@ func (p *PeerServer) BroadcastBlock(peerAddresses []string, block core.Block) {
 		Type:      "NEW_BLOCK",
 		Payload:   block,
 	}
-	for _, peer := range peerAddresses {
-		done, admitted := p.registerOutboundWork()
-		if !admitted {
-			return
+	p.relayFanOut(peerAddresses, func(target string) {
+		if err := p.SendMessage(target, msg); err == nil {
+			fmt.Printf("[P2P] Broadcasted block #%d to peer %s\n", block.Index, target)
 		}
-		go func(target string, doneFunc func()) {
-			defer doneFunc()
-			if p.isShuttingDown() {
-				return
-			}
-			if err := p.SendMessage(target, msg); err == nil {
-				fmt.Printf("[P2P] Broadcasted block #%d to peer %s\n", block.Index, target)
-			}
-		}(peer, done)
-	}
+	}, nil)
 }
 
 // BroadcastTransaction broadcasts a transaction to the specified peers using this PeerServer's TOFU transport [P1-A, v1.0.6]
 func (p *PeerServer) BroadcastTransaction(peerAddresses []string, tx core.Transaction) {
-	if p.isShuttingDown() {
+	if p.isShuttingDown() || len(peerAddresses) == 0 {
 		return
 	}
 	msg := Message{
@@ -7021,19 +7386,9 @@ func (p *PeerServer) BroadcastTransaction(peerAddresses []string, tx core.Transa
 		Type:      "NEW_TX",
 		Payload:   tx,
 	}
-	for _, peer := range peerAddresses {
-		done, admitted := p.registerOutboundWork()
-		if !admitted {
-			return
-		}
-		go func(target string, doneFunc func()) {
-			defer doneFunc()
-			if p.isShuttingDown() {
-				return
-			}
-			_ = p.SendMessage(target, msg)
-		}(peer, done)
-	}
+	p.relayFanOut(peerAddresses, func(target string) {
+		_ = p.sendTransaction(target, msg)
+	}, nil)
 }
 
 // GetPeersKnown returns the number of known peers in the address book [L4-8]
@@ -7049,9 +7404,10 @@ func (p *PeerServer) RelayBlock(block core.Block, senderAddr string) {
 		return
 	}
 	p.isBlockSeenOrMark(block.Hash)
+	peers, _ := p.relayTargets()
 	var targets []string
-	for _, peer := range p.GetDialablePeers() {
-		if !isSamePeerOrHost(peer, senderAddr) && p.isRelayTarget(peer) {
+	for _, peer := range peers {
+		if !isSamePeerOrHost(peer, senderAddr) && !p.areEndpointsEquivalent(peer, senderAddr) {
 			targets = append(targets, peer)
 		}
 	}
@@ -7068,12 +7424,7 @@ func (p *PeerServer) SyncMempool() {
 	}
 	// Only peers that answered us before are asked: an untested address-book entry can take the
 	// full query timeout, and transactions from other peers still arrive through relay.
-	var peers []string
-	for _, peer := range p.GetDialablePeers() {
-		if p.isRelayTarget(peer) && p.isPeerVerified(peer) {
-			peers = append(peers, peer)
-		}
-	}
+	peers, _ := p.relayTargets()
 	if len(peers) == 0 {
 		return
 	}
@@ -7106,6 +7457,9 @@ func (p *PeerServer) SyncMempool() {
 				}
 				if txList, err := decodeJSONArrayPrefix[core.Transaction](b, maxMempoolResponseTxs); err == nil {
 					for _, tx := range txList {
+						if p.isShuttingDown() || p.isPeerBanned(peer) {
+							return
+						}
 						p.ProcessIncomingTx(tx, peer)
 					}
 				}
@@ -7139,68 +7493,41 @@ func (p *PeerServer) RebroadcastMempool() {
 	}
 	p.Blockchain.Lock.RUnlock()
 
-	rawPeers := p.GetDialablePeers()
-	peers := make([]string, 0, len(rawPeers))
-	for _, peer := range rawPeers {
-		if p.isRelayTarget(peer) {
-			peers = append(peers, peer)
-		}
-	}
+	peers, _ := p.relayTargets()
 	if len(peers) == 0 {
 		return
 	}
 
-	netID := p.GetNetworkID()
+	txHashes := make([]string, len(mempoolCopy))
+	for i := range mempoolCopy {
+		txHashes[i] = mempoolCopy[i].HashHex()
+	}
+
+	// One worker per peer sends in mempool order, so consecutive transactions of a sender arrive in
+	// nonce order and the wait between two sends does not hold up the other peers.
 	quitCh := p.activeCycleQuitChan()
-	sem := make(chan struct{}, maxConcurrentRebroadcasts)
+	sem := make(chan struct{}, maxConcurrentRelaySends)
 	var wg sync.WaitGroup
-
-	for _, tx := range mempoolCopy {
-		if p.isShuttingDown() {
-			break
+	defer wg.Wait()
+	for _, peer := range peers {
+		select {
+		case sem <- struct{}{}:
+		case <-quitCh:
+			return
 		}
-		txHash := tx.HashHex()
-		for _, peer := range peers {
-			if p.isShuttingDown() {
-				break
-			}
-			claimTime, claimed := p.claimTxRelay(txHash, peer)
-			if !claimed {
-				continue
-			}
-			done, admitted := p.registerOutboundWork()
-			if !admitted {
-				p.releaseTxRelay(txHash, peer, claimTime)
-				wg.Wait()
-				return
-			}
-			select {
-			case sem <- struct{}{}:
-			case <-quitCh:
-				p.releaseTxRelay(txHash, peer, claimTime)
-				done()
-				wg.Wait()
-				return
-			}
-
-			wg.Add(1)
-			go func(target string, transaction core.Transaction, h string, cTime time.Time, doneFunc func()) {
-				defer func() {
-					<-sem
-					doneFunc()
-					wg.Done()
-				}()
-				if p.isShuttingDown() {
-					p.releaseTxRelay(h, target, cTime)
-					return
-				}
-				if err := p.SendMessage(target, Message{NetworkID: netID, Type: "NEW_TX", Payload: transaction}); err != nil {
-					p.releaseTxRelay(h, target, cTime)
-				}
-			}(peer, tx, txHash, claimTime, done)
+		wg.Add(1)
+		if !p.goTracked(func() {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			p.rebroadcastTo(peer, mempoolCopy, txHashes)
+		}) {
+			<-sem
+			wg.Done()
+			return
 		}
 	}
-	wg.Wait()
 }
 
 // RelayTransaction relays a transaction asynchronously to eligible peers [v1.0.6].
@@ -7217,11 +7544,12 @@ func (p *PeerServer) RelayTransaction(
 	// skipped by shutdown, so the transaction can be relayed to that peer later.
 	claims := make(map[string]time.Time)
 	var targets []string
-	for _, peer := range p.GetDialablePeers() {
+	peers, _ := p.relayTargets()
+	for _, peer := range peers {
 		if p.isShuttingDown() {
 			break
 		}
-		if isSamePeerOrHost(peer, senderAddr) || !p.isRelayTarget(peer) {
+		if isSamePeerOrHost(peer, senderAddr) {
 			continue
 		}
 		claimTime, claimed := p.claimTxRelay(txHash, peer)
@@ -7245,7 +7573,7 @@ func (p *PeerServer) RelayTransaction(
 			release(target)
 			return
 		}
-		if err := p.SendMessage(target, msg); err != nil {
+		if err := p.sendTransaction(target, msg); err != nil {
 			core.LogDebug(core.LogCategoryNet, "Failed to relay transaction %s to peer %s: %v", txHash, target, err)
 			release(target)
 			return
@@ -7481,16 +7809,19 @@ func (p *PeerServer) GetSyncStatus() SyncStatus {
 	return st
 }
 
-// SyncBestPeer asks all peers for their height and syncs with the one that claims the most chainwork
-// [N-09, N-16]. Claims are unverified, so when that peer delivers nothing the next best ones are tried,
-// up to maxSyncCandidatesPerRound. It is the only place that marks the node as caught up, because
-// that needs the answers of all peers rather than of one.
+// SyncBestPeer asks all verified peers for their height and syncs with the one that claims the most
+// chainwork [N-09, N-16]. Claims are unverified, so when that peer delivers nothing the next best ones
+// are tried, up to maxSyncCandidatesPerRound. It is the only place that marks the node as caught up,
+// because that needs the answers of all peers rather than of one.
+//
+// Addresses that were never verified are checked in the background and take part once they answered.
+// They are asked directly only if no verified peer answers, as on the first start.
 func (p *PeerServer) SyncBestPeer() {
 	if p.Blockchain == nil || p.isShuttingDown() {
 		return
 	}
-	peers := p.GetDialablePeers()
-	if len(peers) == 0 {
+	verified, untested := p.relayTargets()
+	if len(verified)+len(untested) == 0 {
 		return
 	}
 
@@ -7522,71 +7853,78 @@ func (p *PeerServer) SyncBestPeer() {
 	var candidates []syncCandidate
 	pushTargets := make(map[string]int) // peers with less chainwork than us -> their height
 
-	sem := make(chan struct{}, MaxSyncConcurrency)
-	var wg sync.WaitGroup
-
-	for _, peer := range peers {
-		if !p.isRelayTarget(peer) {
-			continue
+	askPeer := func(peerAddr string) {
+		if p.isShuttingDown() {
+			return
 		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(peerAddr string) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
+		resp, err := p.QueryPeer(peerAddr, Message{NetworkID: p.GetNetworkID(), Type: "GET_HEIGHT"}, 3*time.Second)
+		if err != nil {
+			if p.isLocalOutboundError(err) {
+				return
+			}
+			debugLogf("[SYNC] GET_HEIGHT failed peer=%s err=%v", peerAddr, err)
+			markFailed(peerAddr)
+			return
+		}
+		if resp == nil || resp.Type != "HEIGHT_RESPONSE" {
+			core.LogWarn(core.LogCategorySync, "Unexpected height response peer=%s resp=%+v", peerAddr, resp)
+			if rerr := p.RecordPeerFailure(peerAddr); rerr != nil {
+				core.LogDebug(core.LogCategoryNet, "Failed to persist peer store on failure for %s: %v", peerAddr, rerr)
+			}
+			return
+		}
+		var hr HeightResponse
+		b, _ := json.Marshal(resp.Payload)
+		if json.Unmarshal(b, &hr) != nil {
+			if rerr := p.RecordPeerFailure(peerAddr); rerr != nil {
+				core.LogDebug(core.LogCategoryNet, "Failed to persist peer store on failure for %s: %v", peerAddr, rerr)
+			}
+			return
+		}
 
-			if p.isShuttingDown() {
-				return
-			}
-			resp, err := p.QueryPeer(peerAddr, Message{NetworkID: p.GetNetworkID(), Type: "GET_HEIGHT"}, 3*time.Second)
-			if err != nil {
-				if p.isLocalOutboundError(err) {
-					return
-				}
-				debugLogf("[SYNC] GET_HEIGHT failed peer=%s err=%v", peerAddr, err)
-				markFailed(peerAddr)
-				return
-			}
-			if resp == nil || resp.Type != "HEIGHT_RESPONSE" {
-				core.LogWarn(core.LogCategorySync, "Unexpected height response peer=%s resp=%+v", peerAddr, resp)
-				if rerr := p.RecordPeerFailure(peerAddr); rerr != nil {
-					core.LogDebug(core.LogCategoryNet, "Failed to persist peer store on failure for %s: %v", peerAddr, rerr)
-				}
-				return
-			}
-			var hr HeightResponse
-			b, _ := json.Marshal(resp.Payload)
-			if json.Unmarshal(b, &hr) != nil {
-				if rerr := p.RecordPeerFailure(peerAddr); rerr != nil {
-					core.LogDebug(core.LogCategoryNet, "Failed to persist peer store on failure for %s: %v", peerAddr, rerr)
-				}
-				return
-			}
+		peerCW, ok := parsePeerChainwork(hr.Chainwork)
+		if !ok {
+			peerCW = big.NewInt(0)
+		}
+		p.recordPeerTipClaim(peerAddr, hr.Height, peerCW)
 
-			peerCW, ok := parsePeerChainwork(hr.Chainwork)
-			if !ok {
-				peerCW = big.NewInt(0)
-			}
-			p.recordPeerTipClaim(peerAddr, hr.Height, peerCW)
-
-			mu.Lock()
-			succeeded++
-			answer := peerAnswer{addr: peerAddr, height: hr.Height, networkID: resp.NetworkID}
-			if claimsMoreWork(peerCW, hr.Height, localChainwork, localLatest.Index) {
-				ahead[peerAddr] = answer
-				candidates = append(candidates, syncCandidate{addr: peerAddr, height: hr.Height, chainwork: peerCW})
-			} else {
-				notAhead = append(notAhead, answer)
-			}
-			if peerCW.Sign() > 0 && localChainwork.Cmp(peerCW) > 0 && shouldPushTo(localLatest.Index, hr.Height, true) {
-				pushTargets[peerAddr] = hr.Height
-			}
-			mu.Unlock()
-		}(peer)
+		mu.Lock()
+		defer mu.Unlock()
+		succeeded++
+		answer := peerAnswer{addr: peerAddr, height: hr.Height, networkID: resp.NetworkID}
+		if claimsMoreWork(peerCW, hr.Height, localChainwork, localLatest.Index) {
+			ahead[peerAddr] = answer
+			candidates = append(candidates, syncCandidate{addr: peerAddr, height: hr.Height, chainwork: peerCW})
+		} else {
+			notAhead = append(notAhead, answer)
+		}
+		if peerCW.Sign() > 0 && localChainwork.Cmp(peerCW) > 0 && shouldPushTo(localLatest.Index, hr.Height, true) {
+			pushTargets[peerAddr] = hr.Height
+		}
 	}
-	wg.Wait()
+	askPeers := func(peers []string) {
+		sem := make(chan struct{}, MaxSyncConcurrency)
+		var wg sync.WaitGroup
+		for _, peer := range peers {
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(peer string) {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				askPeer(peer)
+			}(peer)
+		}
+		wg.Wait()
+	}
+
+	askPeers(verified)
+	if succeeded == 0 {
+		askPeers(samplePeers(untested, maxUntestedSyncPeers))
+	} else {
+		p.launchNewPeerProbes(untested)
+	}
 
 	// If every peer failed, our own connectivity is the likely culprit: do not punish the peers.
 	if succeeded > 0 {
@@ -7926,6 +8264,13 @@ func (p *PeerServer) syncFromPeer(peerAddress string) (outcome syncOutcome) {
 				fmt.Printf("[P2P] ResolveFork with peer %s failed: %v\n", syncPeer, err)
 				insufficientWork := strings.Contains(err.Error(), "chainwork")
 				switch {
+				case core.IsLocalStorageError(err):
+					core.LogError(core.LogCategorySync, "Local storage failure syncing from peer %s (no peer penalty): %v", syncPeer, err)
+					if !delivered {
+						// The blocks were fine, so the peer keeps its claim. Without it this node would
+						// count as synchronized although it cannot save the blocks it is missing.
+						return syncSkipped
+					}
 				case p.tipMovedFrom(tipBefore):
 					// The local chain changed while the batch was in flight; nobody is at fault.
 				case insufficientWork && syncPeer != peerAddress:
@@ -7933,7 +8278,7 @@ func (p *PeerServer) syncFromPeer(peerAddress string) (outcome syncOutcome) {
 				default:
 					_ = p.RecordPeerFailure(syncPeer)
 					if !insufficientWork {
-						p.handleBlockValidationError(extractHost(syncPeer), "", err)
+						p.handleBlockValidationError(extractHost(p.getDialableAddress(syncPeer)), "", err)
 					}
 				}
 				return outcome

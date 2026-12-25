@@ -25,7 +25,8 @@ const (
 	// MaxPushSessionBytes bounds cumulative canonical block bytes buffered per fork-push session.
 	MaxPushSessionBytes = 32 * 1024 * 1024
 
-	pushCooldown = 30 * time.Second
+	pushCooldown     = 30 * time.Second
+	maxPushCooldowns = 4096
 )
 
 // maxPushSessionsTotalBytes bounds canonical block bytes staged across all fork-push sessions, so
@@ -365,6 +366,19 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 	p.processOrphanTxs()
 }
 
+// prunePushCooldownsLocked drops expired push cooldowns and caps the map size.
+// The caller holds p.pushCooldownMu.
+func (p *PeerServer) prunePushCooldownsLocked(now time.Time) {
+	for addr, last := range p.pushCooldowns {
+		if now.Sub(last) >= pushCooldown {
+			delete(p.pushCooldowns, addr)
+		}
+	}
+	if len(p.pushCooldowns) > maxPushCooldowns {
+		evictOldestTimeMapEntries(p.pushCooldowns, batchEvictionTarget(maxPushCooldowns))
+	}
+}
+
 // pushCooldownElapsed reports whether a push to peerAddr is allowed and records the attempt.
 func (p *PeerServer) pushCooldownElapsed(peerAddr string) bool {
 	p.pushCooldownMu.Lock()
@@ -375,6 +389,9 @@ func (p *PeerServer) pushCooldownElapsed(peerAddr string) bool {
 	now := time.Now()
 	if last, ok := p.pushCooldowns[peerAddr]; ok && now.Sub(last) < pushCooldown {
 		return false
+	}
+	if _, known := p.pushCooldowns[peerAddr]; !known && len(p.pushCooldowns) >= maxPushCooldowns {
+		p.prunePushCooldownsLocked(now)
 	}
 	p.pushCooldowns[peerAddr] = now
 	return true
@@ -435,12 +452,6 @@ func (p *PeerServer) pushChainToPeer(peerAddress string, peerHeight int) {
 	pending := make([]core.Block, count)
 	copy(pending, p.Blockchain.Chain[fp.AncestorHeight+1:end+1])
 	p.Blockchain.Lock.RUnlock()
-
-	// A branch that replaces blocks on the peer can be pushed in multiple chunks up to MaxPushBlocks [HIGH-07].
-	if peerHeight > fp.AncestorHeight && len(pending) > MaxPushBlocks {
-		core.LogWarn(core.LogCategorySync, "Peer %s forks %d blocks below our tip; exceeds MaxPushBlocks (%d)", peerAddress, len(pending), MaxPushBlocks)
-		return
-	}
 
 	conn, release, err := p.DialPeer(peerAddress, 15*time.Second)
 	if err != nil {

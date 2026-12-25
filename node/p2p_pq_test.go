@@ -201,11 +201,12 @@ func TestP2P_InboundHandshakeRateLimit(t *testing.T) {
 	}
 
 	ps.banLock.RLock()
-	trackers := len(ps.rateTrackers)
+	trackers := len(ps.handshakeTrackers)
+	messageTrackers := len(ps.rateTrackers)
 	scores := len(ps.banScores)
 	ps.banLock.RUnlock()
-	if trackers != 3 {
-		t.Fatalf("expected one tracker per subnet (3), got %d", trackers)
+	if trackers != 3 || messageTrackers != 0 {
+		t.Fatalf("expected one handshake tracker per subnet (3) and no message tracker, got %d and %d", trackers, messageTrackers)
 	}
 	if scores != 0 {
 		t.Fatalf("handshake throttling added ban scores: %d", scores)

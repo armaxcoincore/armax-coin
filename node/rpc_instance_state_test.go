@@ -43,6 +43,7 @@ func startTestEmbeddedNode(t *testing.T, rpcUser, rpcPass string) *EmbeddedNodeH
 	cfg.P2PBind = "127.0.0.1"
 	cfg.P2PPort = p2pPort
 	cfg.DataDir = tmpDir
+	cfg.SeedPeers = nil // stay off the public network
 	cfg.RPCUser = rpcUser
 	cfg.RPCPassword = rpcPass
 
@@ -54,7 +55,9 @@ func startTestEmbeddedNode(t *testing.T, rpcUser, rpcPass string) *EmbeddedNodeH
 	t.Cleanup(func() {
 		// Let the P2P server enter its lifecycle before shutting down.
 		time.Sleep(50 * time.Millisecond)
-		_, _ = handle.Shutdown(3 * time.Second)
+		if drained, err := handle.Shutdown(3 * time.Second); !drained || err != nil {
+			t.Errorf("embedded node shutdown: drained=%v err=%v, want a clean shutdown", drained, err)
+		}
 	})
 	return handle
 }

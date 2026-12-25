@@ -31,6 +31,10 @@ const (
 	txFlagsKnown = txFlagIsCoinbase | txFlagHasExtended | txFlagExplicitStandardType | txFlagCustomSender | txFlagRawRecipient
 )
 
+// ErrInvalidTxSignature is returned for a well-formed transaction whose signature does not verify
+// for its public key, content and network.
+var ErrInvalidTxSignature = errors.New("signature verification failed (invalid signature for network/message)")
+
 type Transaction struct {
 	Sender    string `json:"sender"`     // Sender wallet address (Bech32, BIP-173)
 	SenderPub string `json:"sender_pub"` // Sender public key (hex encoded ML-DSA-65 public key, 3,904 hex chars / 1,952 bytes)
@@ -809,7 +813,7 @@ func (tx *Transaction) verifyWithRules(r chainRules) error {
 	}
 
 	if !pqsig.Verify(pubKeyBytes, tx.HashForNetwork(r.hashNetworkID()), sigBytes) {
-		return errors.New("signature verification failed (invalid signature for network/message)")
+		return ErrInvalidTxSignature
 	}
 	markVerified()
 	return nil

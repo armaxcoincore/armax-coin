@@ -154,8 +154,8 @@ func TestProxyLocalhostBypassPrevention(t *testing.T) {
 	defer ResetRPCAuthForTesting()
 
 	// When AllowInsecureLocalhost is set, direct localhost is allowed, but proxied is rejected [N-19]
-	AllowInsecureLocalhost = true
-	defer func() { AllowInsecureLocalhost = false }()
+	AllowInsecureLocalhost.Store(true)
+	defer func() { AllowInsecureLocalhost.Store(false) }()
 	InitRPCAuth("", "")
 
 	// 1. Direct local request without proxy headers
@@ -191,8 +191,8 @@ func TestMineRequiresPOST(t *testing.T) {
 
 // TestMineCSRFProtection verifies [R-01]: Strict Origin & Referer hostname checks
 func TestMineCSRFProtection(t *testing.T) {
-	AllowInsecureLocalhost = true
-	defer func() { AllowInsecureLocalhost = false }()
+	AllowInsecureLocalhost.Store(true)
+	defer func() { AllowInsecureLocalhost.Store(false) }()
 
 	_, handler := setupTestServer(t)
 
@@ -272,9 +272,9 @@ func TestMutatingEndpointsNoWildcardCORS(t *testing.T) {
 // TestBlockSubmitBodyLimit verifies [R-05]: Body size bounding on block submissions
 func TestBlockSubmitBodyLimit(t *testing.T) {
 	ResetRPCAuthForTesting()
-	AllowInsecureLocalhost = true
+	AllowInsecureLocalhost.Store(true)
 	defer func() {
-		AllowInsecureLocalhost = false
+		AllowInsecureLocalhost.Store(false)
 		ResetRPCAuthForTesting()
 	}()
 

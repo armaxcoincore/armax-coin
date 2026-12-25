@@ -14,10 +14,23 @@ import (
 	"github.com/armaxcoincore/armax-coin/core/pqsig"
 )
 
-func init() {
-	if os.Getenv("ARMX_DATA_DIR") == "" {
-		_ = os.Setenv("ARMX_DATA_DIR", os.TempDir())
+// TestMain gives servers that have no data directory of their own a private one per test run. In a
+// shared directory, a ban or peer list written by one run changes the result of the next.
+func TestMain(m *testing.M) {
+	if os.Getenv("ARMX_DATA_DIR") != "" {
+		os.Exit(m.Run())
 	}
+	dir, err := os.MkdirTemp("", "armax-node-test-")
+	if err == nil {
+		err = os.Setenv("ARMX_DATA_DIR", dir)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to prepare the test data directory: %v\n", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 func getFreePort(t *testing.T) string {

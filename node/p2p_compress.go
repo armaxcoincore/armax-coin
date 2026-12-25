@@ -71,6 +71,29 @@ func compressBlocks(blocks []core.Block) string {
 	return z
 }
 
+// maxConcurrentRangeCompress bounds how many block ranges are compressed at the same time. Every
+// GET_BLOCK_RANGE costs two deflate passes over up to 2 MB of blocks, whoever asks.
+const maxConcurrentRangeCompress = 2
+
+// compressRange is compressBlocks limited to maxConcurrentRangeCompress calls at a time. It returns
+// "" when no slot is free in time, so the caller answers with the uncompressed blocks instead of
+// keeping an honest syncing peer waiting.
+func (p *PeerServer) compressRange(blocks []core.Block, deadline time.Time, quitCh <-chan struct{}) string {
+	p.pushDecompressMu.Lock()
+	if p.rangeCompressSem == nil {
+		p.rangeCompressSem = make(chan struct{}, maxConcurrentRangeCompress)
+	}
+	sem := p.rangeCompressSem
+	p.pushDecompressMu.Unlock()
+
+	release, ok := acquireSlot(sem, deadline, quitCh)
+	if !ok {
+		return ""
+	}
+	defer release()
+	return compressBlocks(blocks)
+}
+
 // syncInflateWait bounds how long a sync fetch waits for an inflate slot and lease.
 const syncInflateWait = 15 * time.Second
 

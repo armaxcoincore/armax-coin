@@ -179,7 +179,14 @@ func TestP2P_MempoolSync_BIP35(t *testing.T) {
 	_ = psA.AddPeer(addrC)
 	_ = psC.AddPeer(addrA)
 
-	// Node A periodically rebroadcasts mempool to all peers (including newly connected Node C)
+	// Node A periodically rebroadcasts its mempool to all verified peers. The sync round verifies the
+	// new Node C, in the background if Node B is already verified.
+	psA.SyncBestPeer()
+	for deadline := time.Now().Add(3 * time.Second); !psA.isPeerVerified(addrC); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("Node C not verified after SyncBestPeer")
+		}
+	}
 	psA.RebroadcastMempool()
 
 	deadlineC := time.Now().Add(3 * time.Second)

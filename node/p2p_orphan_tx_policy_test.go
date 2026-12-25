@@ -97,8 +97,10 @@ func TestProcessIncomingTx_OrphanFeeCheckAndWitnessSeen(t *testing.T) {
 		if !ps.ProcessIncomingTx(orig, "198.51.100.12") {
 			t.Fatal("original transaction was dropped after a re-encoded copy arrived first")
 		}
-		if !ps.isTxSeen(orig.WitnessHashHex()) || !ps.isTxSeen(copyTx.WitnessHashHex()) {
-			t.Fatal("both witness hashes must be marked seen after processing")
+		// Only the held copy was verified. The original is covered by it and must stay unmarked, so
+		// it is processed again if the held copy is evicted.
+		if ps.isTxSeen(orig.WitnessHashHex()) || !ps.isTxSeen(copyTx.WitnessHashHex()) {
+			t.Fatal("only the held copy may be marked seen")
 		}
 		if !ps.HasOrphanTx(orig.HashHex()) {
 			t.Fatal("orphan pool lost the transaction")

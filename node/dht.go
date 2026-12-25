@@ -78,7 +78,7 @@ func NewRoutingTable(address string) *RoutingTable {
 
 // Update adds or refreshes a peer in the appropriate k-bucket
 func (rt *RoutingTable) Update(address string) {
-	if address == "" || address == rt.LocalNode.Address {
+	if rt == nil || address == "" || address == rt.LocalNode.Address {
 		return
 	}
 
@@ -119,12 +119,32 @@ func (rt *RoutingTable) Update(address string) {
 		}
 	}
 
-	// Insert if bucket has space
+	// Insert if bucket has space, or replace the oldest stale entry when full.
+	now := time.Now()
 	if len(bucket) < KademliaK {
 		rt.Buckets[cpl] = append(bucket, DHTNode{
 			ID:       nodeID,
 			Address:  address,
-			LastSeen: time.Now(),
+			LastSeen: now,
+		})
+		return
+	}
+	staleIdx := -1
+	var oldestStale time.Time
+	for i, n := range bucket {
+		if !n.LastSeen.IsZero() && now.Sub(n.LastSeen) >= 2*time.Hour {
+			if staleIdx == -1 || n.LastSeen.Before(oldestStale) {
+				staleIdx = i
+				oldestStale = n.LastSeen
+			}
+		}
+	}
+	if staleIdx >= 0 {
+		bucket = append(bucket[:staleIdx], bucket[staleIdx+1:]...)
+		rt.Buckets[cpl] = append(bucket, DHTNode{
+			ID:       nodeID,
+			Address:  address,
+			LastSeen: now,
 		})
 	}
 }
@@ -132,6 +152,9 @@ func (rt *RoutingTable) Update(address string) {
 // FindClosestNodes returns the closest known nodes to a target ID by XOR metric.
 // Nodes that have not been seen for >= 2 hours are excluded to avoid routing dead peers [v1.0.10].
 func (rt *RoutingTable) FindClosestNodes(targetID [32]byte, count int) []DHTNodeInfo {
+	if rt == nil || count <= 0 {
+		return nil
+	}
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
 

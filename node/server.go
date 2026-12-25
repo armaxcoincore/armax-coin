@@ -56,12 +56,21 @@ func (c *ServerConfig) miningJobs() *miningJobState {
 
 // IPRateLimiter provides per-IP request throttling
 type IPRateLimiter struct {
-	mu       sync.Mutex
-	requests map[string][]time.Time
-	lastMine map[string]time.Time
-	stopChan chan struct{}
-	doneChan chan struct{}
-	stopOnce sync.Once
+	mu          sync.Mutex
+	requests    map[string][]time.Time
+	lastMine    map[string]time.Time
+	lastCleanup time.Time
+	stopChan    chan struct{}
+	doneChan    chan struct{}
+	stopOnce    sync.Once
+}
+
+func newPassiveIPRateLimiter() *IPRateLimiter {
+	return &IPRateLimiter{
+		requests:    make(map[string][]time.Time),
+		lastMine:    make(map[string]time.Time),
+		lastCleanup: time.Now(),
+	}
 }
 
 func newIPRateLimiter() *IPRateLimiter {
@@ -133,22 +142,14 @@ func (l *IPRateLimiter) allow(ip string, maxPerMin int) bool {
 
 	now := time.Now()
 	cutoff := now.Add(-1 * time.Minute)
+	if l.stopChan == nil && now.Sub(l.lastCleanup) >= 5*time.Minute {
+		l.pruneExpiredLocked(now, cutoff)
+		l.lastCleanup = now
+	}
 
 	times, exists := l.requests[ip]
 	if !exists && len(l.requests) >= maxRateLimiterIPs {
-		for k, ts := range l.requests {
-			var keep []time.Time
-			for _, t := range ts {
-				if t.After(cutoff) {
-					keep = append(keep, t)
-				}
-			}
-			if len(keep) == 0 {
-				delete(l.requests, k)
-			} else {
-				l.requests[k] = keep
-			}
-		}
+		l.pruneExpiredLocked(now, cutoff)
 		if len(l.requests) >= maxRateLimiterIPs {
 			return false
 		}
@@ -170,19 +171,40 @@ func (l *IPRateLimiter) allow(ip string, maxPerMin int) bool {
 	return true
 }
 
+func (l *IPRateLimiter) pruneExpiredLocked(now, cutoff time.Time) {
+	for k, ts := range l.requests {
+		var keep []time.Time
+		for _, t := range ts {
+			if t.After(cutoff) {
+				keep = append(keep, t)
+			}
+		}
+		if len(keep) == 0 {
+			delete(l.requests, k)
+		} else {
+			l.requests[k] = keep
+		}
+	}
+	cutoffMine := now.Add(-10 * time.Minute)
+	for k, t := range l.lastMine {
+		if t.Before(cutoffMine) {
+			delete(l.lastMine, k)
+		}
+	}
+}
+
 func (l *IPRateLimiter) allowMine(ip string, minInterval time.Duration) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	now := time.Now()
+	if l.stopChan == nil && now.Sub(l.lastCleanup) >= 5*time.Minute {
+		l.pruneExpiredLocked(now, now.Add(-1*time.Minute))
+		l.lastCleanup = now
+	}
 	last, exists := l.lastMine[ip]
 	if !exists && len(l.lastMine) >= maxRateLimiterIPs {
-		cutoffMine := now.Add(-10 * time.Minute)
-		for k, t := range l.lastMine {
-			if t.Before(cutoffMine) {
-				delete(l.lastMine, k)
-			}
-		}
+		l.pruneExpiredLocked(now, now.Add(-1*time.Minute))
 		if len(l.lastMine) >= maxRateLimiterIPs {
 			return false
 		}
@@ -348,7 +370,7 @@ func isAuthorizedMiner(r *http.Request, cfg *ServerConfig) bool {
 	}
 
 	configuredKey := ""
-	if cfg != nil && cfg.MineKey != "" {
+	if cfg != nil {
 		configuredKey = cfg.MineKey
 	} else {
 		configuredKey = os.Getenv("ARMX_MINE_KEY")
@@ -376,8 +398,9 @@ const maxPeersPerRegistration = 8
 const rpcMaxHeaderBytes = 16 << 10
 
 // newRPCHTTPServer returns the http.Server settings shared by the daemon and embedded RPC listeners.
+// Connections without a request are closed when the server shuts down (see pendingConnTracker).
 func newRPCHTTPServer(addr string, handler http.Handler) *http.Server {
-	return &http.Server{
+	server := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -386,6 +409,8 @@ func newRPCHTTPServer(addr string, handler http.Handler) *http.Server {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    rpcMaxHeaderBytes,
 	}
+	trackPendingConns(server)
+	return server
 }
 
 // NewRPCHandler creates and returns the central HTTP handler for Armaxcoin RPC
@@ -393,7 +418,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	rpcAuth := cfg.rpcAuth()
 	miningJobs := cfg.miningJobs()
 	if limiter == nil {
-		limiter = newIPRateLimiter()
+		limiter = newPassiveIPRateLimiter()
 	}
 	if bc != nil && bc.CoinbaseMaturity <= 0 {
 		bc.CoinbaseMaturity = core.GetActiveNetwork().CoinbaseMaturity
@@ -1021,9 +1046,20 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		circulatingCoins := float64(circulating) / float64(core.CoinUnit)
 		maxCoins := float64(core.MaxSupply) / float64(core.CoinUnit)
 
+		netID := ""
+		if bc != nil {
+			netID = bc.GetNetworkID()
+		}
+		if netID == "" && cfg != nil {
+			netID = cfg.NetworkID
+		}
+		if netID == "" {
+			netID = core.NetworkID()
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"symbol":                        core.TickerForNetworkID(core.NetworkID()),
+			"symbol":                        core.TickerForNetworkID(netID),
 			"circulating_supply":            circulatingCoins,
 			"total_supply":                  circulatingCoins,
 			"max_supply":                    maxCoins,
@@ -1129,7 +1165,9 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 					if peerServer.IsLocalMainnet() {
 						_ = peerServer.AddPeer(body.Peer)
 					} else {
-						resolved := ResolveDNSSeed(body.Peer)
+						lookupCtx, cancelLookup := peerServer.cycleContextWithParent(r.Context())
+						resolved := resolveDNSSeed(lookupCtx, body.Peer, false)
+						cancelLookup()
 						if len(resolved) > maxPeersPerRegistration {
 							resolved = resolved[:maxPeersPerRegistration]
 						}
@@ -2142,7 +2180,7 @@ func RunServerWithConfig(bc *core.Blockchain, cfg *Config) error {
 	// Initialize HTTP Rate Limiter and RPC Auth Manager with provided credentials
 	limiter := newIPRateLimiter()
 	if err := InitRPCAuth(cfg.RPCUser, cfg.RPCPassword); err != nil {
-		if (cfg.RPCUser == "" || cfg.RPCPassword == "") && !AllowInsecureLocalhost {
+		if (cfg.RPCUser == "" || cfg.RPCPassword == "") && !AllowInsecureLocalhost.Load() {
 			return fmt.Errorf("%w: FATAL RPC SECURITY ERROR: failed to write RPC cookie and no rpc_user/rpc_password configured: %v", errFatalStartup, err)
 		}
 		fmt.Printf("[RPC] Warning: failed to persist RPC auth cookie: %v\n", err)
@@ -2211,6 +2249,11 @@ type EmbeddedNodeHandle struct {
 	rpcAddr    string
 	doneCh     chan error
 	stopOnce   sync.Once
+
+	// The initial seed lookup runs outside the P2P server cycle, because it must also work when the
+	// P2P port cannot be bound; stopSeeds and seedsDone let Shutdown end it.
+	stopSeeds context.CancelFunc
+	seedsDone chan struct{}
 }
 
 // RPCAddr returns the bound host:port of the embedded RPC listener.
@@ -2248,9 +2291,35 @@ func (h *EmbeddedNodeHandle) Shutdown(timeout time.Duration) (bool, error) {
 	var drained bool
 	var shutdownErr error
 	h.stopOnce.Do(func() {
+		h.stopSeedLookup(timeout)
 		drained, shutdownErr = shutdownServerSafely(h.server, h.peerServer, h.limiter, h.bc, timeout, h.mining)
 	})
 	return drained, shutdownErr
+}
+
+// startSeedLookup resolves the configured seeds in the background and adds them to the address book.
+func (h *EmbeddedNodeHandle) startSeedLookup(seeds []string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	h.stopSeeds = cancel
+	h.seedsDone = make(chan struct{})
+	go func() {
+		defer close(h.seedsDone)
+		h.peerServer.setSeedPeers(ctx, seeds)
+	}()
+}
+
+// stopSeedLookup ends the initial seed lookup and waits up to timeout for it, so it cannot write
+// the peer file after the shutdown has saved it. The lookup never uses the chain database, so
+// running out of time here does not stop the database from being saved.
+func (h *EmbeddedNodeHandle) stopSeedLookup(timeout time.Duration) {
+	if h.stopSeeds == nil {
+		return
+	}
+	h.stopSeeds()
+	select {
+	case <-h.seedsDone:
+	case <-time.After(timeout):
+	}
 }
 
 // StartEmbeddedServer starts the P2P and HTTP RPC daemon for an embedded desktop wallet without
@@ -2283,7 +2352,7 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 	// one process (or alongside GlobalAuth users) do not invalidate or cancel each other.
 	rpcAuth, err := newInstanceRPCAuth(cfgCopy.RPCUser, cfgCopy.RPCPassword)
 	if err != nil {
-		if (cfgCopy.RPCUser == "" || cfgCopy.RPCPassword == "") && !AllowInsecureLocalhost {
+		if (cfgCopy.RPCUser == "" || cfgCopy.RPCPassword == "") && !AllowInsecureLocalhost.Load() {
 			peerServer.Stop()
 			limiter.Close()
 			return nil, fmt.Errorf("%w: FATAL RPC SECURITY ERROR: failed to write RPC cookie and no rpc_user/rpc_password configured: %v", errFatalStartup, err)
@@ -2324,10 +2393,12 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 		doneCh:     make(chan error, 1),
 	}
 
-	peerServer.MarkConfiguredSeeds(origSeeds)
-	go peerServer.StartServer()
+	peerServer.recordSeedPeers(origSeeds)
+	if cycle, ok := peerServer.beginStartCycle(); ok {
+		go peerServer.listenAndRunCycle(cycle)
+	}
 	if len(origSeeds) > 0 {
-		go peerServer.SetSeedPeers(origSeeds)
+		handle.startSeedLookup(origSeeds)
 	}
 
 	fmt.Printf("[OK] RPC Daemon active on %s | P2P Network active on port %s\n", boundAddr, cfgCopy.P2PPort)
@@ -2339,6 +2410,9 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 			serveErr = server.Serve(ln)
 		}
 		if serveErr != nil && serveErr != http.ErrServerClosed {
+			if handle.stopSeeds != nil {
+				handle.stopSeeds()
+			}
 			peerServer.Stop()
 			limiter.Close()
 			handle.doneCh <- serveErr

@@ -64,10 +64,7 @@ func TestP2PBlockExchangeAndSyncOverLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForCondition(t, 2*time.Second, func() bool {
-		psB.banLock.RLock()
-		score := psB.banScores["127.0.0.1"]
-		psB.banLock.RUnlock()
-		return score >= 10
+		return psB.GetBanScore("127.0.0.1") >= 10
 	}, "Node B did not process the invalid network ID")
 	if psA.GetPeersActive() != 0 || psB.GetPeersActive() != 0 {
 		_ = conn.Close()

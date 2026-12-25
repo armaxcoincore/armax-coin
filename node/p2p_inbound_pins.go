@@ -24,6 +24,12 @@ func (p *PeerServer) requiresInboundClientCert(p2pTOFU bool) bool {
 // for a peer without an identity.
 func (p *PeerServer) inboundServerTLSConfig(p2pTOFU bool) *tls.Config {
 	conf := p.tlsConfig
+	if conf == nil {
+		conf = GetNodeTLSConfig()
+		if conf == nil && p.requiresInboundClientCert(p2pTOFU) {
+			conf, _ = EnsureNodeTLSConfig(p.DataDir)
+		}
+	}
 	if conf == nil || !p.requiresInboundClientCert(p2pTOFU) {
 		return conf
 	}
@@ -44,12 +50,25 @@ func nodeClientIdentity() *tls.Certificate {
 	return &cert
 }
 
+// parseIPWithoutZone parses an IP address string, stripping brackets and any IPv6 zone ID.
+func parseIPWithoutZone(raw string) net.IP {
+	host := strings.Trim(strings.TrimSpace(raw), "[]")
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	return net.ParseIP(host)
+}
+
 // pinnedInboundFingerprints returns every certificate fingerprint pinned for remoteIP on any
-// port: operator seed pins and TOFU pins of handshake-verified peers. Inbound connections come
-// from an ephemeral source port, so pins are matched by IP only. Loopback is exempt because
-// several local nodes share it and each has its own identity.
+// port: operator seed pins and TOFU pins of seeds and of handshake-verified peers in the address
+// book. Inbound connections come from an ephemeral source port, so pins are matched by IP only.
+// Loopback is exempt because several local nodes share it and each has its own identity.
+//
+// Pins kept for peers that left the address book apply only to outbound connections. An inbound
+// session gains no trust from its address, while the address may belong to another node by now, or
+// to the same node with a new identity, which must be able to join.
 func (p *PeerServer) pinnedInboundFingerprints(remoteIP string) map[string]struct{} {
-	ip := net.ParseIP(strings.Trim(remoteIP, "[]"))
+	ip := parseIPWithoutZone(remoteIP)
 	if ip == nil || ip.IsLoopback() {
 		return nil
 	}
@@ -77,6 +96,12 @@ func (p *PeerServer) pinnedInboundFingerprints(remoteIP string) map[string]struc
 	p.seedPinMu.RUnlock()
 
 	p.Lock.RLock()
+	for endpoint, pin := range p.tofuPins {
+		// Seeds are pinned even while they have no verified entry in the address book.
+		if endpointHostIsIP(endpoint, ip) && p.isSeedEndpoint(endpoint) {
+			add(endpoint, pin.fp)
+		}
+	}
 	for endpoint, info := range p.triedPeers {
 		if info != nil {
 			add(endpoint, info.CertFingerprint)
@@ -94,6 +119,6 @@ func endpointHostIsIP(endpoint string, ip net.IP) bool {
 	if err != nil {
 		host = strings.TrimSpace(endpoint)
 	}
-	other := net.ParseIP(strings.Trim(host, "[]"))
+	other := parseIPWithoutZone(host)
 	return other != nil && other.Equal(ip)
 }
