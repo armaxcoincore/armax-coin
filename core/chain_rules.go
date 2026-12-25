@@ -1,6 +1,9 @@
 package core
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // chainRules selects the network rules used to validate one chain. Validation normally runs for
 // the active network, but IsChainValid and other cross-checks replay a chain whose network is
@@ -91,6 +94,24 @@ func (r chainRules) firstUserTxIndex(height int) int {
 		return 2
 	}
 	return 1
+}
+
+// checkProtocolSenders checks that the coinbases of b carry no sender key and that no user
+// transaction has the SYSTEM sender. VerifyAndApplyBlock enforces the same rules, so this never
+// changes whether a block is valid; it refuses the block before its size and state are computed.
+func (r chainRules) checkProtocolSenders(b *Block) error {
+	firstUserTx := r.firstUserTxIndex(b.Index)
+	for idx := range b.Transactions {
+		tx := &b.Transactions[idx]
+		if idx < firstUserTx {
+			if tx.SenderPub != "" {
+				return fmt.Errorf("block #%d tx #%d coinbase sender_pub must be empty", b.Index, idx)
+			}
+		} else if tx.IsCoinbase() {
+			return fmt.Errorf("block #%d tx #%d illegal SYSTEM sender", b.Index, idx)
+		}
+	}
+	return nil
 }
 
 // multisigActivationHeight is GetMultisigActivationHeight for the chain's network.

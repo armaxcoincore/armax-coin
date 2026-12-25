@@ -184,6 +184,10 @@ func validateBlockContext(b *Block, prev *Block, chainHistory []Block, isHistori
 		}
 	}
 
+	if err := rulesForNetwork(chainNetID).checkProtocolSenders(b); err != nil {
+		return err
+	}
+
 	// 0. Size constraints [C-04]
 	effBlkSize := EffectiveBlockSize(b)
 	if useAltProfile {
@@ -469,11 +473,12 @@ func (bc *Blockchain) PreCheckBlockWithHash(b *Block, calcHash string) error {
 	return nil
 }
 
-// PreCheckBlockStructure runs the checks of PreCheckBlock that need no chain context: size and
-// transaction count limits, miner address and coinbase recipient, unsupported transaction fields,
-// duplicate transactions, the Merkle root, and the header hash. It returns the recomputed header
-// hash. It lets a node screen blocks it cannot link to its tip yet, such as orphans and competing
-// fork blocks, with the same rules PreCheckBlock applies to tip successors.
+// PreCheckBlockStructure runs the checks of PreCheckBlock that need no chain context: coinbase keys
+// and SYSTEM senders, size and transaction count limits, miner address and coinbase recipient,
+// unsupported transaction fields, duplicate transactions, the Merkle root, and the header hash. It
+// returns the recomputed header hash. It lets a node screen blocks it cannot link to its tip yet,
+// such as orphans and competing fork blocks, with the same rules PreCheckBlock applies to tip
+// successors.
 func (bc *Blockchain) PreCheckBlockStructure(b *Block) (string, error) {
 	return bc.PreCheckBlockStructureWithHash(b, "")
 }
@@ -483,6 +488,10 @@ func (bc *Blockchain) PreCheckBlockStructure(b *Block) (string, error) {
 func (bc *Blockchain) PreCheckBlockStructureWithHash(b *Block, calcHash string) (string, error) {
 	if b == nil {
 		return "", fmt.Errorf("block is nil")
+	}
+	chainNetID := bc.GetNetworkID()
+	if err := rulesForNetwork(chainNetID).checkProtocolSenders(b); err != nil {
+		return "", err
 	}
 
 	// 0. Size constraints [C-04]
@@ -508,7 +517,6 @@ func (bc *Blockchain) PreCheckBlockStructureWithHash(b *Block, calcHash string) 
 	if !MatchAddress(b.Miner, coinbaseRecipient) {
 		return "", fmt.Errorf("block #%d miner mismatch: header miner '%s' does not match coinbase recipient '%s'", b.Index, b.Miner, coinbaseRecipient)
 	}
-	chainNetID := bc.GetNetworkID()
 	if isStrictCoinbaseConsensusActive(chainNetID) {
 		if cb := b.Transactions[0]; (cb.Type != "" && cb.Type != TxTypeStandard) || (cb.SigAlg != 0 && cb.SigAlg != pqsig.SigAlgMLDSA65) || cb.HashLock != "" || cb.TimeLock != 0 || cb.Preimage != "" {
 			return "", fmt.Errorf("block #%d coinbase must not carry invalid type, sig_alg, or HTLC/extended fields", b.Index)
