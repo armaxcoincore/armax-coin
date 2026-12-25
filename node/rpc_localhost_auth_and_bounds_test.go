@@ -27,7 +27,7 @@ func TestN19_LocalhostMutationsRequireAuthByDefault(t *testing.T) {
 
 	// Clear credentials and disable insecure localhost
 	InitRPCAuth("", "")
-	AllowInsecureLocalhost = false
+	AllowInsecureLocalhost.Store(false)
 
 	handler := NewRPCHandler(bc, peerServer, limiter, &ServerConfig{})
 
@@ -70,7 +70,7 @@ func TestN19_RemoteOrProxyWithoutXForwardedForRejected(t *testing.T) {
 	peerServer := NewPeerServer(getFreePort(t), bc)
 	limiter := newIPRateLimiter()
 	InitRPCAuth("", "")
-	AllowInsecureLocalhost = false
+	AllowInsecureLocalhost.Store(false)
 
 	handler := NewRPCHandler(bc, peerServer, limiter, &ServerConfig{})
 

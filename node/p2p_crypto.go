@@ -113,6 +113,7 @@ func GetNodeTLSCertPath(dataDir ...string) string {
 func loadOrGenerateNodeTLSCertificate(dataDir ...string) (tls.Certificate, error) {
 	tlsPath := GetNodeTLSCertPath(dataDir...)
 	if data, err := os.ReadFile(tlsPath); err == nil {
+		defer clear(data)
 		if len(data) == 0 {
 			return tls.Certificate{}, fmt.Errorf("existing P2P TLS identity %s is empty; refusing to replace it automatically", tlsPath)
 		}
@@ -167,16 +168,20 @@ func loadOrGenerateNodeTLSCertificate(dataDir ...string) (tls.Certificate, error
 		if err != nil {
 			return tls.Certificate{}, err
 		}
+		defer clear(keyBytes)
 		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes})
 	} else {
 		keyBytes, err := x509.MarshalPKCS8PrivateKey(priv)
 		if err != nil {
 			return tls.Certificate{}, err
 		}
+		defer clear(keyBytes)
 		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
 	}
+	defer clear(keyPEM)
 
 	combined := append(certPEM, keyPEM...)
+	defer clear(combined)
 	tlsDir := filepath.Dir(tlsPath)
 	if err := os.MkdirAll(tlsDir, 0700); err != nil {
 		return tls.Certificate{}, fmt.Errorf("failed to create TLS directory: %w", err)
@@ -351,6 +356,12 @@ func UpgradeToEncryptedTransportWithConfig(rawConn net.Conn, conf *tls.Config) (
 //     connect directly to verified IPs without triggering secondary DNS lookups (eliminating DNS rebinding and TOCTOU vulnerabilities).
 //  5. Returns serverName to preserve TLS SNI and certificate validation.
 func ResolveAndValidateLoopback(addr string) (targetAddrs []string, serverName string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return resolveAndValidateLoopbackContext(ctx, addr)
+}
+
+func resolveAndValidateLoopbackContext(ctx context.Context, addr string) (targetAddrs []string, serverName string, err error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, "", fmt.Errorf("local mainnet mode: invalid host:port format %q: %w", addr, err)
@@ -376,9 +387,9 @@ func ResolveAndValidateLoopback(addr string) (targetAddrs []string, serverName s
 	}
 
 	// 3. Resolve "localhost" once and verify all returned addresses are loopback
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	resolvedIPs, err := net.DefaultResolver.LookupHost(ctx, hostClean)
+	resolvedIPs, err := net.DefaultResolver.LookupHost(lookupCtx, hostClean)
 	if err != nil || len(resolvedIPs) == 0 {
 		return nil, "", fmt.Errorf("local mainnet mode: failed to resolve host %q: %w", hostClean, err)
 	}
@@ -429,6 +440,22 @@ func DialEncryptedWithFallbackForNetwork(netID string, addr string, timeout time
 }
 
 func dialEncryptedWithFallbackForNetwork(netID string, addr string, timeout time.Duration, allowPlaintext bool, clientIdentity *tls.Certificate) (net.Conn, bool, error) {
+	return dialEncryptedWithFallbackForNetworkContext(context.Background(), netID, addr, timeout, allowPlaintext, clientIdentity)
+}
+
+func dialEncryptedWithFallbackForNetworkContext(ctx context.Context, netID string, addr string, timeout time.Duration, allowPlaintext bool, clientIdentity *tls.Certificate) (net.Conn, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var dialCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		dialCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		dialCtx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+
 	isMainnet := false
 	if netID != "" {
 		canon, _, err := parseNetworkID(netID)
@@ -456,7 +483,7 @@ func dialEncryptedWithFallbackForNetwork(netID string, addr string, timeout time
 	}
 
 	if isMainnet && core.IsLocalMainnet() {
-		resolvedTargets, serverName, err := ResolveAndValidateLoopback(addr)
+		resolvedTargets, serverName, err := resolveAndValidateLoopbackContext(dialCtx, addr)
 		if err != nil {
 			return nil, false, err
 		}
@@ -472,9 +499,10 @@ func dialEncryptedWithFallbackForNetwork(netID string, addr string, timeout time
 
 	// 1. Try TLS on verified target IPs
 	if tlsConf != nil {
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsConf}
 		var lastTLSErr error
 		for _, target := range targets {
-			tlsConn, err := tls.DialWithDialer(dialer, "tcp", target, tlsConf)
+			tlsConn, err := tlsDialer.DialContext(dialCtx, "tcp", target)
 			if err == nil {
 				return tlsConn, true, nil
 			}
@@ -492,7 +520,7 @@ func dialEncryptedWithFallbackForNetwork(netID string, addr string, timeout time
 	// 2. Fallback to standard TCP on verified target IPs
 	var lastTCPErr error
 	for _, target := range targets {
-		tcpConn, err := dialer.Dial("tcp", target)
+		tcpConn, err := dialer.DialContext(dialCtx, "tcp", target)
 		if err == nil {
 			return tcpConn, false, nil
 		}

@@ -453,12 +453,6 @@ func (p *PeerServer) pushChainToPeer(peerAddress string, peerHeight int) {
 	copy(pending, p.Blockchain.Chain[fp.AncestorHeight+1:end+1])
 	p.Blockchain.Lock.RUnlock()
 
-	// A branch that replaces blocks on the peer can be pushed in multiple chunks up to MaxPushBlocks [HIGH-07].
-	if peerHeight > fp.AncestorHeight && len(pending) > MaxPushBlocks {
-		core.LogWarn(core.LogCategorySync, "Peer %s forks %d blocks below our tip; exceeds MaxPushBlocks (%d)", peerAddress, len(pending), MaxPushBlocks)
-		return
-	}
-
 	conn, release, err := p.DialPeer(peerAddress, 15*time.Second)
 	if err != nil {
 		return

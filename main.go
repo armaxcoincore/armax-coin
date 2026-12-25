@@ -123,7 +123,7 @@ func main() {
 	}
 
 	if *insecureLocalhostFlag {
-		node.AllowInsecureLocalhost = true
+		node.AllowInsecureLocalhost.Store(true)
 		fmt.Println("[!] WARNING: -rpcinsecure-localhost is enabled. Localhost mutation requests will NOT require credentials.")
 	}
 

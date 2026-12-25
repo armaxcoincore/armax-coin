@@ -37,7 +37,19 @@ func (p *PeerServer) goTracked(fn func()) bool {
 // calls that take a context. Without an active cycle only the returned cancel function ends it. The
 // caller must call cancel when the work is done.
 func (p *PeerServer) cycleContext() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
+	return p.cycleContextWithParent(context.Background())
+}
+
+// cycleContextWithParent derives a context from parent that is cancelled when the active server
+// cycle stops. The caller must call cancel when the work is done.
+func (p *PeerServer) cycleContextWithParent(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if p == nil {
+		return ctx, cancel
+	}
 	if quitCh := p.activeCycleQuitChan(); quitCh != nil {
 		go func() {
 			select {

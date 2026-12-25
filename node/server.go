@@ -56,12 +56,21 @@ func (c *ServerConfig) miningJobs() *miningJobState {
 
 // IPRateLimiter provides per-IP request throttling
 type IPRateLimiter struct {
-	mu       sync.Mutex
-	requests map[string][]time.Time
-	lastMine map[string]time.Time
-	stopChan chan struct{}
-	doneChan chan struct{}
-	stopOnce sync.Once
+	mu          sync.Mutex
+	requests    map[string][]time.Time
+	lastMine    map[string]time.Time
+	lastCleanup time.Time
+	stopChan    chan struct{}
+	doneChan    chan struct{}
+	stopOnce    sync.Once
+}
+
+func newPassiveIPRateLimiter() *IPRateLimiter {
+	return &IPRateLimiter{
+		requests:    make(map[string][]time.Time),
+		lastMine:    make(map[string]time.Time),
+		lastCleanup: time.Now(),
+	}
 }
 
 func newIPRateLimiter() *IPRateLimiter {
@@ -133,22 +142,14 @@ func (l *IPRateLimiter) allow(ip string, maxPerMin int) bool {
 
 	now := time.Now()
 	cutoff := now.Add(-1 * time.Minute)
+	if l.stopChan == nil && now.Sub(l.lastCleanup) >= 5*time.Minute {
+		l.pruneExpiredLocked(now, cutoff)
+		l.lastCleanup = now
+	}
 
 	times, exists := l.requests[ip]
 	if !exists && len(l.requests) >= maxRateLimiterIPs {
-		for k, ts := range l.requests {
-			var keep []time.Time
-			for _, t := range ts {
-				if t.After(cutoff) {
-					keep = append(keep, t)
-				}
-			}
-			if len(keep) == 0 {
-				delete(l.requests, k)
-			} else {
-				l.requests[k] = keep
-			}
-		}
+		l.pruneExpiredLocked(now, cutoff)
 		if len(l.requests) >= maxRateLimiterIPs {
 			return false
 		}
@@ -170,19 +171,40 @@ func (l *IPRateLimiter) allow(ip string, maxPerMin int) bool {
 	return true
 }
 
+func (l *IPRateLimiter) pruneExpiredLocked(now, cutoff time.Time) {
+	for k, ts := range l.requests {
+		var keep []time.Time
+		for _, t := range ts {
+			if t.After(cutoff) {
+				keep = append(keep, t)
+			}
+		}
+		if len(keep) == 0 {
+			delete(l.requests, k)
+		} else {
+			l.requests[k] = keep
+		}
+	}
+	cutoffMine := now.Add(-10 * time.Minute)
+	for k, t := range l.lastMine {
+		if t.Before(cutoffMine) {
+			delete(l.lastMine, k)
+		}
+	}
+}
+
 func (l *IPRateLimiter) allowMine(ip string, minInterval time.Duration) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	now := time.Now()
+	if l.stopChan == nil && now.Sub(l.lastCleanup) >= 5*time.Minute {
+		l.pruneExpiredLocked(now, now.Add(-1*time.Minute))
+		l.lastCleanup = now
+	}
 	last, exists := l.lastMine[ip]
 	if !exists && len(l.lastMine) >= maxRateLimiterIPs {
-		cutoffMine := now.Add(-10 * time.Minute)
-		for k, t := range l.lastMine {
-			if t.Before(cutoffMine) {
-				delete(l.lastMine, k)
-			}
-		}
+		l.pruneExpiredLocked(now, now.Add(-1*time.Minute))
 		if len(l.lastMine) >= maxRateLimiterIPs {
 			return false
 		}
@@ -348,7 +370,7 @@ func isAuthorizedMiner(r *http.Request, cfg *ServerConfig) bool {
 	}
 
 	configuredKey := ""
-	if cfg != nil && cfg.MineKey != "" {
+	if cfg != nil {
 		configuredKey = cfg.MineKey
 	} else {
 		configuredKey = os.Getenv("ARMX_MINE_KEY")
@@ -396,7 +418,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 	rpcAuth := cfg.rpcAuth()
 	miningJobs := cfg.miningJobs()
 	if limiter == nil {
-		limiter = newIPRateLimiter()
+		limiter = newPassiveIPRateLimiter()
 	}
 	if bc != nil && bc.CoinbaseMaturity <= 0 {
 		bc.CoinbaseMaturity = core.GetActiveNetwork().CoinbaseMaturity
@@ -1024,9 +1046,20 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		circulatingCoins := float64(circulating) / float64(core.CoinUnit)
 		maxCoins := float64(core.MaxSupply) / float64(core.CoinUnit)
 
+		netID := ""
+		if bc != nil {
+			netID = bc.GetNetworkID()
+		}
+		if netID == "" && cfg != nil {
+			netID = cfg.NetworkID
+		}
+		if netID == "" {
+			netID = core.NetworkID()
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"symbol":                        core.TickerForNetworkID(core.NetworkID()),
+			"symbol":                        core.TickerForNetworkID(netID),
 			"circulating_supply":            circulatingCoins,
 			"total_supply":                  circulatingCoins,
 			"max_supply":                    maxCoins,
@@ -1132,7 +1165,9 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 					if peerServer.IsLocalMainnet() {
 						_ = peerServer.AddPeer(body.Peer)
 					} else {
-						resolved := ResolveDNSSeed(body.Peer)
+						lookupCtx, cancelLookup := peerServer.cycleContextWithParent(r.Context())
+						resolved := resolveDNSSeed(lookupCtx, body.Peer, false)
+						cancelLookup()
 						if len(resolved) > maxPeersPerRegistration {
 							resolved = resolved[:maxPeersPerRegistration]
 						}
@@ -2145,7 +2180,7 @@ func RunServerWithConfig(bc *core.Blockchain, cfg *Config) error {
 	// Initialize HTTP Rate Limiter and RPC Auth Manager with provided credentials
 	limiter := newIPRateLimiter()
 	if err := InitRPCAuth(cfg.RPCUser, cfg.RPCPassword); err != nil {
-		if (cfg.RPCUser == "" || cfg.RPCPassword == "") && !AllowInsecureLocalhost {
+		if (cfg.RPCUser == "" || cfg.RPCPassword == "") && !AllowInsecureLocalhost.Load() {
 			return fmt.Errorf("%w: FATAL RPC SECURITY ERROR: failed to write RPC cookie and no rpc_user/rpc_password configured: %v", errFatalStartup, err)
 		}
 		fmt.Printf("[RPC] Warning: failed to persist RPC auth cookie: %v\n", err)
@@ -2317,7 +2352,7 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 	// one process (or alongside GlobalAuth users) do not invalidate or cancel each other.
 	rpcAuth, err := newInstanceRPCAuth(cfgCopy.RPCUser, cfgCopy.RPCPassword)
 	if err != nil {
-		if (cfgCopy.RPCUser == "" || cfgCopy.RPCPassword == "") && !AllowInsecureLocalhost {
+		if (cfgCopy.RPCUser == "" || cfgCopy.RPCPassword == "") && !AllowInsecureLocalhost.Load() {
 			peerServer.Stop()
 			limiter.Close()
 			return nil, fmt.Errorf("%w: FATAL RPC SECURITY ERROR: failed to write RPC cookie and no rpc_user/rpc_password configured: %v", errFatalStartup, err)
@@ -2359,7 +2394,9 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 	}
 
 	peerServer.recordSeedPeers(origSeeds)
-	go peerServer.StartServer()
+	if cycle, ok := peerServer.beginStartCycle(); ok {
+		go peerServer.listenAndRunCycle(cycle)
+	}
 	if len(origSeeds) > 0 {
 		handle.startSeedLookup(origSeeds)
 	}

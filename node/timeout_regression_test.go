@@ -101,6 +101,7 @@ func TestMineEndpoint_TimeoutAndCancellation(t *testing.T) {
 
 	limiter := newIPRateLimiter()
 	cfg := DefaultConfig()
+	cfg.MineKey = "test-secret-mine-key"
 	_, serverCfg, err := InitServerFromConfig(bc, cfg)
 	if err != nil {
 		t.Fatalf("InitServerFromConfig failed: %v", err)
