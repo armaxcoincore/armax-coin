@@ -144,13 +144,16 @@ func (p *PeerServer) syncSeedPinsFromHostMap(hostToIPs map[string][]string) {
 		seen := make(map[string]struct{}, len(ips))
 		for _, ip := range ips {
 			normIP := normalizePeerEndpoint(ip)
-			if normIP == "" {
+			if normIP == "" || !isIPLiteralEndpoint(normIP) {
 				continue
 			}
 			if _, exists := seen[normIP]; !exists {
 				seen[normIP] = struct{}{}
 				copied = append(copied, normIP)
 			}
+		}
+		if len(copied) == 0 {
+			continue
 		}
 		p.seedHostResolvedIPs[hostKey] = copied
 		updated = true

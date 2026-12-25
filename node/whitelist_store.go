@@ -77,15 +77,22 @@ func (p *PeerServer) loadWhitelist() {
 	}
 
 	p.whitelistLock.Lock()
-	p.whitelistIPs = newWhitelist
+	merged := make(map[string]struct{}, len(newWhitelist)+len(p.staticWhitelistIPs))
+	for ip := range newWhitelist {
+		merged[ip] = struct{}{}
+	}
+	for ip := range p.staticWhitelistIPs {
+		merged[ip] = struct{}{}
+	}
+	p.whitelistIPs = merged
 	p.whitelistModTime = modTime
 	p.whitelistLock.Unlock()
 
 	// Automatically purge any active bans or ban scores for whitelisted IPs
-	if len(newWhitelist) > 0 {
+	if len(merged) > 0 {
 		p.banLock.Lock()
 		purgedAny := false
-		for ip := range newWhitelist {
+		for ip := range merged {
 			if p.banScores != nil {
 				delete(p.banScores, ip)
 			}
@@ -114,6 +121,14 @@ func (p *PeerServer) reloadWhitelistIfChanged() {
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			p.whitelistLock.RLock()
+			hadFile := !p.whitelistModTime.IsZero()
+			p.whitelistLock.RUnlock()
+			if hadFile {
+				p.loadWhitelist()
+			}
+		}
 		return
 	}
 	p.whitelistLock.RLock()
@@ -135,10 +150,10 @@ func (p *PeerServer) isWhitelisted(ip string) bool {
 
 	p.whitelistLock.RLock()
 	defer p.whitelistLock.RUnlock()
-	if p.whitelistIPs == nil {
-		return false
+	if _, ok := p.whitelistIPs[cleanIP]; ok {
+		return true
 	}
-	_, ok := p.whitelistIPs[cleanIP]
+	_, ok := p.staticWhitelistIPs[cleanIP]
 	return ok
 }
 
@@ -149,9 +164,13 @@ func (p *PeerServer) AddWhitelistIP(ip string) {
 		return
 	}
 	p.whitelistLock.Lock()
+	if p.staticWhitelistIPs == nil {
+		p.staticWhitelistIPs = make(map[string]struct{})
+	}
 	if p.whitelistIPs == nil {
 		p.whitelistIPs = make(map[string]struct{})
 	}
+	p.staticWhitelistIPs[cleanIP] = struct{}{}
 	p.whitelistIPs[cleanIP] = struct{}{}
 	p.whitelistLock.Unlock()
 

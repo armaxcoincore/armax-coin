@@ -186,8 +186,14 @@ func (p *PeerServer) admitAddressLocked(addr string, verified bool) bool {
 }
 
 // forgetAddressLocked removes addr from the address book and the routing table. The caller holds
-// p.Lock and rebuilds the peer lists afterwards.
+// p.Lock and rebuilds the peer lists afterwards. Any pinned TOFU fingerprint is preserved in
+// tofuPins so liveness eviction cannot clear a peer's identity pin.
 func (p *PeerServer) forgetAddressLocked(addr string) {
+	if info := p.triedPeers[addr]; info != nil && info.CertFingerprint != "" {
+		p.recordTOFUPinLocked(addr, info.CertFingerprint)
+	} else if info := p.newPeers[addr]; info != nil && info.CertFingerprint != "" {
+		p.recordTOFUPinLocked(addr, info.CertFingerprint)
+	}
 	delete(p.triedPeers, addr)
 	delete(p.newPeers, addr)
 	if p.DHT != nil {
