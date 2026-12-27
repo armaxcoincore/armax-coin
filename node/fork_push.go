@@ -25,6 +25,13 @@ const (
 	// MaxPushSessionBytes bounds cumulative canonical block bytes buffered per fork-push session.
 	MaxPushSessionBytes = 32 * 1024 * 1024
 
+	// pushSessionIdleTimeout ends a staged session that receives no further chunk.
+	pushSessionIdleTimeout = 30 * time.Second
+	// pushSessionMaxAge ends a staged session however often it is extended. A pusher sends chunks of
+	// up to MaxBlockRangeResponseBytes with a 15-second write deadline each, so even the largest
+	// session is complete within about four minutes.
+	pushSessionMaxAge = 5 * time.Minute
+
 	pushCooldown     = 30 * time.Second
 	maxPushCooldowns = 4096
 )
@@ -132,50 +139,59 @@ type pushBufferSession struct {
 	ancestor   int
 	blocks     []core.Block
 	totalBytes int
-	lastSeen   time.Time
+	lastSeen   time.Time // last chunk
+	startedAt  time.Time // first chunk, kept when the session is extended
 }
 
-// stagePushSession stores sess as remoteIP's only staged session. It evicts the least recently
-// seen sessions of other senders until both maxPushSessions and maxPushSessionsTotalBytes hold.
-func (p *PeerServer) stagePushSession(remoteIP string, sess *pushBufferSession) {
+// stagePushSession stores sess as the only staged session of the sender identified by key.
+//
+// When maxPushSessionsTotalBytes is exceeded, the largest session gives way, and sess is refused if
+// that is sess itself. A few senders with large branches therefore cannot crowd out the others,
+// however often they refresh their sessions. When maxPushSessions is reached, the least recently
+// seen session gives way.
+func (p *PeerServer) stagePushSession(key string, sess *pushBufferSession) {
 	p.pushSessionsMu.Lock()
 	defer p.pushSessionsMu.Unlock()
 	if p.pushSessions == nil {
 		p.pushSessions = make(map[string]*pushBufferSession)
 	}
 	p.cleanupExpiredPushSessionsLocked()
-	delete(p.pushSessions, remoteIP)
+	delete(p.pushSessions, key)
 	if sess.totalBytes > maxPushSessionsTotalBytes {
 		return
 	}
 
 	stagedBytes := 0
-	for _, s := range p.pushSessions {
+	largestKey, oldestKey := "", ""
+	for k, s := range p.pushSessions {
 		stagedBytes += s.totalBytes
-	}
-	for len(p.pushSessions) > 0 && (len(p.pushSessions) >= maxPushSessions || stagedBytes+sess.totalBytes > maxPushSessionsTotalBytes) {
-		var oldestKey string
-		var oldestTime time.Time
-		for key, s := range p.pushSessions {
-			if oldestKey == "" || s.lastSeen.Before(oldestTime) {
-				oldestKey = key
-				oldestTime = s.lastSeen
-			}
+		if largest := p.pushSessions[largestKey]; largest == nil || s.totalBytes > largest.totalBytes ||
+			(s.totalBytes == largest.totalBytes && s.lastSeen.Before(largest.lastSeen)) {
+			largestKey = k
 		}
-		stagedBytes -= p.pushSessions[oldestKey].totalBytes
+		if oldest := p.pushSessions[oldestKey]; oldest == nil || s.lastSeen.Before(oldest.lastSeen) {
+			oldestKey = k
+		}
+	}
+	if stagedBytes+sess.totalBytes > maxPushSessionsTotalBytes {
+		if sess.totalBytes > p.pushSessions[largestKey].totalBytes {
+			return
+		}
+		// The staged sessions fit the budget, so removing one at least as large as sess is enough.
+		delete(p.pushSessions, largestKey)
+	} else if len(p.pushSessions) >= maxPushSessions {
 		delete(p.pushSessions, oldestKey)
 	}
-	p.pushSessions[remoteIP] = sess
+	p.pushSessions[key] = sess
 }
 
+// cleanupExpiredPushSessionsLocked drops sessions that received no chunk for pushSessionIdleTimeout
+// or are older than pushSessionMaxAge. The caller holds p.pushSessionsMu.
 func (p *PeerServer) cleanupExpiredPushSessionsLocked() {
-	if p.pushSessions == nil {
-		return
-	}
 	now := time.Now()
-	for addr, sess := range p.pushSessions {
-		if now.Sub(sess.lastSeen) > 30*time.Second {
-			delete(p.pushSessions, addr)
+	for key, sess := range p.pushSessions {
+		if now.Sub(sess.lastSeen) > pushSessionIdleTimeout || now.Sub(sess.startedAt) > pushSessionMaxAge {
+			delete(p.pushSessions, key)
 		}
 	}
 }
@@ -184,7 +200,7 @@ func (p *PeerServer) cleanupExpiredPushSessionsLocked() {
 // a run that branches off the active chain is adopted only through ResolveFork, which enforces the
 // strictly-greater chainwork rule, reorg depth limit and full block validation. Multi-chunk reorgs
 // are staged in a peer buffer until cumulative chainwork is sufficient to reorganize [HIGH-07].
-// Staging is bounded to one session per remote IP, a global byte budget, and fork points within
+// Staging is bounded to one session per sender, a global byte budget, and fork points within
 // MaxReorganizationDepth of the local tip.
 func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAddr string) {
 	if p.Blockchain == nil || len(blocks) == 0 {
@@ -192,6 +208,16 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 	}
 	if len(blocks) > SyncChunkSize {
 		p.AddBanScore(remoteIP, 20)
+		return
+	}
+	// The fork point is below the last block, so a run that ends below the reorganization window
+	// cannot be adopted. Refuse it before hashing its headers; see the same check on the fork point
+	// below for why this is no misbehaviour.
+	p.Blockchain.Lock.RLock()
+	localTip := len(p.Blockchain.Chain) - 1
+	p.Blockchain.Lock.RUnlock()
+	if last := blocks[len(blocks)-1].Index; belowReorgWindow(last, localTip) {
+		debugLogf("[P2P] PUSH_BLOCKS from %s refused: last block #%d is below the reorganization window of tip #%d", remoteAddr, last, localTip)
 		return
 	}
 	incomingBytes := 0
@@ -221,21 +247,23 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 	var candidateBranch []core.Block
 	var effectiveAncestor int
 	var candidateBytes int
+	startedAt := time.Now()
 
-	// Sessions are keyed by remote IP, not ip:port, so reconnecting from new source ports cannot
-	// open more than one staged session per sender.
+	// Sessions are keyed by the sender's IPv4 address or IPv6 /64, not by ip:port, so reconnecting
+	// from new ports or addresses cannot open more than one staged session per sender.
+	sessionKey := clientSourceKey(remoteIP)
 	p.pushSessionsMu.Lock()
 	if p.pushSessions == nil {
 		p.pushSessions = make(map[string]*pushBufferSession)
 	}
 	p.cleanupExpiredPushSessionsLocked()
-	if session, hasSession := p.pushSessions[remoteIP]; hasSession && len(session.blocks) > 0 {
+	if session, hasSession := p.pushSessions[sessionKey]; hasSession && len(session.blocks) > 0 {
 		lastSessionBlock := session.blocks[len(session.blocks)-1]
 		if blocks[0].Index == lastSessionBlock.Index+1 && blocks[0].PrevHash == lastSessionBlock.Hash {
 			// Contiguous continuation of an active session. The staged copy is left untouched
 			// here and replaced as a whole when the extended branch is staged again.
 			if len(session.blocks)+len(blocks) > MaxPushBlocks || session.totalBytes+incomingBytes > MaxPushSessionBytes {
-				delete(p.pushSessions, remoteIP)
+				delete(p.pushSessions, sessionKey)
 				p.pushSessionsMu.Unlock()
 				p.AddBanScore(remoteIP, 20)
 				return
@@ -244,6 +272,7 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 			candidateBranch = append(candidateBranch, session.blocks...)
 			candidateBranch = append(candidateBranch, blocks...)
 			effectiveAncestor = session.ancestor
+			startedAt = session.startedAt
 			candidateBytes = session.totalBytes + incomingBytes
 		}
 	}
@@ -251,9 +280,7 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 
 	dropSession := func() {
 		p.pushSessionsMu.Lock()
-		if p.pushSessions != nil {
-			delete(p.pushSessions, remoteIP)
-		}
+		delete(p.pushSessions, sessionKey)
 		p.pushSessionsMu.Unlock()
 	}
 
@@ -334,11 +361,12 @@ func (p *PeerServer) handlePushedBlocks(blocks []core.Block, remoteIP, remoteAdd
 	// 2. Candidate branch is a reorganization
 	if core.CalculateChainwork(candidateBranch).Cmp(localSuffixWork) <= 0 {
 		// Heavier chain not yet reached; stage in session buffer awaiting subsequent chunks [HIGH-07]
-		p.stagePushSession(remoteIP, &pushBufferSession{
+		p.stagePushSession(sessionKey, &pushBufferSession{
 			ancestor:   effectiveAncestor,
 			blocks:     append([]core.Block(nil), candidateBranch...),
 			totalBytes: candidateBytes,
 			lastSeen:   time.Now(),
+			startedAt:  startedAt,
 		})
 		debugLogf("[P2P] PUSH_BLOCKS from %s staged (%d blocks, height #%d..#%d), awaiting remaining chunks",
 			remoteAddr, len(candidateBranch), candidateBranch[0].Index, candidateBranch[len(candidateBranch)-1].Index)

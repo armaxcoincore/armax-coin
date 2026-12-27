@@ -66,7 +66,7 @@ func rpcContractCases() []rpcContractCase {
 		}
 	}
 	txLimit := 2*core.MaxTxSize + 16*1024
-	blockLimit := core.MaxBlockSize + 64*1024
+	blockLimit := MaxIncomingPacketSize
 	cases = append(cases,
 		rpcContractCase{method: "POST", path: "/mine", auth: "key", body: []byte(`{}`), bodyLabel: "empty-json"},
 		rpcContractCase{method: "POST", path: "/mine", auth: "basic", body: []byte(`{}`), bodyLabel: "empty-json"},

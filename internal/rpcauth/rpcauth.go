@@ -17,30 +17,39 @@ import (
 	"strings"
 )
 
-func cookiePathForNetwork(netName string) string {
+func cookiePathForNetwork(dataDir, netName string) string {
 	subDir := netName
 	if subDir == "" {
 		subDir = "mainnet"
 	}
 	targetDir := subDir
-	if envDir := os.Getenv("ARMX_DATA_DIR"); envDir != "" {
-		targetDir = envDir
-		base := filepath.Base(envDir)
+	if dataDir != "" {
+		targetDir = dataDir
+		base := filepath.Base(dataDir)
 		sameNetworkDir := base == subDir
 		if runtime.GOOS == "windows" {
 			sameNetworkDir = strings.EqualFold(base, subDir)
 		}
 		if !sameNetworkDir {
-			targetDir = filepath.Join(envDir, subDir)
+			targetDir = filepath.Join(dataDir, subDir)
 		}
 	}
 	return filepath.Join(targetDir, "armax.cookie")
 }
 
+// CookiePathIn returns the armax.cookie path of a node whose data directory is dataDir, following
+// the layout of CookiePath but without creating directories. An empty dataDir means ARMX_DATA_DIR.
+func CookiePathIn(dataDir, netName string) string {
+	if dataDir == "" {
+		return CookiePathReadOnly(netName)
+	}
+	return cookiePathForNetwork(dataDir, netName)
+}
+
 // CookiePathReadOnly returns the network-scoped armax.cookie path without creating missing
 // directories, so read-only clients do not leave empty directories on disk.
 func CookiePathReadOnly(netName string) string {
-	return cookiePathForNetwork(netName)
+	return cookiePathForNetwork(os.Getenv("ARMX_DATA_DIR"), netName)
 }
 
 // CookiePath returns the network-scoped armax.cookie path shared by the daemon and local clients:

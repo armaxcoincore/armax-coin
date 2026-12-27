@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,7 +56,8 @@ func (c *ServerConfig) miningJobs() *miningJobState {
 	return defaultMiningJobs
 }
 
-// IPRateLimiter provides per-IP request throttling
+// IPRateLimiter provides per-client request throttling. A client is an IPv4 address or an IPv6 /64
+// (see clientSourceKey).
 type IPRateLimiter struct {
 	mu          sync.Mutex
 	requests    map[string][]time.Time
@@ -134,9 +137,13 @@ func (l *IPRateLimiter) Close() {
 	}
 }
 
+// maxRateLimiterIPs bounds the tracked clients. While that many are active, further remote clients
+// are refused, but loopback clients are always admitted, so remote traffic cannot cut the local
+// wallet and miner off.
 const maxRateLimiterIPs = 10000
 
 func (l *IPRateLimiter) allow(ip string, maxPerMin int) bool {
+	ip = clientSourceKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -148,7 +155,7 @@ func (l *IPRateLimiter) allow(ip string, maxPerMin int) bool {
 	}
 
 	times, exists := l.requests[ip]
-	if !exists && len(l.requests) >= maxRateLimiterIPs {
+	if !exists && len(l.requests) >= maxRateLimiterIPs && !isLoopbackClient(ip) {
 		l.pruneExpiredLocked(now, cutoff)
 		if len(l.requests) >= maxRateLimiterIPs {
 			return false
@@ -194,6 +201,7 @@ func (l *IPRateLimiter) pruneExpiredLocked(now, cutoff time.Time) {
 }
 
 func (l *IPRateLimiter) allowMine(ip string, minInterval time.Duration) bool {
+	ip = clientSourceKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -203,7 +211,7 @@ func (l *IPRateLimiter) allowMine(ip string, minInterval time.Duration) bool {
 		l.lastCleanup = now
 	}
 	last, exists := l.lastMine[ip]
-	if !exists && len(l.lastMine) >= maxRateLimiterIPs {
+	if !exists && len(l.lastMine) >= maxRateLimiterIPs && !isLoopbackClient(ip) {
 		l.pruneExpiredLocked(now, now.Add(-1*time.Minute))
 		if len(l.lastMine) >= maxRateLimiterIPs {
 			return false
@@ -346,6 +354,23 @@ func isAllowedHost(rawHost string, configuredHost string) bool {
 	return false
 }
 
+// isAllowedWildcardHost extends isAllowedHost for a listener that is bound to every interface and
+// therefore has no single address of its own. An IP literal cannot be rebound by DNS, so any is
+// accepted. A name is accepted over TLS, because a browser that was led to this node under a foreign
+// name stops at the certificate.
+func isAllowedWildcardHost(r *http.Request, configuredHost string) bool {
+	if configuredHost == "" {
+		return false
+	}
+	// ":port" without a host also means every interface.
+	if bindHost := extractHost(configuredHost); bindHost != "" {
+		if ip := parseIPWithoutZone(bindHost); ip == nil || !ip.IsUnspecified() {
+			return false
+		}
+	}
+	return r.TLS != nil || parseIPWithoutZone(extractHost(r.Host)) != nil
+}
+
 // isMutatingEndpoint checks whether an endpoint or HTTP method modifies node state
 func isMutatingEndpoint(path string, method string) bool {
 	if method == http.MethodPost || method == http.MethodPut || method == http.MethodDelete || method == http.MethodPatch {
@@ -397,12 +422,19 @@ const maxPeersPerRegistration = 8
 // headers, so the net/http default of 1 MiB only widens the memory cost of slow or idle clients.
 const rpcMaxHeaderBytes = 16 << 10
 
+// maxHistoryPageTxs ends a page of /history once this many transactions were examined, so that
+// batch_blocks full blocks do not turn one request into millions of address comparisons. The client
+// continues at next_cursor_height, as after any other page.
+const maxHistoryPageTxs = 100_000
+
 // newRPCHTTPServer returns the http.Server settings shared by the daemon and embedded RPC listeners.
 // Connections without a request are closed when the server shuts down (see pendingConnTracker).
+// TLSConfig applies only when the listener is started with a certificate.
 func newRPCHTTPServer(addr string, handler http.Handler) *http.Server {
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -537,17 +569,13 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 				bc.Lock.RUnlock()
 			}
 
-			if matches == nil {
-				matches = []core.Block{}
-			}
-
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"total_blocks": totalBlocks,
-				"page":         1,
-				"limit":        len(matches),
-				"total_pages":  1,
-				"blocks":       matches,
-			})
+			_ = writeChainPage(w, chainPage{
+				totalBlocks: totalBlocks,
+				page:        1,
+				limit:       len(matches),
+				totalPages:  1,
+				blocks:      matches,
+			}, maxChainResponseBytes)
 			return
 		}
 
@@ -594,17 +622,13 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			}
 			bc.Lock.RUnlock()
 
-			if paginated == nil {
-				paginated = []core.Block{}
-			}
-
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"total_blocks": totalBlocks,
-				"page":         page,
-				"limit":        limit,
-				"total_pages":  totalPages,
-				"blocks":       paginated,
-			})
+			_ = writeChainPage(w, chainPage{
+				totalBlocks: totalBlocks,
+				page:        page,
+				limit:       limit,
+				totalPages:  totalPages,
+				blocks:      paginated,
+			}, maxChainResponseBytes)
 			return
 		}
 
@@ -620,7 +644,9 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		copy(chainCopy, bc.Chain[start:])
 		bc.Lock.RUnlock()
 
-		_ = json.NewEncoder(w).Encode(chainCopy)
+		if _, err := writeBlockArray(w, newestBlocksWithin(chainCopy, maxChainResponseBytes), maxChainResponseBytes); err == nil {
+			_, _ = io.WriteString(w, "\n")
+		}
 	})
 
 	// Endpoint: Check account balance and nonces
@@ -658,19 +684,32 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		})
 	})
 
-	// Endpoint: Retrieve transaction history for a specific wallet address [N-21]
+	// Endpoint: Retrieve transaction history for a specific wallet address [N-21]. The search runs on
+	// shallow copies of the blocks and the mempool, so comparing the addresses of thousands of blocks
+	// does not keep the chain locked. Transactions are used by pointer: the chain still shares them, and
+	// copying one would read its size cache while another goroutine may be filling it.
+	type TxRecord struct {
+		BlockIndex int               `json:"block_index"`
+		Timestamp  int64             `json:"timestamp"`
+		Status     string            `json:"status"` // "confirmed" or "pending"
+		Tx         *core.Transaction `json:"tx"`
+	}
+	pendingRecords := func(mempool []core.Transaction, address string) []TxRecord {
+		var records []TxRecord
+		nowUnix := time.Now().Unix()
+		for i := range mempool {
+			tx := &mempool[i]
+			if core.MatchAddress(tx.Sender, address) || core.MatchAddress(tx.Recipient, address) {
+				records = append(records, TxRecord{BlockIndex: -1, Timestamp: nowUnix, Status: "pending", Tx: tx})
+			}
+		}
+		return records
+	}
 	addRoute(rpcRoute{path: "/history"}, func(w http.ResponseWriter, r *http.Request) {
 		address := strings.TrimSpace(r.URL.Query().Get("address"))
 		if address == "" {
 			http.Error(w, `{"error":"Parameter 'address' is required"}`, http.StatusBadRequest)
 			return
-		}
-
-		type TxRecord struct {
-			BlockIndex int              `json:"block_index"`
-			Timestamp  int64            `json:"timestamp"`
-			Status     string           `json:"status"` // "confirmed" or "pending"
-			Tx         core.Transaction `json:"tx"`
 		}
 
 		pagedMode := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "paged")
@@ -725,24 +764,29 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 				chainHeight = chainLen - 1
 				tipHash = bc.Chain[chainHeight].Hash
 			}
+			scanStart := chainHeight
+			if hasCursor && cursorVal < scanStart {
+				scanStart = cursorVal
+			}
+			scanEnd := scanStart - batchBlocks + 1
+			if scanEnd < minHeight {
+				scanEnd = minHeight
+			}
+			nothingToScan := chainLen == 0 || (hasCursor && cursorVal < 0) || (hasCursor && cursorVal < minHeight) || (!hasCursor && chainHeight < minHeight)
+			var blocks []core.Block // blocks scanEnd..scanStart
+			if !nothingToScan && scanEnd <= scanStart {
+				blocks = slices.Clone(bc.Chain[scanEnd : scanStart+1])
+			}
+			// Pending mempool transactions are emitted only on page 1 (when scanning from the tip),
+			// even when min_height is above the tip and there is no block to scan.
+			var mempool []core.Transaction
+			if !hasCursor || cursorVal >= chainHeight {
+				mempool = slices.Clone(bc.Mempool)
+			}
+			bc.Lock.RUnlock()
 
-			records := []TxRecord{}
-			if chainLen == 0 || (hasCursor && cursorVal < 0) || (hasCursor && cursorVal < minHeight) || (!hasCursor && chainHeight < minHeight) {
-				// Even when synced up to tipHeight (min_height > chainHeight), emit matching pending mempool txs on page 1.
-				if !hasCursor || cursorVal >= chainHeight {
-					nowUnix := time.Now().Unix()
-					for _, tx := range bc.Mempool {
-						if core.MatchAddress(tx.Sender, address) || core.MatchAddress(tx.Recipient, address) {
-							records = append(records, TxRecord{
-								BlockIndex: -1,
-								Timestamp:  nowUnix,
-								Status:     "pending",
-								Tx:         tx,
-							})
-						}
-					}
-				}
-				bc.Lock.RUnlock()
+			records := append([]TxRecord{}, pendingRecords(mempool, address)...)
+			if nothingToScan {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{
 					"records":            records,
@@ -756,37 +800,17 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 				return
 			}
 
-			scanStart := chainHeight
-			if hasCursor && cursorVal < scanStart {
-				scanStart = cursorVal
-			}
-
-			// Emit pending mempool transactions only on page 1 (when scanning from the tip).
-			if !hasCursor || cursorVal >= chainHeight {
-				nowUnix := time.Now().Unix()
-				for _, tx := range bc.Mempool {
-					if core.MatchAddress(tx.Sender, address) || core.MatchAddress(tx.Recipient, address) {
-						records = append(records, TxRecord{
-							BlockIndex: -1,
-							Timestamp:  nowUnix,
-							Status:     "pending",
-							Tx:         tx,
-						})
-					}
-				}
-			}
-
-			scanEnd := scanStart - batchBlocks + 1
-			if scanEnd < minHeight {
-				scanEnd = minHeight
-			}
-
 			lastScanned := scanStart
+			scannedTxs := 0
 			for i := scanStart; i >= scanEnd; i-- {
-				b := bc.Chain[i]
+				if r.Context().Err() != nil {
+					return // the client is gone
+				}
+				b := &blocks[i-scanEnd]
 				// Complete every matching transaction inside block i before checking limit
 				// so pagination strictly aligns on block boundaries and never skips intra-block txs.
-				for _, tx := range b.Transactions {
+				for j := range b.Transactions {
+					tx := &b.Transactions[j]
 					if core.MatchAddress(tx.Sender, address) || core.MatchAddress(tx.Recipient, address) {
 						records = append(records, TxRecord{
 							BlockIndex: b.Index,
@@ -797,11 +821,11 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 					}
 				}
 				lastScanned = i
-				if len(records) >= limit {
+				scannedTxs += len(b.Transactions)
+				if len(records) >= limit || scannedTxs >= maxHistoryPageTxs {
 					break
 				}
 			}
-			bc.Lock.RUnlock()
 
 			nextCursor := lastScanned - 1
 			hasMore := nextCursor >= minHeight
@@ -822,21 +846,6 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			return
 		}
 
-		var history []TxRecord
-
-		bc.Lock.RLock()
-		// 1. Check pending mempool transactions first
-		for _, tx := range bc.Mempool {
-			if core.MatchAddress(tx.Sender, address) || core.MatchAddress(tx.Recipient, address) {
-				history = append(history, TxRecord{
-					BlockIndex: -1,
-					Timestamp:  time.Now().Unix(),
-					Status:     "pending",
-					Tx:         tx,
-				})
-			}
-		}
-
 		limit := 100 // default limit [T9]
 		if lStr := strings.TrimSpace(r.URL.Query().Get("limit")); lStr != "" {
 			if lVal, err := strconv.Atoi(lStr); err == nil && lVal > 0 {
@@ -847,41 +856,42 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			limit = 1000 // max cap [T9]
 		}
 
-		// 2. Search through blockchain in reverse chronological order (bounded to at most 2000 blocks) [T9]
-		chainLen := len(bc.Chain)
-		if chainLen > 0 {
-			maxBlocksToScan := 2000
-			scanStart := chainLen - 1
-			scanEnd := scanStart - maxBlocksToScan
-			if scanEnd < 0 {
-				scanEnd = 0
-			}
-			for i := scanStart; i >= scanEnd; i-- {
-				b := bc.Chain[i]
-				for _, tx := range b.Transactions {
-					if core.MatchAddress(tx.Sender, address) || core.MatchAddress(tx.Recipient, address) {
-						history = append(history, TxRecord{
-							BlockIndex: b.Index,
-							Timestamp:  b.Timestamp,
-							Status:     "confirmed",
-							Tx:         tx,
-						})
-						if len(history) >= limit {
-							break
-						}
-					}
-				}
-				if len(history) >= limit {
-					break
-				}
-			}
-		}
+		// Bounded to at most 2000 blocks below the tip [T9]
+		const maxBlocksToScan = 2000
+		bc.Lock.RLock()
+		mempool := slices.Clone(bc.Mempool)
+		blocks := slices.Clone(bc.Chain[max(0, len(bc.Chain)-1-maxBlocksToScan):])
 		bc.Lock.RUnlock()
 
-		w.Header().Set("Content-Type", "application/json")
-		if history == nil {
-			history = []TxRecord{}
+		// 1. Check pending mempool transactions first
+		history := append([]TxRecord{}, pendingRecords(mempool, address)...)
+
+		// 2. Search through the blocks in reverse chronological order
+		for i := len(blocks) - 1; i >= 0; i-- {
+			if r.Context().Err() != nil {
+				return // the client is gone
+			}
+			b := &blocks[i]
+			for j := range b.Transactions {
+				tx := &b.Transactions[j]
+				if core.MatchAddress(tx.Sender, address) || core.MatchAddress(tx.Recipient, address) {
+					history = append(history, TxRecord{
+						BlockIndex: b.Index,
+						Timestamp:  b.Timestamp,
+						Status:     "confirmed",
+						Tx:         tx,
+					})
+					if len(history) >= limit {
+						break
+					}
+				}
+			}
+			if len(history) >= limit {
+				break
+			}
 		}
+
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(history)
 	})
 
@@ -1421,14 +1431,15 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		})
 	})
 
-	// Endpoint: Submit solved block from external miner or pool (/submitblock)
-	// The block body limit is core.MaxBlockSize plus a 64 KB JSON margin.
+	// Endpoint: Submit solved block from external miner or pool (/submitblock). The size of a block is
+	// limited in its binary encoding and its hex JSON is about twice as large, so the body limit is
+	// that of a block received over P2P.
 	submitBlockRoute := rpcRoute{
 		methods:   []string{http.MethodPost},
 		methodMsg: "HTTP method must be POST",
 		auth:      rpcAuthMiner,
 		unauthMsg: "401 Unauthorized: Valid RPC credentials or X-Mine-Key required to submit block",
-		bodyLimit: int64(core.MaxBlockSize + 64*1024),
+		bodyLimit: MaxIncomingPacketSize,
 	}
 	submitBlockHandler := func(w http.ResponseWriter, r *http.Request) {
 		var submittedBlock core.Block
@@ -1740,7 +1751,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			if cfg != nil && cfg.RPCBind != "" {
 				configuredHost = cfg.RPCBind
 			}
-			if !isAllowedHost(r.Host, configuredHost) {
+			if !isAllowedHost(r.Host, configuredHost) && !isAllowedWildcardHost(r, configuredHost) {
 				writeJSONError(w, "Forbidden: Host header not permitted", http.StatusForbidden)
 				return
 			}
@@ -1787,7 +1798,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 
 		// Max 120 HTTP requests per minute per IP for RPC endpoints (loopback allowed higher throughput for local explorer/indexer)
 		maxPerMin := 120
-		if clientIP == "127.0.0.1" || clientIP == "::1" || strings.EqualFold(clientIP, "localhost") {
+		if isLoopbackClient(clientIP) {
 			maxPerMin = 2400
 		}
 		if !limiter.allow(clientIP, maxPerMin) {
@@ -1814,6 +1825,25 @@ func getNetworkProfileByID(netID string) core.NetworkProfile {
 	default:
 		return core.TestnetProfile
 	}
+}
+
+// permittedSeeds returns the seeds a node of network netID may contact: only loopback ones for local
+// mainnet, all of them otherwise.
+func permittedSeeds(netID string, seeds []string) []string {
+	if netID != "ARMX-MAINNET-1" || !core.IsLocalMainnet() {
+		return seeds
+	}
+	var local []string
+	for _, seed := range seeds {
+		host, _, err := net.SplitHostPort(seed)
+		if err != nil {
+			continue
+		}
+		if ip := net.ParseIP(host); (ip != nil && ip.IsLoopback()) || strings.EqualFold(host, "localhost") {
+			local = append(local, seed)
+		}
+	}
+	return local
 }
 
 // InitServerFromConfig initializes PeerServer and ServerConfig while strictly applying all N-18 configuration settings
@@ -1898,21 +1928,8 @@ func InitServerFromConfig(bc *core.Blockchain, cfg *Config) (*PeerServer, *Serve
 		if cfg.AllowNonLoopbackRPC {
 			return nil, nil, fmt.Errorf("local mainnet mode strictly prohibits allow_non_loopback_rpc")
 		}
-
-		var localSeeds []string
-		for _, s := range cfg.SeedPeers {
-			sHost, _, err := net.SplitHostPort(s)
-			if err == nil {
-				sHost = strings.TrimPrefix(sHost, "[")
-				sHost = strings.TrimSuffix(sHost, "]")
-				sIP := net.ParseIP(sHost)
-				if (sIP != nil && sIP.IsLoopback()) || strings.EqualFold(sHost, "localhost") || sHost == "127.0.0.1" || sHost == "::1" {
-					localSeeds = append(localSeeds, s)
-				}
-			}
-		}
-		cfg.SeedPeers = localSeeds
 	}
+	cfg.SeedPeers = permittedSeeds(targetNetID, cfg.SeedPeers)
 
 	// 4. Strict TLS 1.3 Transport Setting [N-08, N-18]
 	// cfg.RequireTLS is applied per instance via peerServer.RequireTLS below; IsStrictTLS()
@@ -2346,11 +2363,12 @@ func StartEmbeddedServer(bc *core.Blockchain, cfg *Config) (*EmbeddedNodeHandle,
 	if err != nil {
 		return nil, fmt.Errorf("%w: FATAL CONFIGURATION ERROR: %v", errFatalStartup, err)
 	}
+	origSeeds = permittedSeeds(serverCfg.NetworkID, origSeeds)
 
 	limiter := newIPRateLimiter()
-	// Embedded instances keep their own credentials, lockouts and /mine job, so several of them in
-	// one process (or alongside GlobalAuth users) do not invalidate or cancel each other.
-	rpcAuth, err := newInstanceRPCAuth(cfgCopy.RPCUser, cfgCopy.RPCPassword)
+	// Embedded instances keep their own credentials, cookie file, lockouts and /mine job, so several
+	// of them in one process (or alongside GlobalAuth users) do not invalidate or cancel each other.
+	rpcAuth, err := newInstanceRPCAuth(cfgCopy.RPCUser, cfgCopy.RPCPassword, cfgCopy.DataDir)
 	if err != nil {
 		if (cfgCopy.RPCUser == "" || cfgCopy.RPCPassword == "") && !AllowInsecureLocalhost.Load() {
 			peerServer.Stop()

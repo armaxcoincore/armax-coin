@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,16 +30,17 @@ type RPCAuthManager struct {
 	Password string
 	Cookie   string
 	lock     sync.RWMutex
-	// lockout is this manager's per-IP failure tracker; nil means globalAuthLockout.
+	// lockout is this manager's per-client failure tracker; nil means globalAuthLockout.
 	lockout *authLockoutTracker
 }
 
-// newInstanceRPCAuth returns a manager with its own lockout tracker and a freshly persisted
-// cookie. The manager is returned even on error, with cookie auth inactive, so callers can keep
-// serving with armax.conf credentials as InitRPCAuth allows.
-func newInstanceRPCAuth(confUser, confPass string) (*RPCAuthManager, error) {
+// newInstanceRPCAuth returns a manager with its own lockout tracker and a cookie freshly persisted
+// under dataDir (empty: the directory GetRPCAuthCookiePath uses). The manager is returned even on
+// error, with cookie auth inactive, so callers can keep serving with armax.conf credentials as
+// InitRPCAuth allows.
+func newInstanceRPCAuth(confUser, confPass, dataDir string) (*RPCAuthManager, error) {
 	m := &RPCAuthManager{lockout: newAuthLockoutTracker()}
-	return m, m.initCredentials(confUser, confPass)
+	return m, m.initCredentials(confUser, confPass, rpcauth.CookiePathIn(dataDir, core.GetActiveNetwork().Name))
 }
 
 func (m *RPCAuthManager) lockoutTracker() *authLockoutTracker {
@@ -58,6 +60,8 @@ type authFailureRecord struct {
 	lastFail time.Time
 }
 
+// authLockoutTracker counts failed logins and locks clients out. Its methods take the host part of
+// the remote address and store it under clientSourceKey.
 type authLockoutTracker struct {
 	sync.Mutex
 	fails    map[string]authFailureRecord
@@ -74,6 +78,7 @@ func newAuthLockoutTracker() *authLockoutTracker {
 }
 
 func (alt *authLockoutTracker) isLocked(ip string) bool {
+	ip = clientSourceKey(ip)
 	alt.Lock()
 	defer alt.Unlock()
 	if exp, ok := alt.lockouts[ip]; ok {
@@ -87,6 +92,7 @@ func (alt *authLockoutTracker) isLocked(ip string) bool {
 }
 
 func (alt *authLockoutTracker) recordFailure(ip string) {
+	ip = clientSourceKey(ip)
 	alt.Lock()
 	defer alt.Unlock()
 	now := time.Now()
@@ -108,7 +114,8 @@ func (alt *authLockoutTracker) recordFailure(ip string) {
 	//    (IPs with 1-4 failures) first, strictly protecting active, unexpired lockouts
 	//    from being evicted by high-volume IP flood attacks.
 	// 3. Pass 3: Emergency fallback: If all entries in tracker are locked, evict excess
-	//    down to 4,000 entries to prevent node memory exhaustion / OOM.
+	//    down to 4,000 entries to prevent node memory exhaustion / OOM, starting with the
+	//    lockouts that end first, so brief lockouts cannot displace a persistent guesser's.
 	if len(alt.fails) >= 5000 {
 		cutoff := now.Add(-5 * time.Minute)
 		for k, rec := range alt.fails {
@@ -140,17 +147,18 @@ func (alt *authLockoutTracker) recordFailure(ip string) {
 
 		// Pass 3: Emergency fallback under flood of uniquely locked IPs
 		if len(alt.fails) >= 5000 {
-			toEvict := len(alt.fails) - 4000
+			locked := make([]string, 0, len(alt.fails))
 			for k := range alt.fails {
-				if k == ip {
-					continue
+				if k != ip {
+					locked = append(locked, k)
 				}
-				if toEvict <= 0 {
-					break
-				}
+			}
+			slices.SortFunc(locked, func(a, b string) int {
+				return alt.lockouts[a].Compare(alt.lockouts[b])
+			})
+			for _, k := range locked[:len(alt.fails)-4000] {
 				delete(alt.fails, k)
 				delete(alt.lockouts, k)
-				toEvict--
 			}
 		}
 	}
@@ -168,6 +176,7 @@ func (alt *authLockoutTracker) recordFailure(ip string) {
 }
 
 func (alt *authLockoutTracker) recordSuccess(ip string) {
+	ip = clientSourceKey(ip)
 	alt.Lock()
 	defer alt.Unlock()
 	delete(alt.fails, ip)
@@ -214,11 +223,12 @@ func constantTimeCompare(a, b string) bool {
 // Propagates all errors from rand.Read, directory creation, file write, sync, and atomic rename.
 // Cookie auth is NOT marked active unless the cookie file has been successfully persisted with 0600 permissions [Phase 7].
 func InitRPCAuth(confUser, confPass string) error {
-	return GlobalAuth.initCredentials(confUser, confPass)
+	// The cookie goes to the path local clients look in, not to a data_dir of the config file.
+	return GlobalAuth.initCredentials(confUser, confPass, GetRPCAuthCookiePath())
 }
 
-// initCredentials sets m's credentials and persists a new cookie (see InitRPCAuth).
-func (m *RPCAuthManager) initCredentials(confUser, confPass string) error {
+// initCredentials sets m's credentials and persists a new cookie to cookieFile (see InitRPCAuth).
+func (m *RPCAuthManager) initCredentials(confUser, confPass, cookieFile string) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 
@@ -233,8 +243,6 @@ func (m *RPCAuthManager) initCredentials(confUser, confPass string) error {
 	}
 	cookieToken := hex.EncodeToString(tokenBytes)
 
-	// Persist cookie to the same network-scoped path exposed to local clients.
-	cookieFile := GetRPCAuthCookiePath()
 	targetDir := filepath.Dir(cookieFile)
 
 	if err := os.MkdirAll(targetDir, 0700); err != nil {
@@ -286,9 +294,13 @@ func isTrustedLocalRequest(r *http.Request) bool {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	isDirectLocal := host == "127.0.0.1" || host == "::1" || host == "localhost"
 	isProxied := r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != ""
-	return isDirectLocal && !isProxied
+	return isLoopbackClient(host) && !isProxied
+}
+
+// isLoopbackClient reports whether host, the host part of a remote address, is this machine.
+func isLoopbackClient(host string) bool {
+	return host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
 }
 
 // minLockoutBypassMineKeyLen is the shortest configured X-Mine-Key that may authenticate a trusted
@@ -360,8 +372,10 @@ func (m *RPCAuthManager) authenticate(r *http.Request) bool {
 		}
 	}
 
-	// 2. Check against .cookie token with constant-time comparison (only when non-empty)
-	if m.Cookie != "" {
+	// 2. Check against .cookie token with constant-time comparison (only when non-empty). The cookie
+	// proves access to this machine's data directory, so it counts only for clients on this machine:
+	// a leaked cookie file is of no use to other hosts or behind a reverse proxy.
+	if isTrustedLocal && m.Cookie != "" {
 		if constantTimeCompare(user, "__cookie__") && constantTimeCompare(pass, m.Cookie) {
 			if !locked {
 				lockout.recordSuccess(clientIP)

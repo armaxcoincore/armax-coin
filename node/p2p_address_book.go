@@ -409,6 +409,17 @@ func probeSourceKey(ip net.IP) string {
 	return ip.Mask(net.CIDRMask(64, 128)).String()
 }
 
+// clientSourceKey is probeSourceKey for the host part of a remote address. Limits that count per
+// client use it as their key, because one IPv6 client can send from any address of its /64. Loopback
+// addresses and hosts that are no IP address stay as they are.
+func clientSourceKey(host string) string {
+	ip := parseIPWithoutZone(host)
+	if ip == nil || ip.IsLoopback() {
+		return host
+	}
+	return probeSourceKey(ip)
+}
+
 // takeInboundProbeLocked reports whether another self-announced endpoint on ip may be probed now,
 // and counts it. The caller holds reachabilityMu.
 func (p *PeerServer) takeInboundProbeLocked(ip net.IP, now time.Time) bool {

@@ -39,7 +39,7 @@ We take the security of the Armaxcoin network and its users seriously. If you di
 - By default, the Armaxcoin RPC daemon (`armcoind`) binds strictly to loopback interface `127.0.0.1:19332` on mainnet (`127.0.0.1:19333` on testnet).
 - All upcoming auxiliary local services (API Explorer `19340`, Web Explorer `19341`, Wallet API `19342`, Metrics `19343`) are also designed and specified to bind strictly to `127.0.0.1` loopback by default.
 - Mutating and mining endpoints (`/mine`, `/mine/stop`, `/getblocktemplate`, `/block/submit`, `/peers`) require valid authentication or local non-CORS context. `/mine` and `/getblocktemplate` return `HTTP 503 Service Unavailable` until initial P2P synchronization completes, preventing unsynced miners from relaying behind-tip blocks and incurring peer IP bans.
-- If exposed to external networks via `-rpcbind 0.0.0.0`, administrators MUST configure strong HTTP Basic Auth credentials and a TLS certificate/key (`ARMX_RPC_TLS_CERT`, `ARMX_RPC_TLS_KEY`). The daemon rejects a public RPC bind without both controls.
+- If exposed to external networks via `-rpcbind 0.0.0.0`, administrators MUST configure strong HTTP Basic Auth credentials and a TLS certificate/key (`ARMX_RPC_TLS_CERT`, `ARMX_RPC_TLS_KEY`). The daemon rejects a public RPC bind without both controls. RPC over TLS requires TLS 1.3, and the RPC cookie is accepted only from direct loopback connections.
 
 ### 2. P2P Transport Layer
 - Armaxcoin P2P transport operates on port `19334` (mainnet) and `19335` (testnet) with TLS 1.3 and TOFU pinning enabled by default. Plaintext fallback is a legacy-testnet-only opt-out and must never be enabled for a value-bearing network.
