@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -269,8 +268,9 @@ func TestStratumDryRunAndEndToEndMiningSession(t *testing.T) {
 	}
 
 	// 2. Test full mining session until 10 shares are solved and accepted (with duplicate-nonce check)
-	stopChan := make(chan os.Signal, 1)
-	if err := runStratumMiningSession(stopChan, hostPort, poolAddr, "worker1", "x", 2, 60, 10); err != nil {
+	opts := newStratumOptions(poolAddr, "worker1", "x", 2, 60)
+	opts.maxAccepted = 10
+	if err := runStratumMiningSession(t.Context(), hostPort, opts); err != nil {
 		t.Fatalf("runStratumMiningSession failed: %v", err)
 	}
 
