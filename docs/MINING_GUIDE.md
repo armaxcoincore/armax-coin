@@ -108,6 +108,11 @@ When connecting to `armcoind`, `armminer` supports three authentication mechanis
 2. **Pre-Shared Mine Key (`X-Mine-Key`):** If the node daemon was configured with a pre-shared mine key (`mine_key` in `armax.conf` or `ARMX_MINE_KEY` environment variable; `armcoind` does not accept `-minekey` as a CLI flag), pass `-key <secret>` to `armminer` (or set `ARMX_MINER_KEY`). In v1.0.7, `X-Mine-Key` authentication is evaluated first before falling back to HTTP Basic Auth and records authentication success, preventing legitimate miners from being locked out by IP rate limiters.
 3. **HTTP Basic Auth:** If the node was configured with `-rpcuser <user> -rpcpassword <pass>`, pass `-user <user> -pass <pass>` to `armminer`.
 
+#### Checks on the Daemon
+- `armminer` only uses a daemon that reports the selected network in the `X-Network-ID` response header, as every `armcoind` does. A reverse proxy in front of the node must pass this header on. Redirects are not followed: give the final address with `-daemon`.
+- A block template is refused when its treasury fields, PoW algorithm, times, or amounts do not fit the network rules for its height. On Regtest, set `ARMX_TREASURY_SPLIT_END_HEIGHT` to the same value for `armcoind` and `armminer`.
+- `-getmininginfo`, `-getworkinfo`, `-mempool`, and `-dry-run` end with exit code 1 when the daemon cannot be used or answers with an error, so scripts can rely on them.
+
 ---
 
 ## 5. Performance & Multi-Thread CPU Optimization
@@ -124,8 +129,8 @@ When connecting to `armcoind`, `armminer` supports three authentication mechanis
   Sustained CPU mining can increase power use and temperatures. Monitor the device and use appropriate thread count settings and cooling.
 - **Clock Synchronization & Active Unified Block 20,000 Rules (`v1.0.11+` / `v1.0.14`):**
   From testnet block **20,000** (active), Proposal C6 narrows candidate block timestamps to at most **600 seconds (10 minutes)** ahead of the validating node's clock (down from the legacy 7,200s window), and `TxBinaryV1` binary block size accounting (`BlockBinarySizeActivationHeight = 20000`) expands 2 MB block capacity from **185** to **375 user ML-DSA-65 transactions**.
-  - `armminer` aligns candidate block timestamps to the node's reference template time when the local machine clock leads by > 60 seconds (`ClockSkewWarnSeconds`), while `armcoind` (`/getblocktemplate`) clamps candidate timestamps within `maxFutureLimit - minTemplateTimestampSafetyBuffer` (`540s` post-fork).
-  - If a candidate block timestamp approaches the 10-minute future ceiling, `futureLimitWaitWithMinTime` in `miner/miner.go` applies an **adaptive wait margin**: **`inheritedTipSafetyMargin = 5` seconds** when clamping to an inherited forward-drifted parent (`blockTs <= minTs`, preventing honest miner starvation if competing miners mine `dt = 0` tips near `+600s`), vs **`futureLimitSafetyMargin = 30` seconds** when advancing under local clock skew (`blockTs > minTs`).
+  - In solo mode `armminer` stamps every block with the template's `curtime` (or `mintime`, if later), never with the local clock: the daemon computes the target for that exact second, and under Armax-ASERT-AW the next second has a different target. It warns when the local clock differs from the node by more than 60 seconds (`ClockSkewWarnSeconds`). A template is mined until its `maxtime`, measured as elapsed time, and then replaced without a pause. `armcoind` (`/getblocktemplate`) clamps candidate timestamps within `maxFutureLimit - minTemplateTimestampSafetyBuffer` (`540s` post-fork).
+  - If a candidate block timestamp approaches the 10-minute future ceiling, `futureLimitWaitWithMinTime` in `miner/miner.go` pauses mining for at most **5 seconds** at a time (`inheritedTipSafetyMargin`), which prevents honest miner starvation if competing miners mine `dt = 0` tips near `+600s`.
   - **Operator Requirement:** Maintain active NTP clock synchronization (`timedatectl set-ntp true` on Linux, `w32tm /resync` on Windows). Stratum and remote miners stamp with host time and are not compensated by local RPC hooks.
 
 ---

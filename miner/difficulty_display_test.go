@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/armaxcoincore/armax-coin/core"
@@ -22,6 +23,7 @@ func TestTemplateDifficulty_PrefersTargetThenHashesThenBucket(t *testing.T) {
 		{"nil template", nil, "-"},
 		{"target wins over bucket", &BlockTemplate{Target: targetHex, Difficulty: 10}, "275.28 G"},
 		{"hashes when target malformed", &BlockTemplate{Target: "zz", DifficultyHashes: "275275356088", Difficulty: 10}, "275.28 G"},
+		{"overlong hashes are not parsed", &BlockTemplate{Target: "zz", DifficultyHashes: strings.Repeat("9", 1<<20), Difficulty: 10}, "10.0000"},
 		{"bucket as last resort", &BlockTemplate{Target: "", DifficultyHashes: "", Difficulty: 10}, "10.0000"},
 		{"zero target falls through", &BlockTemplate{Target: fmt.Sprintf("%064x", 0), DifficultyHashes: "1500000", Difficulty: 3}, "1.50 M"},
 	}

@@ -75,15 +75,16 @@ type SubmitBlockResponse struct {
 	Message string `json:"message"`
 }
 
-// ClockSkewWarnSeconds is the local-versus-node clock difference above which the miner warns and,
-// if the local clock is ahead, stamps blocks with node-aligned time instead.
+// ClockSkewWarnSeconds is the local-versus-node clock difference above which the miner warns.
+// Blocks always carry the node's time (see newCandidateBlock); the local clock only serves to judge
+// whether that time is too far in the future.
 const ClockSkewWarnSeconds = 60
 
-// clockOffsetFromTemplate returns the number of seconds to add to the local clock so that block
-// timestamps match the node clock reported in the template (curtime). A local clock that is ahead
-// of the node by more than ClockSkewWarnSeconds would produce forward-stamped headers, so it is
-// corrected. A clock that is behind is left alone: the template curtime can be raised by the
-// node's minimum-valid-timestamp rule, and the timestamp is already clamped to mintime.
+// clockOffsetFromTemplate returns the number of seconds to add to the local clock to estimate the
+// node clock reported in the template (curtime). A local clock that is ahead of the node by more
+// than ClockSkewWarnSeconds is corrected. A clock that is behind is left alone: the template
+// curtime can be raised by the node's minimum-valid-timestamp rule, so the difference may come from
+// a forward-stamped chain tip and not from this machine.
 func clockOffsetFromTemplate(localNow, nodeCurTime int64) (offset int64, warning string) {
 	skew := localNow - nodeCurTime
 	switch {
@@ -117,6 +118,9 @@ func readBoundedStratumLine(reader *bufio.Reader, maxBytes int) (string, error) 
 	}
 }
 
+// validateMinedBlockTemplate checks a template against the rules this miner knows for its height and
+// returns the target. A daemon with other rules, by mistake or on purpose, would have the miner work
+// on blocks that the network rejects, or pay a treasury address of the daemon's choice.
 func validateMinedBlockTemplate(tmpl *BlockTemplate) (*big.Int, error) {
 	if tmpl == nil {
 		return nil, errors.New("block template is nil")
@@ -124,16 +128,39 @@ func validateMinedBlockTemplate(tmpl *BlockTemplate) (*big.Int, error) {
 	if tmpl.Height < 0 {
 		return nil, fmt.Errorf("invalid negative block template height %d", tmpl.Height)
 	}
-	if strings.TrimSpace(tmpl.PreviousBlockHash) == "" {
-		return nil, errors.New("block template missing previousblockhash")
+	// The previous hash becomes part of the header, where a hash is 64 lowercase hex characters,
+	// the same form as a target.
+	if !core.IsCanonicalTargetHex(tmpl.PreviousBlockHash) {
+		return nil, fmt.Errorf("previousblockhash is not 64 lowercase hex characters: %.80q", tmpl.PreviousBlockHash)
 	}
-	if tmpl.CoinbaseValue < 0 {
-		return nil, fmt.Errorf("invalid negative coinbase value %d", tmpl.CoinbaseValue)
+	if tmpl.CurTime <= 0 {
+		return nil, fmt.Errorf("invalid block template curtime %d", tmpl.CurTime)
 	}
-	if tmpl.TreasuryActive && (tmpl.TreasuryValue <= 0 || !core.ValidateAddress(tmpl.TreasuryAddress)) {
-		return nil, fmt.Errorf("block template has treasury_active but an invalid treasury address or value")
+	if tmpl.MaxTime > 0 && tmpl.MaxTime < max(tmpl.CurTime, tmpl.MinTime) {
+		return nil, fmt.Errorf("block template maxtime %d is earlier than its curtime %d or mintime %d", tmpl.MaxTime, tmpl.CurTime, tmpl.MinTime)
+	}
+	if tmpl.CoinbaseValue < 0 || tmpl.CoinbaseValue > core.MaxSupply {
+		return nil, fmt.Errorf("coinbase value %d is outside 0..%d", tmpl.CoinbaseValue, core.MaxSupply)
+	}
+	if want := core.IsTreasurySplitActive(tmpl.Height); tmpl.TreasuryActive != want {
+		return nil, fmt.Errorf("treasury_active is %v for block #%d, but the rules of this miner say %v", tmpl.TreasuryActive, tmpl.Height, want)
+	}
+	if tmpl.TreasuryActive {
+		if tmpl.TreasuryAddress != core.GetTreasuryAddress() {
+			return nil, fmt.Errorf("treasury_address %.100q is not the treasury of %s", tmpl.TreasuryAddress, core.NetworkID())
+		}
+		if tmpl.TreasuryValue <= 0 || tmpl.TreasuryValue > core.MaxSupply {
+			return nil, fmt.Errorf("treasury_value %d is outside 1..%d", tmpl.TreasuryValue, core.MaxSupply)
+		}
+	}
+	// Daemons before the pow_algo field leave it empty.
+	if want := core.GetCurrentPoWAlgo(tmpl.Height); tmpl.PoWAlgo != "" && tmpl.PoWAlgo != want {
+		return nil, fmt.Errorf("pow_algo %.40q does not match %q, the algorithm of block #%d", tmpl.PoWAlgo, want, tmpl.Height)
 	}
 	trimmedTarget := strings.TrimSpace(tmpl.Target)
+	if len(trimmedTarget) > 64 {
+		return nil, fmt.Errorf("block template target has %d characters, want at most 64", len(trimmedTarget))
+	}
 	var targetInt *big.Int
 	if trimmedTarget != "" {
 		var ok bool
@@ -206,7 +233,7 @@ func main() {
 	p2pPortPtr := flag.String("p2p", "", "P2P port (deprecated: use -p2pport)")
 	p2pPortNewPtr := flag.String("p2pport", "", "P2P port (overrides default)")
 	dataDirPtr := flag.String("datadir", "", "Custom data directory")
-	delayPtr := flag.Int("delay", 2000, "Delay between mining rounds in milliseconds")
+	delayPtr := flag.Int("delay", 2000, "Pause after a solved block or a failed round in milliseconds")
 	keyPtr := flag.String("key", "", "Mining secret key (X-Mine-Key header for remote node authorization)")
 	userPtr := flag.String("user", "", "RPC Basic Auth Username (or Stratum worker address when -pool is used)")
 	passPtr := flag.String("pass", "", "RPC Basic Auth Password (or Stratum worker password when -pool is used)")
@@ -438,20 +465,15 @@ func main() {
 	if *getMiningInfoPtr {
 		activeDaemon := parsedDaemons[0]
 		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
-		req, _ := http.NewRequest("GET", activeDaemon+"/getmininginfo", nil)
-		if err := rpcauth.SetBasicAuth(req, creds.rpcUser, creds.rpcPass); err != nil {
-			fmt.Printf("[-] %v\n", err)
-			os.Exit(1)
+		var info map[string]interface{}
+		body, err := queryDaemon(context.Background(), client, activeDaemon+"/getmininginfo", daemonAuth{user: creds.rpcUser, pass: creds.rpcPass}, maxStatusResponseBytes)
+		if err == nil {
+			err = json.Unmarshal(body, &info)
 		}
-		resp, err := client.Do(req)
 		if err != nil {
 			fmt.Printf("[-] Failed to query mining info from %s: %v\n", safeDaemon, err)
 			os.Exit(1)
 		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		var info map[string]interface{}
-		_ = json.Unmarshal(body, &info)
 		fmt.Println("==================================================")
 		fmt.Println("ARMAX MINING INFORMATION:")
 		fmt.Println("==================================================")
@@ -469,7 +491,7 @@ func main() {
 	if *getWorkInfoPtr {
 		activeDaemon := parsedDaemons[0]
 		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
-		tmpl, err := fetchBlockTemplate(client, activeDaemon, creds.mineKey, creds.rpcUser, creds.rpcPass)
+		tmpl, err := fetchBlockTemplate(context.Background(), client, activeDaemon, creds.mineKey, creds.rpcUser, creds.rpcPass)
 		if err != nil {
 			fmt.Printf("[-] Failed to query block template from %s: %v\n", safeDaemon, err)
 			os.Exit(1)
@@ -481,7 +503,7 @@ func main() {
 		fmt.Printf("  Previous Block    : %s\n", tmpl.PreviousBlockHash)
 		fmt.Printf("  Difficulty        : %s\n", templateDifficulty(tmpl))
 		fmt.Printf("  Target Hash Bound : %s\n", tmpl.Target)
-		fmt.Printf("  Block Reward      : %.8f %s (%d Armoids)\n", float64(tmpl.CoinbaseValue)/1e8, core.ActiveTicker(), tmpl.CoinbaseValue)
+		fmt.Printf("  Block Reward      : %s (%d Armoids)\n", core.FormatAmountWithTicker(tmpl.CoinbaseValue, core.NetworkID()), tmpl.CoinbaseValue)
 		fmt.Printf("  Mempool Tx Count  : %d transaction(s)\n", len(tmpl.Transactions))
 		fmt.Println("==================================================")
 		return
@@ -503,7 +525,10 @@ func main() {
 			fmt.Println("  Pool Auth Test    : SUCCESS (Subscribed & Authorized)")
 		} else {
 			fmt.Printf("  Active Daemon     : %s\n", rpcauth.SanitizeURL(parsedDaemons[0]))
-			tmpl, err := fetchBlockTemplate(client, parsedDaemons[0], creds.mineKey, creds.rpcUser, creds.rpcPass)
+			tmpl, err := fetchBlockTemplate(context.Background(), client, parsedDaemons[0], creds.mineKey, creds.rpcUser, creds.rpcPass)
+			if err == nil {
+				_, err = validateMinedBlockTemplate(tmpl)
+			}
 			if err != nil {
 				fmt.Printf("[-] Daemon Work Test : FAILED (%v)\n", err)
 				os.Exit(1)
@@ -524,26 +549,14 @@ func main() {
 	if *mempoolPtr || *getMempoolInfoPtr {
 		activeDaemon := parsedDaemons[0]
 		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
-		req, _ := http.NewRequest("GET", activeDaemon+"/mempool", nil)
-		if err := rpcauth.SetBasicAuth(req, creds.rpcUser, creds.rpcPass); err != nil {
-			fmt.Printf("[-] %v\n", err)
-			os.Exit(1)
+		var txs []core.Transaction
+		body, err := queryDaemon(context.Background(), client, activeDaemon+"/mempool", daemonAuth{user: creds.rpcUser, pass: creds.rpcPass}, maxBlockResponseBytes)
+		if err == nil {
+			txs, err = decodeMempool(body)
 		}
-		resp, err := client.Do(req)
 		if err != nil {
 			fmt.Printf("[-] Failed to query mempool from %s: %v\n", safeDaemon, err)
 			os.Exit(1)
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		var txs []core.Transaction
-		if json.Unmarshal(body, &txs) != nil {
-			var mp struct {
-				Transactions []core.Transaction `json:"transactions"`
-			}
-			if json.Unmarshal(body, &mp) == nil {
-				txs = mp.Transactions
-			}
 		}
 		totalBytes := 0
 		for _, tx := range txs {
@@ -603,9 +616,6 @@ func main() {
 	}
 	fmt.Println("[+] Starting mining loop...")
 
-	currentDaemonIdx := 0
-	var lastClockWarn time.Time
-
 	// Branch: Delegated remote mining mode (POST /mine)
 	if *remotePtr {
 		runRemoteMiningLoop(stopChan, parsedDaemons, minerAddress, numThreads, creds.mineKey, creds.rpcUser, creds.rpcPass, *delayPtr)
@@ -613,331 +623,10 @@ func main() {
 	}
 
 	// Default: Standard local CPU mining engine (getblocktemplate + local hashing + submitblock)
-	for {
-		select {
-		case <-stopChan:
-			fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
-			return
-		default:
-		}
-
-		activeDaemon := parsedDaemons[currentDaemonIdx]
-		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
-
-		// 1. Fetch block template from daemon
-		tmpl, err := fetchBlockTemplate(client, activeDaemon, creds.mineKey, creds.rpcUser, creds.rpcPass)
-		if err != nil {
-			if errors.Is(err, errNodeSyncing) {
-				fmt.Printf("[%s] [*] %v — waiting 3s for blockchain sync...\n", time.Now().Format("15:04:05"), err)
-				select {
-				case <-stopChan:
-					fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
-					return
-				case <-time.After(3 * time.Second):
-				}
-				continue
-			}
-			fmt.Printf("[-] Failed to fetch block template from %s: %v\n", safeDaemon, err)
-			waitDur := 3 * time.Second
-			if len(parsedDaemons) > 1 {
-				currentDaemonIdx = (currentDaemonIdx + 1) % len(parsedDaemons)
-				fmt.Printf("[ Auto-Failover] Switching to next node: %s\n", rpcauth.SanitizeURL(parsedDaemons[currentDaemonIdx]))
-				waitDur = 1 * time.Second
-			}
-			select {
-			case <-stopChan:
-				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
-				return
-			case <-time.After(waitDur):
-			}
-			continue
-		}
-
-		// 2. Validate template & parse PoW target [MEDIUM-T4-05]
-		targetInt, tmplErr := validateMinedBlockTemplate(tmpl)
-		if tmplErr != nil {
-			fmt.Printf("[-] Rejecting malformed block template from %s: %v\n", safeDaemon, tmplErr)
-			waitDur := 3 * time.Second
-			if len(parsedDaemons) > 1 {
-				currentDaemonIdx = (currentDaemonIdx + 1) % len(parsedDaemons)
-				waitDur = 1 * time.Second
-			}
-			select {
-			case <-stopChan:
-				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
-				return
-			case <-time.After(waitDur):
-			}
-			continue
-		}
-
-		// 3. Assemble Coinbase transaction with reward + fees [C-26]
-		cbTx := core.Transaction{
-			Sender:    "SYSTEM",
-			SenderPub: "",
-			Recipient: minerAddress,
-			Amount:    tmpl.CoinbaseValue,
-			Fee:       0,
-			Nonce:     int64(tmpl.Height), // Coinbase nonce equals block height
-			Signature: "REWARD_SIG",
-		}
-		txs := []core.Transaction{cbTx}
-		if tmpl.TreasuryActive {
-			// tx[1] treasury coinbase must directly follow tx[0] while the split is active.
-			txs = append(txs, core.Transaction{
-				Sender:    "SYSTEM",
-				Recipient: tmpl.TreasuryAddress,
-				Amount:    tmpl.TreasuryValue,
-				Nonce:     int64(tmpl.Height),
-				Signature: core.TreasuryRewardSignature,
-			})
-		}
-		txs = append(txs, tmpl.Transactions...)
-		candidateBlock := *core.NewBlock(txs, tmpl.PreviousBlockHash, tmpl.Height, minerAddress, targetInt)
-		now := time.Now().Unix()
-		clockOffset, clockWarn := clockOffsetFromTemplate(now, tmpl.CurTime)
-		if clockWarn != "" && time.Since(lastClockWarn) > 5*time.Minute {
-			fmt.Printf("[%s] [!] Clock warning: %s\n", time.Now().Format("15:04:05"), clockWarn)
-			lastClockWarn = time.Now()
-		}
-		now += clockOffset
-		minTs := tmpl.CurTime
-		if tmpl.MinTime > minTs {
-			minTs = tmpl.MinTime
-		}
-		if minTs > now {
-			candidateBlock.Timestamp = minTs
-		} else {
-			candidateBlock.Timestamp = now
-		}
-		if wait := futureLimitWaitWithMinTime(tmpl.Height, candidateBlock.Timestamp, minTs, time.Now().Unix()+clockOffset); wait > 0 {
-			fmt.Printf("[%s] [!] Block #%d would be stamped %ds ahead of the node clock (limit %ds); pausing %ds instead of mining a block the network would reject. Check NTP on this machine and on the node.\n",
-				time.Now().Format("15:04:05"), tmpl.Height, candidateBlock.Timestamp-(time.Now().Unix()+clockOffset), core.MaxFutureTimestampSeconds(tmpl.Height), wait)
-			select {
-			case <-stopChan:
-				return
-			case <-time.After(time.Duration(wait) * time.Second):
-			}
-			continue
-		}
-		// 4. Randomize starting nonce partition
-		var startNonce int64
-		var nonceBytes [4]byte
-		if _, err := io.ReadFull(cryptoRand.Reader, nonceBytes[:]); err == nil {
-			startNonce = int64(binary.BigEndian.Uint32(nonceBytes[:]))
-		}
-
-		algo := candidateBlock.PoWAlgorithm()
-		diffFormatted := core.FormatDifficulty(targetInt)
-		diffRatio := core.TargetToDifficultyRatio(targetInt, tmpl.Height)
-		estNetHps := core.FormatHashrate(core.TargetToEstimatedNetworkHashrate(targetInt))
-		daaEngine := core.GetCurrentDAAEngineName(tmpl.Height)
-		prevPrefix := tmpl.PreviousBlockHash
-		if len(prevPrefix) > 12 {
-			prevPrefix = prevPrefix[:12]
-		}
-		fmt.Printf("[%s] [*] Mining Block #%d (%s) | Diff: %s (%.2fx) | Est Net: %s | DAA: %s | Prev: %s... | Txs: %d | Reward: %d %s\n",
-			time.Now().Format("15:04:05"), tmpl.Height, algo, diffFormatted, diffRatio, estNetHps, daaEngine, prevPrefix, len(txs), tmpl.CoinbaseValue/core.CoinUnit, core.ActiveTicker())
-
-		roundCtx, cancelRound := context.WithCancel(context.Background())
-		solutionChan := make(chan core.Block, 1)
-		slots := NewWorkerSlotManager(numThreads)
-		var wg sync.WaitGroup
-		var logErrOnce sync.Once
-
-		// Spawn worker goroutines partitioned across CPU threads with contiguous positive nonce ranges
-		targetBytes, targetValid := bigIntToTargetBytes32(targetInt)
-		powMode := resolveMinerPoWMode(candidateBlock.Index, algo)
-		netID := core.NetworkID()
-		const workerNonceSpan int64 = 1 << 36
-		const fastBatchLimit int64 = 8192
-
-		for i := 0; i < numThreads; i++ {
-			wg.Add(1)
-			go func(workerID int) {
-				defer wg.Done()
-				if roundCtx.Err() != nil {
-					return
-				}
-				b := candidateBlock
-				b.Nonce = startNonce + int64(workerID)*workerNonceSpan
-				var localBatch int64
-				batchLimit := fastBatchLimit
-				if powMode == powModeArmaxHashV1 { // ArmaxHash v1 memory-hard
-					batchLimit = 1
-				}
-
-				hasher, hErr := powjob.NewHasher(netID, powMode, buildHeaderPrefixBytes(&b), buildHeaderSuffixBytes(&b))
-				if hErr != nil {
-					logErrOnce.Do(func() {
-						fmt.Printf("[%s] [!] Hash init error on block #%d: %v\n",
-							time.Now().Format("15:04:05"), b.Index, hErr)
-					})
-					cancelRound()
-					return
-				}
-
-				for {
-					if localBatch >= batchLimit {
-						slots.AddHashes(workerID, uint64(localBatch))
-						localBatch = 0
-						select {
-						case <-roundCtx.Done():
-							return
-						case <-stopChan:
-							return
-						default:
-						}
-						if curTime := time.Now().Unix() + clockOffset; curTime > b.Timestamp {
-							if tmpl.MaxTime > 0 && curTime > tmpl.MaxTime {
-								// Round expired (e.g. crossing ASERT 15s window, TEDR 1,200s boundary, or future limit).
-								// Cancel current round so poller immediately refreshes template.
-								cancelRound()
-								return
-							}
-							if !core.IsASERTActive(b.Index) {
-								b.Timestamp = curTime
-								_ = hasher.UpdatePrefix(buildHeaderPrefixBytes(&b))
-							}
-						}
-					}
-
-					hashBytes, err := hasher.HashNonce(b.Nonce)
-					if err != nil {
-						logErrOnce.Do(func() {
-							fmt.Printf("[%s] [!] Hash computation error on block #%d: %v (aborting round to prevent spinning)\n",
-								time.Now().Format("15:04:05"), b.Index, err)
-						})
-						cancelRound()
-						return
-					}
-					localBatch++
-					if targetValid && hashBytesMeetTarget32(&hashBytes, &targetBytes) {
-						b.Hash = hex.EncodeToString(hashBytes[:])
-						slots.AddHashes(workerID, uint64(localBatch))
-						select {
-						case solutionChan <- b:
-						default:
-						}
-						cancelRound()
-						return
-					}
-					b.Nonce++
-				}
-			}(i)
-		}
-
-		// Telemetry reporter: Prints live sliding-EMA hashrate to miner console at configured statsinterval
-		go func() {
-			intervalSec := *statsIntervalPtr
-			if intervalSec <= 0 {
-				intervalSec = 10
-			}
-			ticker := time.NewTicker(time.Duration(intervalSec) * time.Second)
-			defer ticker.Stop()
-			roundStart := time.Now()
-			ema := NewSlidingEMA(0.3)
-			ema.Reset(0, roundStart)
-			for {
-				select {
-				case <-roundCtx.Done():
-					return
-				case <-stopChan:
-					return
-				case <-ticker.C:
-					nowTick := time.Now()
-					elapsed := nowTick.Sub(roundStart).Seconds()
-					h := slots.TotalHashes()
-					_, hps := ema.Update(h, nowTick)
-					if elapsed > 0 {
-						rateStr := fmt.Sprintf("%.2f kH/s", hps/1000.0)
-						if hps >= 1_000_000.0 {
-							rateStr = fmt.Sprintf("%.2f MH/s", hps/1_000_000.0)
-						} else if hps < 1000.0 {
-							rateStr = fmt.Sprintf("%.2f H/s", hps)
-						}
-						fmt.Printf("[%s] [ Mining] Block #%d | %d threads | %s (Total: %d hashes, %ds)\n",
-							nowTick.Format("15:04:05"), tmpl.Height, numThreads, rateStr, h, int(elapsed))
-					}
-				}
-			}
-		}()
-
-		// Tip poller: Detects when network advances or another block is mined
-		go func() {
-			pollTicker := time.NewTicker(5 * time.Second)
-			defer pollTicker.Stop()
-			for {
-				select {
-				case <-roundCtx.Done():
-					return
-				case <-stopChan:
-					return
-				case <-pollTicker.C:
-					checkTmpl, err := fetchBlockTemplate(client, activeDaemon, creds.mineKey, creds.rpcUser, creds.rpcPass)
-					if err == nil && checkTmpl != nil {
-						if checkTmpl.Height != tmpl.Height || checkTmpl.PreviousBlockHash != tmpl.PreviousBlockHash || checkTmpl.Target != tmpl.Target || checkTmpl.Difficulty != tmpl.Difficulty {
-							if checkTmpl.Target != tmpl.Target || checkTmpl.Difficulty != tmpl.Difficulty {
-								fmt.Printf("[%s] [INFO Target/Difficulty Update] Network target changed for #%d (diff %s -> %s)! Updating template...\n",
-									time.Now().Format("15:04:05"), checkTmpl.Height, templateDifficulty(tmpl), templateDifficulty(checkTmpl))
-							} else {
-								fmt.Printf("[%s] [INFO New Tip Detected] Block tip advanced to #%d! Updating template...\n",
-									time.Now().Format("15:04:05"), checkTmpl.Height)
-							}
-							cancelRound()
-							return
-						}
-					}
-				}
-			}
-		}()
-
-		// Await solution, shutdown, or stale round cancellation
-		select {
-		case solvedBlock := <-solutionChan:
-			cancelRound()
-			wg.Wait()
-			timestamp := time.Now().Format("15:04:05")
-			hashPrefix := solvedBlock.Hash
-			if len(hashPrefix) > 16 {
-				hashPrefix = hashPrefix[:16] + "..."
-			}
-			fmt.Printf("[%s] [OK BLOCK SOLVED!] Height #%d | Hash: %s | Nonce: %d | Diff: %s\n",
-				timestamp, solvedBlock.Index, hashPrefix, solvedBlock.Nonce, core.FormatDifficulty(solvedBlock.GetTarget()))
-
-			res, err := submitSolvedBlock(client, activeDaemon, solvedBlock, creds.mineKey, creds.rpcUser, creds.rpcPass)
-			if err != nil {
-				fmt.Printf("[%s] [- STALE/ERROR] Submission notice from %s: %v\n",
-					time.Now().Format("15:04:05"), safeDaemon, err)
-			} else if res.Status == "accepted" {
-				fmt.Printf("[%s] [OK ACCEPTED] Block #%d accepted by node %s | Hash: %s | Reward: %d %s\n",
-					time.Now().Format("15:04:05"), res.Height, safeDaemon, hashPrefix, tmpl.CoinbaseValue/core.CoinUnit, core.ActiveTicker())
-			} else {
-				fmt.Printf("[%s] [- REJECTED] Block #%d rejected by %s: %s\n",
-					time.Now().Format("15:04:05"), solvedBlock.Index, safeDaemon, res.Message)
-			}
-
-		case <-stopChan:
-			cancelRound()
-			wg.Wait()
-			fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
-			return
-
-		case <-roundCtx.Done():
-			// Round cancelled due to new network tip
-			wg.Wait()
-		}
-
-		select {
-		case <-stopChan:
-			fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
-			return
-		case <-time.After(time.Duration(*delayPtr) * time.Millisecond):
-		}
-	}
+	auth := daemonAuth{mineKey: creds.mineKey, user: creds.rpcUser, pass: creds.rpcPass}
+	newSoloMiner(client, parsedDaemons, auth, minerAddress, numThreads,
+		time.Duration(*statsIntervalPtr)*time.Second, time.Duration(*delayPtr)*time.Millisecond).run(stopChan)
 }
-
-var errNodeSyncing = errors.New("node is still synchronizing blockchain")
 
 const maxCookieFileBytes = 4096
 
@@ -1150,82 +839,6 @@ func guardDaemonCredentials(daemons []string, cookieAutoLoaded *bool, key, user,
 	return nil
 }
 
-// fetchBlockTemplate queries the daemon for a new mining block candidate
-func fetchBlockTemplate(client *http.Client, daemonURL, key, user, pass string) (*BlockTemplate, error) {
-	req, err := http.NewRequest("GET", daemonURL+"/getblocktemplate", nil)
-	if err != nil {
-		return nil, err
-	}
-	if err := rpcauth.SetMineKey(req, key); err != nil {
-		return nil, err
-	}
-	if user != "" && pass != "" {
-		if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
-			return nil, err
-		}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusServiceUnavailable {
-		var syncErr struct {
-			Message string `json:"message"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&syncErr)
-		if syncErr.Message != "" {
-			return nil, fmt.Errorf("%w: %s", errNodeSyncing, syncErr.Message)
-		}
-		return nil, errNodeSyncing
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	var tmpl BlockTemplate
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&tmpl); err != nil {
-		return nil, err
-	}
-	return &tmpl, nil
-}
-
-// submitSolvedBlock sends a solved PoW block to the daemon node via /block/submit
-func submitSolvedBlock(client *http.Client, daemonURL string, block core.Block, key, user, pass string) (*SubmitBlockResponse, error) {
-	payload, err := json.Marshal(block)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequest("POST", daemonURL+"/block/submit", bytes.NewBuffer(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if err := rpcauth.SetMineKey(req, key); err != nil {
-		return nil, err
-	}
-	if user != "" && pass != "" {
-		if err := rpcauth.SetBasicAuth(req, user, pass); err != nil {
-			return nil, err
-		}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var res SubmitBlockResponse
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&res)
-	if resp.StatusCode != http.StatusOK {
-		if res.Message != "" {
-			return &res, fmt.Errorf("%s (HTTP %d)", res.Message, resp.StatusCode)
-		}
-		return &res, fmt.Errorf("rejected with HTTP %d", resp.StatusCode)
-	}
-	return &res, nil
-}
-
 // runRemoteMiningLoop executes delegated mining on the remote daemon via POST /mine (legacy fallback)
 func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerAddress string, threads int, key, user, pass string, delayMs int) {
 	client := &http.Client{}
@@ -1249,44 +862,12 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 
 		activeDaemon := parsedDaemons[currentDaemonIdx]
 		safeDaemon := rpcauth.SanitizeURL(activeDaemon)
-		mineURL := fmt.Sprintf("%s/mine", activeDaemon)
-
-		payload := map[string]interface{}{
+		postPayload, _ := json.Marshal(map[string]interface{}{
 			"miner":   minerAddress,
 			"threads": threads,
-		}
-		postPayload, _ := json.Marshal(payload)
+		})
 
 		reqCtx, cancelReq := context.WithTimeout(loopCtx, 15*time.Minute)
-
-		req, err := http.NewRequestWithContext(reqCtx, "POST", mineURL, bytes.NewBuffer(postPayload))
-		if err != nil {
-			cancelReq()
-			fmt.Printf("[-] Failed to create request: %v\n", err)
-			select {
-			case <-loopCtx.Done():
-				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
-				return
-			case <-time.After(2 * time.Second):
-			}
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		authErr := rpcauth.SetMineKey(req, key)
-		if authErr == nil && user != "" && pass != "" {
-			authErr = rpcauth.SetBasicAuth(req, user, pass)
-		}
-		if authErr != nil {
-			cancelReq()
-			fmt.Printf("[-] %v\n", authErr)
-			select {
-			case <-loopCtx.Done():
-				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
-				return
-			case <-time.After(5 * time.Second):
-			}
-			continue
-		}
 
 		timestamp := time.Now().Format("15:04:05")
 		fmt.Printf("[%s] [*] Requesting block mining from %s (reward -> %s...)\n", timestamp, safeDaemon, minerAddress[:12])
@@ -1309,7 +890,9 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 			}
 		}()
 
-		resp, err := client.Do(req)
+		// The response to a successful request carries the mined block.
+		status, body, err := callDaemon(reqCtx, client, http.MethodPost, activeDaemon+"/mine", postPayload,
+			daemonAuth{mineKey: key, user: user, pass: pass}, maxBlockResponseBytes)
 		close(waitDone)
 		cancelReq()
 		if err != nil {
@@ -1317,7 +900,7 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
 				return
 			}
-			fmt.Printf("[-] Daemon node %s is unreachable: %v\n", safeDaemon, err)
+			fmt.Printf("[-] Daemon node %s cannot be used: %v\n", safeDaemon, err)
 			waitDur := 5 * time.Second
 			if len(parsedDaemons) > 1 {
 				currentDaemonIdx = (currentDaemonIdx + 1) % len(parsedDaemons)
@@ -1336,18 +919,17 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 		}
 
 		var result MineResponse
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result)
-		resp.Body.Close()
+		_ = json.Unmarshal(body, &result)
 
 		if loopCtx.Err() != nil {
 			fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
 			return
 		}
 
-		if resp.StatusCode == http.StatusOK && result.Status == "success" {
+		if status == http.StatusOK && result.Status == "success" {
 			timestamp := time.Now().Format("15:04:05")
 			fmt.Printf("[%s] [OK] Block mined on %s! Reward to: %s...\n", timestamp, safeDaemon, minerAddress[:12])
-		} else if resp.StatusCode == http.StatusServiceUnavailable {
+		} else if status == http.StatusServiceUnavailable {
 			timestamp := time.Now().Format("15:04:05")
 			msg := result.Message
 			if msg == "" {
@@ -1363,9 +945,9 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 			continue
 		} else {
 			if result.Message != "" {
-				fmt.Printf("[-] Mining notice from %s (HTTP %d): %s\n", safeDaemon, resp.StatusCode, result.Message)
+				fmt.Printf("[-] Mining notice from %s (HTTP %d): %s\n", safeDaemon, status, result.Message)
 			} else {
-				fmt.Printf("[-] Mining request rejected by %s (HTTP %d)\n", safeDaemon, resp.StatusCode)
+				fmt.Printf("[-] Mining request rejected by %s (HTTP %d)\n", safeDaemon, status)
 			}
 		}
 
