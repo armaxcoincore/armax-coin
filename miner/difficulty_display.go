@@ -9,6 +9,9 @@ import (
 	"github.com/armaxcoincore/armax-coin/core"
 )
 
+// maxDifficultyHashesDigits is the length of 2^256 in decimal, the most hashes a block can need.
+const maxDifficultyHashesDigits = 78
+
 // templateDifficulty renders a block template's difficulty as expected hashes per block in SI
 // notation, the figure the explorer shows. It derives the value from the template target, then
 // from difficulty_hashes, and only falls back to the legacy bucket when neither is usable.
@@ -19,8 +22,10 @@ func templateDifficulty(tmpl *BlockTemplate) string {
 	if t := parseTemplateTarget(tmpl.Target); t != nil {
 		return core.FormatDifficulty(t)
 	}
-	if h, ok := new(big.Int).SetString(strings.TrimSpace(tmpl.DifficultyHashes), 10); ok && h.Sign() > 0 {
-		return core.FormatHashes(h)
+	if digits := strings.TrimSpace(tmpl.DifficultyHashes); len(digits) <= maxDifficultyHashesDigits {
+		if h, ok := new(big.Int).SetString(digits, 10); ok && h.Sign() > 0 {
+			return core.FormatHashes(h)
+		}
 	}
 	return fmt.Sprintf("%.4f", tmpl.Difficulty)
 }

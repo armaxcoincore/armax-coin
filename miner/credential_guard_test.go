@@ -31,10 +31,10 @@ func TestMinerRequests_RefuseCleartextRemoteCredentials(t *testing.T) {
 	client := &http.Client{Transport: failIfDialed{t}}
 	const remote = "http://203.0.113.9:19333"
 
-	if _, err := fetchBlockTemplate(client, remote, "minekey", "", ""); !errors.Is(err, rpcauth.ErrCleartextCredentials) {
+	if _, err := fetchBlockTemplate(t.Context(), client, remote, "minekey", "", ""); !errors.Is(err, rpcauth.ErrCleartextCredentials) {
 		t.Fatalf("fetchBlockTemplate with mine key: err = %v, want ErrCleartextCredentials", err)
 	}
-	if _, err := fetchBlockTemplate(client, remote, "", "user", "pass"); !errors.Is(err, rpcauth.ErrCleartextCredentials) {
+	if _, err := fetchBlockTemplate(t.Context(), client, remote, "", "user", "pass"); !errors.Is(err, rpcauth.ErrCleartextCredentials) {
 		t.Fatalf("fetchBlockTemplate with basic auth: err = %v, want ErrCleartextCredentials", err)
 	}
 	if _, err := submitSolvedBlock(client, remote, core.Block{Index: 1}, "minekey", "", ""); !errors.Is(err, rpcauth.ErrCleartextCredentials) {

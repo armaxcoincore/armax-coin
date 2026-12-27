@@ -568,13 +568,14 @@ func TestFetchBlockTemplate_Syncing503(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Network-ID", core.NetworkID())
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(`{"status":"syncing","message":"Synchronizing blockchain (#10 / #20558)...; mining paused until sync completes"}`))
 	}))
 	defer srv.Close()
 
-	_, err := fetchBlockTemplate(&http.Client{Timeout: 2 * time.Second}, srv.URL, "", "", "")
-	if !errors.Is(err, errNodeSyncing) {
+	_, err := fetchBlockTemplate(t.Context(), &http.Client{Timeout: 2 * time.Second}, srv.URL, "", "", "")
+	if !errors.Is(err, errNodeSyncing) || !strings.Contains(err.Error(), "#20558") {
 		t.Fatalf("expected errNodeSyncing on HTTP 503 /getblocktemplate, got: %v", err)
 	}
 }
