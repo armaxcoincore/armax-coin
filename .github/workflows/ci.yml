@@ -17,9 +17,12 @@ jobs:
   test:
     name: Test, Lint & Cross-Build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Check out source code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -57,20 +60,43 @@ jobs:
           fi
           echo "All shell scripts passed syntax and LF checks."
 
-      - name: Build All (Linux)
+      - name: Build All (Linux amd64)
         run: go build ./...
 
-      - name: Build All (Windows Cross-Compile)
+      - name: Build All (Linux arm64 Cross-Compile)
         env:
-          GOOS: windows
+          GOOS: linux
+          GOARCH: arm64
           CGO_ENABLED: 0
         run: go build ./...
+
+      - name: Build All (macOS arm64 Cross-Compile)
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: 0
+        run: go build ./...
+
+      - name: Build All (Windows amd64 Cross-Compile)
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: 0
+        run: |
+          go build ./...
+          go build -ldflags="-H windowsgui" -o /dev/null ./gui
+
+      - name: Run Disk-Bound Sync Speed Budget (Non-Race)
+        run: go test -tags testhooks -v -count=1 -run '^TestC25_InitialSyncSpeed2000Blocks$' ./core
 
       - name: Run Tests with Race Detector
         run: go test -tags testhooks -v -race -count=1 ./...
 
       - name: ArmaxHash Python Reference Vectors
-        run: python3 scripts/armaxhash_reference.py
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-argon2
+          python3 scripts/armaxhash_reference.py --require-v1
 
       - name: Personal Data Hygiene Check [L4-10-b]
         run: go test -v -run TestNoPersonalDataInTree .
