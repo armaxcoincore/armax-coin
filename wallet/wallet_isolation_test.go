@@ -258,7 +258,7 @@ func TestWalletIsolation_DirectoryPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create wallet: %v", err)
 	}
-	if err := EncryptAndSaveKeystore(w, "secret123", path); err != nil {
+	if err := EncryptAndSaveKeystore(w, "secret123456", path); err != nil {
 		t.Fatalf("failed to save keystore: %v", err)
 	}
 

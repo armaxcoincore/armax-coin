@@ -1,11 +1,13 @@
 package wallet
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,8 +19,10 @@ import (
 )
 
 const (
-	walletIndexFileName = "wallets_index.json"
-	walletsSubDirName   = "wallets"
+	walletIndexFileName    = "wallets_index.json"
+	walletsSubDirName      = "wallets"
+	maxWalletIndexFileSize = 1024 * 1024 // 1 MiB read limit for wallets_index.json
+	maxWalletLabelRunes    = 48
 )
 
 var (
@@ -80,7 +84,11 @@ func NewWalletManagerForDir(netDir string) *WalletManager {
 }
 
 func (wm *WalletManager) loadLocked() error {
-	data, err := os.ReadFile(wm.indexPath)
+	indexPath, err := wm.resolveSafePathLocked(walletIndexFileName)
+	if err != nil {
+		return err
+	}
+	data, err := readBoundedFile(indexPath, maxWalletIndexFileSize)
 	if err != nil {
 		return err
 	}
@@ -117,7 +125,11 @@ func (wm *WalletManager) loadLocked() error {
 }
 
 func (wm *WalletManager) syncLegacyDefaultLocked() {
-	legacyPath := filepath.Join(wm.netDir, WalletFileName)
+	legacyPath, err := wm.resolveSafePathLocked(WalletFileName)
+	if err != nil {
+		wm.ensureValidActiveLocked()
+		return
+	}
 	info, err := os.Stat(legacyPath)
 	if err != nil || info.IsDir() {
 		wm.ensureValidActiveLocked()
@@ -131,6 +143,10 @@ func (wm *WalletManager) syncLegacyDefaultLocked() {
 	}
 	var ks KeystoreFile
 	if json.Unmarshal(ksData, &ks) != nil || !core.ValidateAddress(ks.Address) {
+		wm.ensureValidActiveLocked()
+		return
+	}
+	if ksNetID, netErr := keystoreNetworkID(&ks); netErr != nil || !strings.EqualFold(ksNetID, core.NetworkID()) {
 		wm.ensureValidActiveLocked()
 		return
 	}
@@ -187,6 +203,10 @@ func (wm *WalletManager) saveLocked() error {
 	if err := os.MkdirAll(wm.netDir, 0700); err != nil {
 		return err
 	}
+	indexPath, err := wm.resolveSafePathLocked(walletIndexFileName)
+	if err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(wm.index, "", "  ")
 	if err != nil {
 		return err
@@ -216,11 +236,119 @@ func (wm *WalletManager) saveLocked() error {
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, wm.indexPath); err != nil {
+	if err := os.Rename(tmpPath, indexPath); err != nil {
 		return err
 	}
 	tmpPath = ""
-	_ = os.Chmod(wm.indexPath, 0600)
+	_ = os.Chmod(indexPath, 0600)
+	return nil
+}
+
+func isPathWithinDir(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return false
+	}
+	return true
+}
+
+const maxSymlinkHops = 40
+
+// resolveExistingBase resolves symlinks on base (or its deepest existing ancestor if base has not
+// been created yet) so symlink-escape checks compare canonical directory prefixes.
+func resolveExistingBase(base string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		return resolved, nil
+	} else if _, lerr := os.Lstat(base); lerr == nil {
+		return "", err
+	} else if !os.IsNotExist(lerr) {
+		return "", lerr
+	}
+
+	var tail []string
+	cur := base
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("no existing ancestor for path %q", base)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if _, lerr := os.Lstat(cur); lerr == nil {
+			resolvedAncestor, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolvedAncestor = filepath.Join(resolvedAncestor, tail[i])
+			}
+			return resolvedAncestor, nil
+		} else if !os.IsNotExist(lerr) {
+			return "", lerr
+		}
+	}
+}
+
+// resolveWithinBase walks each segment of relPath below realBase, resolving symlinks and Windows
+// directory junctions (os.ModeIrregular) step-by-step and rejecting any link that leaves realBase
+// or points to a non-existent target.
+func resolveWithinBase(realBase, relPath string) error {
+	parts := strings.Split(relPath, string(os.PathSeparator))
+	cur := realBase
+	hops := 0
+
+	for i := 0; i < len(parts); i++ {
+		part := parts[i]
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if !isPathWithinDir(realBase, cur) {
+			return errors.New("keystore path escapes network directory via symlink")
+		}
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("failed inspecting keystore path: %w", err)
+		}
+		if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return errors.New("too many symbolic links in keystore path")
+			}
+			linkTarget, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return fmt.Errorf("unsupported non-regular entry in keystore path: %w", rerr)
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+			}
+			linkTarget = filepath.Clean(linkTarget)
+			if resolved, eErr := resolveExistingBase(linkTarget); eErr == nil {
+				linkTarget = resolved
+			}
+			if !isPathWithinDir(realBase, linkTarget) {
+				return errors.New("keystore path escapes network directory via symlink")
+			}
+			if _, statErr := os.Stat(linkTarget); statErr != nil {
+				return fmt.Errorf("dangling symlink in keystore path: %w", statErr)
+			}
+			relToBase, err := filepath.Rel(realBase, linkTarget)
+			if err != nil || !isPathWithinDir(realBase, linkTarget) {
+				return errors.New("keystore path escapes network directory via symlink")
+			}
+			rest := append([]string{}, strings.Split(relToBase, string(os.PathSeparator))...)
+			rest = append(rest, parts[i+1:]...)
+			parts = rest
+			cur = realBase
+			i = -1
+		}
+	}
 	return nil
 }
 
@@ -237,10 +365,27 @@ func (wm *WalletManager) resolveSafePathLocked(relPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if absTarget != absBase && !strings.HasPrefix(absTarget, absBase+string(os.PathSeparator)) {
+	if !isPathWithinDir(absBase, absTarget) {
 		return "", errors.New("keystore path escapes network directory")
 	}
+	realBase, err := resolveExistingBase(absBase)
+	if err != nil {
+		return "", fmt.Errorf("failed resolving network directory: %w", err)
+	}
+	if err := resolveWithinBase(realBase, cleaned); err != nil {
+		return "", err
+	}
 	return absTarget, nil
+}
+
+func (wm *WalletManager) snapshotIndexLocked() WalletIndex {
+	snap := WalletIndex{
+		Version:  wm.index.Version,
+		ActiveID: wm.index.ActiveID,
+		Wallets:  make([]ManagedWalletEntry, len(wm.index.Wallets)),
+	}
+	copy(snap.Wallets, wm.index.Wallets)
+	return snap
 }
 
 func (wm *WalletManager) nextWalletIDLocked() (string, error) {
@@ -264,22 +409,29 @@ func (wm *WalletManager) nextWalletIDLocked() (string, error) {
 	return fmt.Sprintf("w_%d", time.Now().UnixNano()), nil
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
 func normalizeWalletLabel(label string, fallback string) string {
 	clean := strings.TrimSpace(label)
 	if clean == "" {
 		return fallback
 	}
-	if len(clean) > 48 {
-		clean = clean[:48]
-	}
-	return clean
+	return truncateRunes(clean, maxWalletLabelRunes)
 }
 
 func (wm *WalletManager) targetRelPathForNewWalletLocked(id string) (relPath string, absPath string, err error) {
-	defaultAbs := filepath.Join(wm.netDir, WalletFileName)
 	if len(wm.index.Wallets) == 0 {
-		if _, statErr := os.Stat(defaultAbs); os.IsNotExist(statErr) {
-			return WalletFileName, defaultAbs, nil
+		defaultAbs, resolveErr := wm.resolveSafePathLocked(WalletFileName)
+		if resolveErr == nil {
+			if _, statErr := os.Lstat(defaultAbs); os.IsNotExist(statErr) {
+				return WalletFileName, defaultAbs, nil
+			}
 		}
 	}
 	subDir := filepath.Join(wm.netDir, walletsSubDirName)
@@ -353,8 +505,10 @@ func (wm *WalletManager) Select(id string) (ManagedWalletEntry, error) {
 	defer wm.mu.Unlock()
 	for _, w := range wm.index.Wallets {
 		if w.ID == id {
+			prev := wm.snapshotIndexLocked()
 			wm.index.ActiveID = id
 			if err := wm.saveLocked(); err != nil {
+				wm.index = prev
 				return ManagedWalletEntry{}, err
 			}
 			return w, nil
@@ -405,9 +559,12 @@ func (wm *WalletManager) Create(label, passphrase string) (ManagedWalletEntry, *
 		FilePath:  relPath,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	prev := wm.snapshotIndexLocked()
 	wm.index.Wallets = append(wm.index.Wallets, entry)
 	wm.index.ActiveID = entry.ID
 	if err := wm.saveLocked(); err != nil {
+		wm.index = prev
+		_ = os.Remove(absPath)
 		w.Zeroize()
 		return ManagedWalletEntry{}, nil, "", err
 	}
@@ -458,9 +615,12 @@ func (wm *WalletManager) Restore(label, mnemonic, passphrase string) (ManagedWal
 		FilePath:  relPath,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	prev := wm.snapshotIndexLocked()
 	wm.index.Wallets = append(wm.index.Wallets, entry)
 	wm.index.ActiveID = entry.ID
 	if err := wm.saveLocked(); err != nil {
+		wm.index = prev
+		_ = os.Remove(absPath)
 		restored.Zeroize()
 		return ManagedWalletEntry{}, nil, err
 	}
@@ -474,20 +634,35 @@ func (wm *WalletManager) ImportKeystoreJSON(label string, rawJSON []byte) (Manag
 		return ManagedWalletEntry{}, fmt.Errorf("keystore file size must be between 1 byte and %d bytes", MaxKeystoreFileSize)
 	}
 	var ks KeystoreFile
-	if err := json.Unmarshal(rawJSON, &ks); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(rawJSON))
+	if err := dec.Decode(&ks); err != nil {
 		return ManagedWalletEntry{}, fmt.Errorf("invalid keystore JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return ManagedWalletEntry{}, errors.New("invalid keystore JSON: unexpected trailing data")
 	}
 	if err := checkKeystoreVersion(&ks); err != nil {
 		return ManagedWalletEntry{}, err
 	}
+	ksNetID, err := keystoreNetworkID(&ks)
+	if err != nil {
+		return ManagedWalletEntry{}, err
+	}
+	activeNetID := core.NetworkID()
+	if ksNetID == "" || !strings.EqualFold(ksNetID, activeNetID) {
+		return ManagedWalletEntry{}, fmt.Errorf("keystore belongs to network %s; active network is %s", ksNetID, activeNetID)
+	}
 	if !core.ValidateAddress(ks.Address) {
 		return ManagedWalletEntry{}, errors.New("keystore contains invalid Armaxcoin address")
 	}
-	if pubHex := strings.TrimSpace(ks.PublicKey); pubHex != "" {
-		derivedAddr, err := AddressFromPubKeyHex(pubHex)
-		if err != nil || !core.MatchAddress(ks.Address, derivedAddr) {
-			return ManagedWalletEntry{}, errors.New("keystore public key does not match stored address")
-		}
+	pubHex := strings.TrimSpace(ks.PublicKey)
+	if pubHex == "" {
+		return ManagedWalletEntry{}, errors.New("keystore integrity failure: missing stored public key")
+	}
+	derivedAddr, err := AddressFromPubKeyHex(pubHex)
+	if err != nil || !core.MatchAddress(ks.Address, derivedAddr) {
+		return ManagedWalletEntry{}, errors.New("keystore public key does not match stored address")
 	}
 	if ks.Crypto.Cipher != "aes-256-gcm" || ks.Crypto.KDF != "argon2id" {
 		return ManagedWalletEntry{}, fmt.Errorf("unsupported keystore crypto suite: %s/%s", ks.Crypto.KDF, ks.Crypto.Cipher)
@@ -511,6 +686,11 @@ func (wm *WalletManager) ImportKeystoreJSON(label string, rawJSON []byte) (Manag
 		return ManagedWalletEntry{}, errors.New("keystore contains invalid ciphertext length or encoding")
 	}
 
+	canonicalJSON, err := json.MarshalIndent(ks, "", "  ")
+	if err != nil {
+		return ManagedWalletEntry{}, fmt.Errorf("failed to marshal keystore JSON: %w", err)
+	}
+
 	wm.mu.Lock()
 	defer wm.mu.Unlock()
 
@@ -528,10 +708,13 @@ func (wm *WalletManager) ImportKeystoreJSON(label string, rawJSON []byte) (Manag
 	if err != nil {
 		return ManagedWalletEntry{}, err
 	}
-	if err := writeFileAtomic0600(absPath, rawJSON, "wallet-import-*.tmp"); err != nil {
+	if err := writeFileAtomic0600(absPath, canonicalJSON, "wallet-import-*.tmp"); err != nil {
 		return ManagedWalletEntry{}, err
 	}
 
+	if relPath == WalletFileName {
+		id = "default"
+	}
 	entry := ManagedWalletEntry{
 		ID:        id,
 		Label:     normalizeWalletLabel(label, fmt.Sprintf("Imported Wallet %d", len(wm.index.Wallets)+1)),
@@ -539,9 +722,12 @@ func (wm *WalletManager) ImportKeystoreJSON(label string, rawJSON []byte) (Manag
 		FilePath:  relPath,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	prev := wm.snapshotIndexLocked()
 	wm.index.Wallets = append(wm.index.Wallets, entry)
 	wm.index.ActiveID = entry.ID
 	if err := wm.saveLocked(); err != nil {
+		wm.index = prev
+		_ = os.Remove(absPath)
 		return ManagedWalletEntry{}, err
 	}
 	return entry, nil
@@ -556,16 +742,16 @@ func (wm *WalletManager) Rename(id, newLabel string) (ManagedWalletEntry, error)
 	if cleanLabel == "" {
 		return ManagedWalletEntry{}, errors.New("wallet label cannot be empty")
 	}
-	if len(cleanLabel) > 48 {
-		cleanLabel = cleanLabel[:48]
-	}
+	cleanLabel = truncateRunes(cleanLabel, maxWalletLabelRunes)
 
 	wm.mu.Lock()
 	defer wm.mu.Unlock()
 	for i := range wm.index.Wallets {
 		if wm.index.Wallets[i].ID == id {
+			prev := wm.snapshotIndexLocked()
 			wm.index.Wallets[i].Label = cleanLabel
 			if err := wm.saveLocked(); err != nil {
+				wm.index = prev
 				return ManagedWalletEntry{}, err
 			}
 			return wm.index.Wallets[i], nil

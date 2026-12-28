@@ -20,7 +20,7 @@ func TestLegacyWalletMigration(t *testing.T) {
 		t.Fatalf("NewWallet failed: %v", err)
 	}
 	legacyPass := GetLegacyDefaultPassphrase()
-	if err := EncryptAndSaveKeystore(w, legacyPass, walletPath); err != nil {
+	if err := encryptAndSaveKeystoreUncheckedPassphrase(w, legacyPass, walletPath); err != nil {
 		t.Fatalf("Failed to save keystore: %v", err)
 	}
 

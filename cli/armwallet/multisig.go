@@ -176,13 +176,24 @@ func multisigPubkey(env multisigEnv, walletPath string) error {
 	return nil
 }
 
+const maxPubkeyFileSize = 16 * 1024
+
 func readPubkeyArg(arg string) (string, error) {
 	if !strings.HasPrefix(arg, "@") {
 		return arg, nil
 	}
-	data, err := os.ReadFile(strings.TrimPrefix(arg, "@"))
+	path := strings.TrimPrefix(arg, "@")
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxPubkeyFileSize+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxPubkeyFileSize {
+		return "", fmt.Errorf("pubkey file %s exceeds %d bytes", path, maxPubkeyFileSize)
 	}
 	return strings.TrimSpace(string(data)), nil
 }

@@ -737,7 +737,7 @@ func main() {
 
 	// Save miner wallet to encrypted wallet file for CLI testing convenience without destroying existing user keys [T15]
 	demoWalletPath := wallet.GetDefaultWalletPath()
-	bakPath, err := wallet.CreateNewWalletKeystore(minerWallet, "armax-demo", demoWalletPath, false)
+	bakPath, err := wallet.CreateNewWalletKeystore(minerWallet, "armax-demo-pass", demoWalletPath, false)
 	if err != nil {
 		fmt.Printf("[-] Warning: Failed to save demo miner wallet: %v\n", err)
 	} else if bakPath != "" {

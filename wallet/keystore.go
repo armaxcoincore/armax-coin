@@ -213,9 +213,56 @@ func readBoundedFile(filePath string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+// validateWalletForKeystore checks that w carries a valid public key and address bound to
+// activeNetID before those metadata fields are sealed into version 2 AES-GCM associated data.
+func validateWalletForKeystore(w *Wallet, activeNetID string) (string, error) {
+	if w == nil {
+		return "", errors.New("wallet is nil")
+	}
+	canonicalNetID, ok := canonicalNetworkID(activeNetID)
+	if !ok {
+		return "", fmt.Errorf("cannot save keystore: unknown active network %q", activeNetID)
+	}
+	if strings.TrimSpace(w.Address) == "" || strings.TrimSpace(w.Address) != w.Address {
+		return "", errors.New("cannot save keystore: wallet address is empty or contains whitespace")
+	}
+	pubHex := strings.TrimSpace(w.PublicKey)
+	if pubHex == "" || pubHex != w.PublicKey {
+		return "", errors.New("cannot save keystore: wallet public key is empty or contains whitespace")
+	}
+	if !core.ValidateAddressForNetwork(w.Address, canonicalNetID) {
+		return "", fmt.Errorf("cannot save keystore: wallet address %q does not belong to active network %s", w.Address, canonicalNetID)
+	}
+	derivedActive, err := AddressFromPubKeyHex(pubHex)
+	if err != nil {
+		return "", fmt.Errorf("cannot save keystore: invalid wallet public key: %w", err)
+	}
+	derivedPayload, err := core.AddressToHex(derivedActive)
+	if err != nil {
+		return "", fmt.Errorf("cannot save keystore: failed deriving address payload: %w", err)
+	}
+	storedPayload, err := core.AddressToHexForNetwork(w.Address, canonicalNetID)
+	if err != nil || derivedPayload != storedPayload {
+		return "", errors.New("cannot save keystore: wallet public key does not match wallet address")
+	}
+	return canonicalNetID, nil
+}
+
 // EncryptAndSaveKeystore encrypts the 32-byte seed using Argon2id + AES-256-GCM and saves to disk
 // atomically with strict 0600 permissions, ensuring safe permission enforcement even on overwrite [P2-3, Phase 3].
+// It validates passphrase strength and binds verified address, public key, and active network
+// metadata into version 2 associated data before sealing.
 func EncryptAndSaveKeystore(w *Wallet, passphrase, filePath string) error {
+	if w == nil {
+		return errors.New("wallet is nil")
+	}
+	if err := ValidateNewKeystorePassphrase(passphrase); err != nil {
+		return err
+	}
+	return encryptAndSaveKeystoreUncheckedPassphrase(w, passphrase, filePath)
+}
+
+func encryptAndSaveKeystoreUncheckedPassphrase(w *Wallet, passphrase, filePath string) error {
 	if w == nil {
 		return errors.New("wallet is nil")
 	}
@@ -224,6 +271,10 @@ func EncryptAndSaveKeystore(w *Wallet, passphrase, filePath string) error {
 	}
 	if filePath == "" {
 		return errors.New("file path cannot be empty")
+	}
+	activeNetID, err := validateWalletForKeystore(w, core.NetworkID())
+	if err != nil {
+		return err
 	}
 
 	salt := make([]byte, StandardSaltLen)
@@ -255,7 +306,7 @@ func EncryptAndSaveKeystore(w *Wallet, passphrase, filePath string) error {
 		Version:   KeystoreVersion,
 		Address:   w.Address,
 		PublicKey: w.PublicKey,
-		Network:   core.NetworkID(),
+		Network:   activeNetID,
 		Crypto: CryptoJSON{
 			Cipher: "aes-256-gcm",
 			Nonce:  hex.EncodeToString(nonce),
