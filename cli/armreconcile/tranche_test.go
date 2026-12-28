@@ -149,3 +149,73 @@ func TestTranche_MainnetStaysLocked(t *testing.T) {
 		t.Fatal("tranche planning must not open Mainnet before launch")
 	}
 }
+
+func TestTranche_RejectsZeroProgramCapWithoutPanic(t *testing.T) {
+	core.LockNetworkForTesting(t)
+	m, _ := regtestManifest(t)
+
+	if err := core.SetNetwork("regtest"); err != nil {
+		t.Fatal(err)
+	}
+	c := newTestChain()
+	c.padTo(FinalityDepth + 1)
+	db := c.write(t)
+	treasury := addrOn(t, testKey(t, "regtest-treasury"), "")
+
+	bad := *m
+	bad.Policy = m.Policy.clone()
+	bad.Policy.ProgramCapArmoids = 0
+	bad.Policy.WalletCapArmoids = -1
+	bad.Entries = append([]Entry(nil), m.Entries...)
+	var totalCapped, claimed, unclaimed, escrow int64
+	for i := range bad.Entries {
+		e := &bad.Entries[i]
+		if !isEligibleCategory(e.Category) {
+			continue
+		}
+		e.CappedArmoids = -1
+		e.ExcessArmoids = e.EligibleArmoids + 1
+		e.EntitlementArmoids = -1
+		totalCapped += -1
+		switch e.Status {
+		case StatusClaimed:
+			claimed += -1
+		case StatusUnclaimed:
+			unclaimed += -1
+		case StatusClaimConflict, StatusPending:
+			escrow += -1
+		}
+	}
+	bad.Totals = Totals{
+		ReservedArmoids:    totalCapped,
+		ClaimedArmoids:     claimed,
+		UnclaimedArmoids:   unclaimed,
+		EscrowArmoids:      escrow,
+		CappedTotalArmoids: totalCapped,
+	}
+	bad.PolicySHA256 = bad.Policy.Digest()
+	root, err := entriesRoot(bad.Entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad.EntriesMerkleRoot = root
+
+	if _, err := buildTranche(trancheInputs{DBPath: db, Manifest: &bad, TreasuryAddress: treasury, TargetTotal: armx(1000)}); err == nil {
+		t.Fatal("buildTranche must reject a zero program cap manifest without panicking")
+	}
+	if _, err := trancheTargets(&bad, armx(1000)); err == nil {
+		t.Fatal("trancheTargets must return an error when program_cap_armoids <= 0")
+	}
+
+	negEnt := *m
+	negEnt.Entries = append([]Entry(nil), m.Entries...)
+	for i := range negEnt.Entries {
+		if negEnt.Entries[i].Status == StatusClaimed {
+			negEnt.Entries[i].EntitlementArmoids = -1
+			break
+		}
+	}
+	if _, err := trancheTargets(&negEnt, armx(1000)); err == nil {
+		t.Fatal("trancheTargets must reject negative entitlements")
+	}
+}

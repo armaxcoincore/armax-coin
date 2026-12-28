@@ -64,14 +64,64 @@ func loadPolicy(path string) (*Policy, error) {
 	return &p, nil
 }
 
-// normalize validates the policy and sorts every list so the digest does not depend on how the
-// file was written.
+// normalize validates the policy against the active source network and sorts every list so the
+// digest does not depend on how the file was written.
 func (p *Policy) normalize() error {
+	if p.SourceNetworkID != core.NetworkID() {
+		return fmt.Errorf("source_network_id %q does not match the active network %q", p.SourceNetworkID, core.NetworkID())
+	}
+	return p.normalizeCanonical()
+}
+
+// validateEmbedded checks that a policy carried inside a manifest satisfies every structural and
+// economic rule and is already in canonical normalized form, without requiring the active process
+// network to match source_network_id (tranche planning runs on the target network).
+func (p *Policy) validateEmbedded() error {
+	cp := p.clone()
+	if err := cp.normalizeCanonical(); err != nil {
+		return err
+	}
+	if cp.Digest() != p.Digest() {
+		return errors.New("embedded policy is not normalized")
+	}
+	return nil
+}
+
+// clone returns a deep copy of p so validation never mutates the caller's manifest policy.
+func (p *Policy) clone() Policy {
+	cp := *p
+	if p.ExcludedAddresses != nil {
+		cp.ExcludedAddresses = append([]string(nil), p.ExcludedAddresses...)
+	}
+	if p.PendingAddresses != nil {
+		cp.PendingAddresses = append([]string(nil), p.PendingAddresses...)
+	}
+	if p.FaucetAddresses != nil {
+		cp.FaucetAddresses = append([]string(nil), p.FaucetAddresses...)
+	}
+	if p.BurnAddresses != nil {
+		cp.BurnAddresses = append([]string(nil), p.BurnAddresses...)
+	}
+	if p.Pools != nil {
+		cp.Pools = make([]PoolPolicy, len(p.Pools))
+		for i := range p.Pools {
+			cp.Pools[i] = p.Pools[i]
+			if p.Pools[i].OperatorPublicKeys != nil {
+				cp.Pools[i].OperatorPublicKeys = append([]string(nil), p.Pools[i].OperatorPublicKeys...)
+			}
+		}
+	}
+	return cp
+}
+
+// normalizeCanonical validates every policy field against its declared source and target networks
+// and puts all address, pool, and operator key lists in canonical sorted order.
+func (p *Policy) normalizeCanonical() error {
 	if p.Version != PolicyVersion {
 		return fmt.Errorf("unsupported version %d", p.Version)
 	}
-	if p.SourceNetworkID != core.NetworkID() {
-		return fmt.Errorf("source_network_id %q does not match the active network %q", p.SourceNetworkID, core.NetworkID())
+	if _, ok := core.AddressHRPForNetwork(p.SourceNetworkID); !ok || p.SourceNetworkID == "" {
+		return fmt.Errorf("unknown source_network_id %q", p.SourceNetworkID)
 	}
 	if _, ok := core.AddressHRPForNetwork(p.TargetNetworkID); !ok || p.TargetNetworkID == "" {
 		return fmt.Errorf("unknown target_network_id %q", p.TargetNetworkID)

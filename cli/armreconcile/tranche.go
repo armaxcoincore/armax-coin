@@ -186,10 +186,16 @@ func buildTranche(in trancheInputs) (*TranchePlan, error) {
 // floor(sum of its entitlements * targetTotal / program_cap). Several source addresses may bind
 // the same target; their entitlements are summed before rounding.
 func trancheTargets(m *Manifest, targetTotal int64) (map[string]int64, error) {
+	if m == nil || m.Policy.ProgramCapArmoids <= 0 {
+		return nil, errors.New("manifest program_cap_armoids must be positive")
+	}
 	sums := make(map[string]*big.Int)
 	for _, e := range m.Entries {
 		if e.Status != StatusClaimed {
 			continue
+		}
+		if e.EntitlementArmoids < 0 {
+			return nil, fmt.Errorf("entry %s has negative entitlement", e.SourceAddress)
 		}
 		if sums[e.TargetAddress] == nil {
 			sums[e.TargetAddress] = new(big.Int)
