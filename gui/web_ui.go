@@ -1675,10 +1675,10 @@ function renderWalletManagerTable() {
     managedWallets.map(w => {
       const shortA = w.address.slice(0, 10) + '...' + w.address.slice(-6);
       const statePill = w.unlocked ? '<span class="status-pill unlocked">Unlocked</span>' : '<span class="status-pill">Locked</span>';
-      const switchBtn = w.is_active ? '<span class="status-pill">Active</span>' : '<button class="btn btn-sm" onclick="selectWallet1Click(\'' + escapeHTML(w.id) + '\')">Switch</button>';
+      const switchBtn = w.is_active ? '<span class="status-pill">Active</span>' : '<button type="button" class="btn btn-sm" data-action="select-wallet" data-wallet-id="' + escapeHTML(w.id) + '">Switch</button>';
       return '<tr><td><b>' + escapeHTML(w.label) + '</b></td><td class="mono">' + escapeHTML(shortA) + '</td><td>' + statePill + '</td>' +
         '<td style="display:flex;gap:6px;flex-wrap:wrap;">' + switchBtn +
-        '<button class="btn btn-outline btn-sm" onclick="renameManagedWallet(\'' + escapeHTML(w.id) + '\',\'' + escapeHTML(w.label) + '\')">Rename</button>' +
+        '<button type="button" class="btn btn-outline btn-sm" data-action="rename-wallet" data-wallet-id="' + escapeHTML(w.id) + '" data-wallet-label="' + escapeHTML(w.label) + '">Rename</button>' +
         '<a class="btn btn-outline btn-sm" href="/api/wallets/backup?id=' + encodeURIComponent(w.id) + '&token=' + encodeURIComponent(GUI_SESSION_TOKEN) + '">Backup</a>' +
         '</td></tr>';
     }).join('') + '</tbody></table></div>';
@@ -1969,7 +1969,7 @@ function renderOverviewRecentTx() {
     const kind = classifyRecord(r);
     const tx = r.tx || {};
     const dt = new Date((r.timestamp || 0) * 1000).toLocaleString();
-    return '<tr class="clickable" onclick="showTxDetailsByHash(\'' + escapeHTML(tx.hash || '') + '\')">' +
+    return '<tr class="clickable" data-tx-hash="' + escapeHTML(tx.hash || '') + '">' +
       '<td><b>' + escapeHTML(kind) + '</b></td>' +
       '<td class="mono">' + escapeHTML(formatArmx(tx.amount || 0)) + '</td>' +
       '<td>' + formatHeightBadge(r, kind) + '</td>' +
@@ -2028,7 +2028,7 @@ function renderTransactionsPage(page) {
       const tx = r.tx || {};
       const dt = new Date((r.timestamp || 0) * 1000).toLocaleString();
       const shortID = (tx.hash || '').slice(0, 18) + '...';
-      return '<tr class="clickable" onclick="showTxDetailsByHash(\'' + escapeHTML(tx.hash || '') + '\')">' +
+      return '<tr class="clickable" data-tx-hash="' + escapeHTML(tx.hash || '') + '">' +
         '<td><b>' + escapeHTML(kind) + '</b></td>' +
         '<td class="mono">' + escapeHTML(formatArmx(tx.amount || 0)) + '</td>' +
         '<td>' + formatHeightBadge(r, kind) + '</td>' +
@@ -2298,8 +2298,8 @@ async function loadContacts() {
   }
   tb.innerHTML = contactsList.map((c, idx) =>
     '<tr><td><b>' + escapeHTML(c.name) + '</b></td><td class="mono">' + escapeHTML(c.address) + '</td>' +
-    '<td style="display:flex;gap:6px;"><button class="btn btn-sm" onclick="useContactForSend(\'' + escapeHTML(c.address) + '\')">Send</button>' +
-    '<button class="btn btn-danger btn-sm" onclick="deleteContact(' + idx + ')">Delete</button></td></tr>'
+    '<td style="display:flex;gap:6px;"><button type="button" class="btn btn-sm" data-action="use-contact" data-contact-address="' + escapeHTML(c.address) + '">Send</button>' +
+    '<button type="button" class="btn btn-danger btn-sm" data-action="delete-contact" data-contact-index="' + idx + '">Delete</button></td></tr>'
   ).join('');
 }
 
@@ -2307,8 +2307,13 @@ async function addContact() {
   const name = document.getElementById('txtContactName').value.trim();
   const addr = document.getElementById('txtContactAddr').value.trim();
   if (!name || !addr) return;
-  contactsList.push({ name, address: addr, date_added: new Date().toISOString().slice(0, 10) });
-  await fetch('/api/addressbook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(contactsList) });
+  const nextContacts = contactsList.concat([{ name, address: addr, date_added: new Date().toISOString().slice(0, 10) }]);
+  const res = await fetch('/api/addressbook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nextContacts) });
+  if (!res.ok) {
+    alert(await res.text());
+    return;
+  }
+  contactsList = nextContacts;
   document.getElementById('txtContactName').value = '';
   document.getElementById('txtContactAddr').value = '';
   loadContacts();
@@ -2398,10 +2403,60 @@ async function loadPeerInspector() {
   if (badge) badge.innerText = activeCount + ' Active';
 }
 
-if (document.readyState === 'loading') {
-  window.addEventListener('DOMContentLoaded', bootstrapApplication);
-} else {
+let delegatedHandlersBound = false;
+function bindDelegatedEventHandlers() {
+  if (delegatedHandlersBound) return;
+  delegatedHandlersBound = true;
+
+  const walletWrap = document.getElementById('walletManagerList');
+  if (walletWrap) {
+    walletWrap.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn || !walletWrap.contains(btn)) return;
+      if (btn.dataset.action === 'select-wallet') {
+        selectWallet1Click(btn.dataset.walletId || '');
+      } else if (btn.dataset.action === 'rename-wallet') {
+        renameManagedWallet(btn.dataset.walletId || '', btn.dataset.walletLabel || '');
+      }
+    });
+  }
+
+  ['recentTxContainer', 'tbodyTransactions'].forEach((id) => {
+    const container = document.getElementById(id);
+    if (!container) return;
+    container.addEventListener('click', (e) => {
+      const row = e.target.closest('tr[data-tx-hash]');
+      if (!row || !container.contains(row)) return;
+      showTxDetailsByHash(row.dataset.txHash || '');
+    });
+  });
+
+  const contactsBody = document.getElementById('tbodyContacts');
+  if (contactsBody) {
+    contactsBody.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn || !contactsBody.contains(btn)) return;
+      if (btn.dataset.action === 'use-contact') {
+        useContactForSend(btn.dataset.contactAddress || '');
+      } else if (btn.dataset.action === 'delete-contact') {
+        const idx = Number(btn.dataset.contactIndex);
+        if (Number.isInteger(idx) && idx >= 0) {
+          deleteContact(idx);
+        }
+      }
+    });
+  }
+}
+
+function initGUIApp() {
+  bindDelegatedEventHandlers();
   bootstrapApplication();
+}
+
+if (document.readyState === 'loading') {
+  window.addEventListener('DOMContentLoaded', initGUIApp);
+} else {
+  initGUIApp();
 }
 </script>
 </body>
