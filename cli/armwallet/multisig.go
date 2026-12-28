@@ -25,7 +25,7 @@ Usage:
   armwallet multisig pubkey    -wallet <FILE>                              print this cosigner's public key
   armwallet multisig create    -m <M> -pubkey <HEX|@FILE> ... -out <FILE>  build a descriptor (2 <= M <= 3, M <= N <= 4)
   armwallet multisig propose   -descriptor <FILE> -to <ADDR> -amount <ARMX> -nonce <N> [-fee <ARMX>] -out <FILE>
-  armwallet multisig sign      -in <FILE> -wallet <FILE> -out <FILE> [-yes]
+  armwallet multisig sign      -in <FILE> -wallet <FILE> [-descriptor <FILE>] -out <FILE> [-yes]
   armwallet multisig combine   -in <FILE> -in <FILE> ... -out <FILE>       aggregate shares into the final transaction
   armwallet multisig broadcast -in <FILE> [-daemon <URL>]                  submit a combined transaction
 
@@ -81,11 +81,18 @@ func runMultisig(args []string, env multisigEnv) int {
 		return 2
 	}
 	explicit := false
+	rpcPassFlag := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "network" {
+		switch f.Name {
+		case "network":
 			explicit = true
+		case "rpcpassword":
+			rpcPassFlag = true
 		}
 	})
+	if rpcPassFlag && *rpcPass != "" {
+		fmt.Fprintln(env.stderr, "[!] Warning: passing -rpcpassword via CLI flag exposes secrets in process lists; prefer ARMX_RPC_PASSWORD env var.")
+	}
 	cliNet, err := selectMultisigNetwork(*network, explicit, *localMainnet)
 	if err != nil {
 		fmt.Fprintf(env.stderr, "[-] %v\n", err)
@@ -100,7 +107,7 @@ func runMultisig(args []string, env multisigEnv) int {
 	case "propose":
 		err = multisigPropose(env, *descriptorPath, *to, *amount, *fee, *nonce, *out)
 	case "sign":
-		err = multisigSign(env, inputs, *walletPath, *out, *yes)
+		err = multisigSign(env, inputs, *walletPath, *descriptorPath, *out, *yes)
 	case "combine":
 		err = multisigCombine(env, inputs, *out)
 	case "broadcast":
@@ -206,7 +213,11 @@ func multisigCreate(env multisigEnv, m int, pubkeyArgs []string, out string) err
 	if err := wallet.WriteMultisigJSON(out, df); err != nil {
 		return err
 	}
-	fmt.Fprintf(env.stdout, "[+] %d-of-%d multisig account on %s: %s\n", df.M, df.N, df.Network, df.Address)
+	fp, err := df.Fingerprint()
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(env.stdout, "[+] %d-of-%d multisig account on %s: %s (desc=%s)\n", df.M, df.N, df.Network, df.Address, fp[:16])
 	return nil
 }
 
@@ -229,6 +240,9 @@ func multisigPropose(env multisigEnv, descriptorPath, to, amountStr, feeStr stri
 		if fee, err = core.ParseArmxDecimal(feeStr); err != nil {
 			return fmt.Errorf("invalid -fee: %w", err)
 		}
+		if fee <= 0 {
+			return errors.New("invalid -fee: must be greater than 0")
+		}
 	}
 	spend, err := wallet.NewMultisigSpend(&df, to, amount, fee, nonce)
 	if err != nil {
@@ -249,7 +263,7 @@ func readSpend(path string) (*wallet.MultisigSpendFile, error) {
 	return &s, nil
 }
 
-func multisigSign(env multisigEnv, inputs []string, walletPath, out string, yes bool) error {
+func multisigSign(env multisigEnv, inputs []string, walletPath, descriptorPath, out string, yes bool) error {
 	if len(inputs) != 1 {
 		return errors.New("sign takes exactly one -in spend file")
 	}
@@ -259,6 +273,18 @@ func multisigSign(env multisigEnv, inputs []string, walletPath, out string, yes 
 	spend, err := readSpend(inputs[0])
 	if err != nil {
 		return err
+	}
+	if err := spend.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(descriptorPath) != "" {
+		var df wallet.MultisigDescriptorFile
+		if err := wallet.ReadMultisigJSON(descriptorPath, &df); err != nil {
+			return fmt.Errorf("read descriptor: %w", err)
+		}
+		if err := spend.VerifyDescriptor(&df); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(env.stdout, "[%s] Review before signing: %s\n", strings.ToUpper(core.GetActiveNetwork().Name), spend.Summary())
 	if !yes {
