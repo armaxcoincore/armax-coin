@@ -131,7 +131,7 @@ When connecting to `armcoind`, `armminer` supports three authentication mechanis
   From testnet block **20,000** (active), Proposal C6 narrows candidate block timestamps to at most **600 seconds (10 minutes)** ahead of the validating node's clock (down from the legacy 7,200s window), and `TxBinaryV1` binary block size accounting (`BlockBinarySizeActivationHeight = 20000`) expands 2 MB block capacity from **185** to **375 user ML-DSA-65 transactions**.
   - In solo mode `armminer` stamps every block with the template's `curtime` (or `mintime`, if later), never with the local clock: the daemon computes the target for that exact second, and under Armax-ASERT-AW the next second has a different target. It warns when the local clock differs from the node by more than 60 seconds (`ClockSkewWarnSeconds`). A template is mined until its `maxtime`, measured as elapsed time, and then replaced without a pause. `armcoind` (`/getblocktemplate`) clamps candidate timestamps within `maxFutureLimit - minTemplateTimestampSafetyBuffer` (`540s` post-fork).
   - If a candidate block timestamp approaches the 10-minute future ceiling, `futureLimitWaitWithMinTime` in `miner/miner.go` pauses mining for at most **5 seconds** at a time (`inheritedTipSafetyMargin`), which prevents honest miner starvation if competing miners mine `dt = 0` tips near `+600s`.
-  - **Operator Requirement:** Maintain active NTP clock synchronization (`timedatectl set-ntp true` on Linux, `w32tm /resync` on Windows). Stratum and remote miners stamp with host time and are not compensated by local RPC hooks.
+  - **Operator Requirement:** Maintain active NTP clock synchronization (`timedatectl set-ntp true` on Linux, `w32tm /resync` on Windows). This matters most on the machine that runs the node or the pool: solo miners stamp blocks with the time of the node, and pool miners with the `ntime` of the pool.
 
 ---
 
@@ -164,6 +164,12 @@ Verify that `"miner"` matches your address and `"merkle_root"` reflects the coin
   ./armminer -pool stratum+ssl://pool.example.com:3443 -user <YOUR_ARMX_ADDRESS>.worker1 -pass x -threads 4
   ```
   In v1.0.7 (`HIGH-05`), `set_difficulty` RPC parsing guards against `Inf` and `NaN` float values before integer conversion, preventing thread crashes during remote difficulty updates.
+- **Pool Addresses:** The default port is `3333`, and `3334` for TLS. An IPv6 address needs brackets when a port follows it: `stratum+tcp://[2001:db8::5]:3333`. Without a port, `2001:db8::5` works too.
+- **Failover (`-pool <first>,<second>,…`):** `armminer` starts hashing only after the pool has confirmed both `mining.subscribe` and `mining.authorize`. It moves on to the next pool, or connects again if there is only one, when the pool:
+  - does not confirm the worker within 15 seconds, or refuses it;
+  - sends neither valid work nor an answer to a share for 5 minutes;
+  - answers no share for 2 minutes while shares are being sent;
+  - does not read a message for 10 seconds, or closes the connection.
 - **Plaintext TCP Warning:** `armminer` prints a notice for every plaintext `stratum+tcp://` / `host:port` endpoint, and a warning when a non-default `-pass` (anything other than empty or `x`) would be sent unencrypted. Prefer `stratum+ssl://` when the pool offers it.
 - **Operational Boundary:** External Stratum mining pool software is operated independently outside this repository. Operators and miners should confirm TLS certificates and pool difficulty settings before sustained production deployment.
 
@@ -174,6 +180,17 @@ Pool software that serves `armminer` must follow these field rules. All miners o
 | Field | Direction | Contract |
 |---|---|---|
 | `extraNonce1` (`mining.subscribe` result `[1]`) | pool → miner | Hex string, **unique per connection**, value **below `0x100000` (2^20)**. It selects the miner's nonce partition (bits 32–51). Larger values are reduced to their low 20 bits and can map two miners onto the same partition; `armminer` warns when it receives one. A missing or non-hex value makes `armminer` pick a random partition, which may overlap other miners. |
-| `ntime` (`mining.notify` param `[5]`) | both | Unix seconds in **hexadecimal**, optional `0x` prefix. Decimal is not accepted, because every decimal string is also valid hex; an unparseable value falls back to the miner's clock. `armminer` returns the same hex value on submit. |
+| Job ID (`mining.notify` param `[0]`) | both | 1 to 128 printable ASCII characters without spaces. The same ID with other parameters is new work; an exact repetition is ignored. |
+| `prevHash`, `merkleRoot` (params `[1]`, `[2]`) | pool → miner | Exactly 64 **lowercase** hex characters each. |
+| Pool address (param `[3]`) | pool → miner | A valid address of the network that the miner runs on, in lowercase. |
+| Network target (param `[4]`) | pool → miner | Hex, at most 64 characters. Send all 64 lowercase characters, as in the block header, because the text itself is hashed. |
+| `ntime` (`mining.notify` param `[5]`) | both | **Required.** Unix seconds in **hexadecimal**, optional `0x` prefix. Decimal is not accepted, because every decimal string is also valid hex. `armminer` returns the same hex value on submit. |
+| Clean flag (param `[6]`) | pool → miner | `true`: the pool takes no more shares of earlier jobs, and `armminer` drops those it has not sent yet. `false`: they are still sent. |
+| Height (param `[7]`) | pool → miner | **Required.** Height of the block being mined, 1 or more. |
+| Share difficulty (`mining.set_difficulty` param `[0]`) | pool → miner | Above 0. At `1/16` every hash is a share, so lower values count as `1/16`. |
 | `nonce` (`mining.submit` param `[4]`) | miner → pool | `0x`-prefixed hex, always **below 2^52**, so it stays exact when a pool or explorer handles it as an IEEE-754 double (the `< 2^53` serialization contract kept since `v1.0.11`). Layout: bits 32–51 `extraNonce1` partition, bits 20–31 per-job sequence, bits 0–19 worker search. |
 | `extraNonce2` (`mining.submit` param `[2]`) | miner → pool | 8-hex-digit share counter. It is **not** part of the block header and does not widen the search space. |
+
+`armminer` ignores a `mining.notify` that breaks these rules and prints the reason.
+
+A connection sends at most 200 shares per second. When the difficulty is so low that more are found, the rest is dropped and counted as `not sent` in the statistics line; hashing never waits for the pool. A hash that meets the network target is a block: it is sent before all other shares, even when the share difficulty is higher than the difficulty of the network. A pool should therefore accept it.

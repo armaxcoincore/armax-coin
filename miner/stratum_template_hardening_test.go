@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"fmt"
 	"math"
-	"math/big"
 	"strings"
 	"testing"
 
@@ -31,35 +30,93 @@ func TestMiner_FloatDifficultyToTargetEdgeCases(t *testing.T) {
 }
 
 func TestStratum_ParseNotifyValidation(t *testing.T) {
-	validTargetHex := core.DifficultyToTarget(1).Text(16)
-	overMaxHex := new(big.Int).Add(core.MaxTarget256, big.NewInt(1)).Text(16)
+	useTestnet(t)
+	const jobID, prevHash, merkleRoot, address, target, ntime, clean, height, algo = 0, 1, 2, 3, 4, 5, 6, 7, 8
+	hash := strings.Repeat("0a", 32)
+	valid := func() []interface{} {
+		return []interface{}{"job_42", hash, hash, core.TestnetGenesisMiner, fmt.Sprintf("%064x", core.DifficultyToTarget(1)), "671f8c00", false, 42.0, "armaxhash-v2"}
+	}
 
-	invalidCases := []struct {
-		name   string
-		params []interface{}
+	want := StratumJob{
+		JobID: "job_42", PrevHash: hash, MerkleRoot: hash, PoolAddress: core.TestnetGenesisMiner,
+		Target: fmt.Sprintf("%064x", core.DifficultyToTarget(1)), Timestamp: 0x671f8c00, Height: 42, PoWAlgo: "armaxhash-v2",
+	}
+	want.networkTarget, _ = bigIntToTargetBytes32(core.DifficultyToTarget(1))
+	if job, err := parseStratumNotify(valid()); err != nil || *job != want {
+		t.Fatalf("parseStratumNotify = %+v, %v; want %+v", job, err, want)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		field int
+		value interface{}
+		want  string // part of the error; "" means that the value is accepted
 	}{
-		{"too_few_params", []interface{}{"j1", "prev", "mr", "armx1...", validTargetHex}},
-		{"blank_prevhash", []interface{}{"j1", "   ", "mr", "armx1...", validTargetHex, "1700000000"}},
-		{"invalid_hex_target", []interface{}{"j1", "prev", "mr", "armx1...", "zzzz", "1700000000"}},
-		{"zero_target", []interface{}{"j1", "prev", "mr", "armx1...", "0", "1700000000"}},
-		{"over_max_target", []interface{}{"j1", "prev", "mr", "armx1...", overMaxHex, "1700000000"}},
-		{"negative_height", []interface{}{"j1", "prev", "mr", "armx1...", validTargetHex, "1700000000", true, float64(-1)}},
-	}
+		{"height as text", height, "42", ""},
+		{"no clean flag", clean, nil, ""},
+		{"no algorithm", algo, nil, ""},
+		{"target without leading zeros", target, core.DifficultyToTarget(1).Text(16), ""},
 
-	for _, tc := range invalidCases {
-		if job, err := parseStratumNotify(tc.params); err == nil {
-			t.Fatalf("parseStratumNotify(%s) expected error, got %+v", tc.name, job)
-		}
-	}
+		{"empty job ID", jobID, "", "job ID"},
+		{"numeric job ID", jobID, 7.0, "job ID"},
+		{"job ID with a line break", jobID, "job\n[2026] fake line", "job ID"},
+		{"job ID with an escape sequence", jobID, "job\x1b[2J", "job ID"},
+		{"job ID with a space", jobID, "job 42", "job ID"},
+		{"job ID outside ASCII", jobID, "jöb", "job ID"},
+		{"long job ID", jobID, strings.Repeat("j", maxStratumJobIDLength+1), "job ID"},
 
-	job, err := parseStratumNotify([]interface{}{
-		"job-42", "abc123prev", "mr456", "armx1pool", validTargetHex, "1700000000", true, float64(42), "armaxhash-v2",
-	})
-	if err != nil {
-		t.Fatalf("parseStratumNotify valid failed: %v", err)
+		{"blank previous hash", prevHash, "   ", "hashes"},
+		{"short previous hash", prevHash, "0a", "hashes"},
+		{"uppercase previous hash", prevHash, strings.ToUpper(hash), "hashes"},
+		{"previous hash with a separator", prevHash, hash[:40] + ":" + hash[41:], "hashes"},
+		{"merkle root with more fields", merkleRoot, hash + ":" + core.GenesisMiner, "hashes"},
+		{"merkle root with a separator", merkleRoot, hash[:10] + ":" + hash[11:], "hashes"},
+		{"no merkle root", merkleRoot, nil, "hashes"},
+
+		{"empty address", address, "", "pool address"},
+		{"address with a wrong checksum", address, core.TestnetGenesisMiner[:len(core.TestnetGenesisMiner)-1] + "q", "pool address"},
+		{"address with a nonce", address, core.TestnetGenesisMiner + ":7", "pool address"},
+		{"uppercase address", address, strings.ToUpper(core.TestnetGenesisMiner), "pool address"},
+
+		{"target is not hex", target, "zzzz", "target"},
+		{"target with a prefix", target, "0xffff", "target"},
+		{"target with a sign", target, "+ffff", "target"},
+		{"negative target", target, "-ffff", "target"},
+		{"target with a space", target, " ffff", "target"},
+		{"zero target", target, "0", "target"},
+		{"target above 256 bits", target, "1" + strings.Repeat("0", 64), "target"},
+		{"long target", target, "0" + strings.Repeat("f", 64), "target"},
+		{"no target", target, nil, "target"},
+
+		{"no ntime", ntime, "", "ntime"},
+		{"ntime is not hex", ntime, "12:00", "ntime"},
+		{"ntime as a number", ntime, 1730120704.0, "ntime"},
+		{"zero ntime", ntime, "0", "ntime"},
+
+		{"zero height", height, 0.0, "height"},
+		{"negative height", height, -1.0, "height"},
+		{"fractional height", height, 42.5, "height"},
+		{"height above the int range", height, 1e300, "height"},
+		{"height as other text", height, "42x", "height"},
+		{"no height", height, nil, "height"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := valid()
+			params[tc.field] = tc.value
+			job, err := parseStratumNotify(params)
+			if tc.want == "" && err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("job = %+v, err = %v; want an error about %q", job, err, tc.want)
+			}
+			if err != nil && strings.ContainsFunc(err.Error(), func(r rune) bool { return r < ' ' || r == 0x7f }) {
+				t.Fatalf("the error passes control characters on: %q", err)
+			}
+		})
 	}
-	if job.JobID != "job-42" || job.Height != 42 || !job.CleanJobs {
-		t.Fatalf("unexpected parsed stratum job: %+v", job)
+	if job, err := parseStratumNotify(valid()[:height]); err == nil {
+		t.Fatalf("a message without a height was accepted: %+v", job)
 	}
 }
 
