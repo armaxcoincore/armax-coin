@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,10 +16,54 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/core/pqsig"
 	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/node"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
+
+// loadDaemonMinerAddressFromKeystore reads the default keystore file within wallet.MaxKeystoreFileSize
+// and validates its network, Bech32 address, and public key binding before returning the address.
+func loadDaemonMinerAddressFromKeystore(walletPath string) (string, error) {
+	f, err := os.Open(walletPath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, wallet.MaxKeystoreFileSize+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) > wallet.MaxKeystoreFileSize {
+		return "", fmt.Errorf("keystore file exceeds %d bytes", wallet.MaxKeystoreFileSize)
+	}
+
+	var ks wallet.KeystoreFile
+	if err := json.Unmarshal(data, &ks); err != nil {
+		return "", err
+	}
+	if ks.Network != "" && ks.Network != core.NetworkID() {
+		return "", fmt.Errorf("keystore belongs to network %q, active network is %q", ks.Network, core.NetworkID())
+	}
+	if !core.ValidateAddress(ks.Address) {
+		return "", fmt.Errorf("keystore address %q is invalid for active network %s", ks.Address, core.NetworkID())
+	}
+	if ks.Version >= wallet.KeystoreVersionV2 && ks.PublicKey == "" {
+		return "", errors.New("v2 keystore is missing public_key metadata")
+	}
+	if ks.PublicKey != "" {
+		pubBytes, err := hex.DecodeString(ks.PublicKey)
+		if err != nil {
+			return "", fmt.Errorf("invalid keystore public_key hex: %w", err)
+		}
+		derived, err := core.PubToAddress(pqsig.SigAlgMLDSA65, pubBytes)
+		if err != nil || derived != ks.Address {
+			return "", errors.New("keystore public_key does not match its address")
+		}
+	}
+	return ks.Address, nil
+}
 
 func main() {
 	networkFlag := flag.String("network", "testnet", "Network profile to run (testnet, mainnet) [C-33, L4-1]")
@@ -633,45 +679,25 @@ func main() {
 			}
 		}
 
-		// Launch background mining worker if enabled
+		// Resolve and validate the background miner address before starting the daemon.
+		// The background mining loop itself runs inside node.RunServerWithConfig so it can
+		// check P2P sync status, relay newly mined blocks, and stop cleanly on shutdown.
 		if cfg.EnableMining {
-			minerAddr := cfg.MinerAddress
-			if minerAddr == "" {
+			if cfg.MinerAddress == "" {
 				walletPath := wallet.GetDefaultWalletPathForNetwork(networkChoice)
-				if fileData, err := os.ReadFile(walletPath); err == nil {
-					var ks struct {
-						Address string `json:"address"`
-					}
-					if json.Unmarshal(fileData, &ks) == nil && ks.Address != "" {
-						minerAddr = ks.Address
-					}
+				addr, err := loadDaemonMinerAddressFromKeystore(walletPath)
+				if err == nil {
+					cfg.MinerAddress = addr
+				} else if !os.IsNotExist(err) {
+					fmt.Printf("[!] Ignoring invalid default miner keystore %s: %v\n", walletPath, err)
 				}
 			}
-			if minerAddr != "" {
-				fmt.Printf("[+] Automated background CPU miner active for address: %s\n", minerAddr)
-				go func() {
-					delay := time.Duration(cfg.MiningDelayMS) * time.Millisecond
-					if delay < 500*time.Millisecond {
-						delay = 2000 * time.Millisecond
-					}
-					for {
-						time.Sleep(delay)
-						b, err := bc.MineBlockWithErr(minerAddr)
-						if err != nil {
-							fmt.Printf("[Miner] [-] Mining round error: %v\n", err)
-							continue
-						}
-						// Read reward from the coinbase tx (b.Transactions[0]) rather than
-						// calling bc.GetBlockReward(b.Index) which reads bc.Chain without a lock.
-						var rewardAmt int64 = 0
-						if len(b.Transactions) > 0 {
-							rewardAmt = b.Transactions[0].Amount
-						}
-						fmt.Printf("[Miner] [OK] Block #%d mined! Reward: %s\n", b.Index, core.FormatArmxDecimal(rewardAmt))
-					}
-				}()
-			} else {
+			if cfg.MinerAddress == "" {
 				fmt.Println("[!] Mining enabled but no miner address configured. Skipping background miner.")
+				cfg.EnableMining = false
+			} else if !core.ValidateAddress(cfg.MinerAddress) {
+				fmt.Printf("[!] Invalid miner address %q for network %s. Skipping background miner.\n", cfg.MinerAddress, core.NetworkID())
+				cfg.EnableMining = false
 			}
 		}
 
