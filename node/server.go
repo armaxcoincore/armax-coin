@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -1393,7 +1394,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 			"difficulty_ratio":        diffRatio,
 			"difficulty_hashes":       hashesPerBlock.String(),
 			"difficulty_formatted":    diffFormatted,
-			"networkhashps":           networkHashPS.Int64(),
+			"networkhashps":           clampBigIntToInt64(networkHashPS),
 			"networkhashps_formatted": netHpsFormatted,
 			"daa_engine":              daaEngine,
 			"target":                  fmt.Sprintf("%064x", target),
@@ -1427,7 +1428,7 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"networkhashps": networkHashPS.Int64(),
+			"networkhashps": clampBigIntToInt64(networkHashPS),
 		})
 	})
 
@@ -2178,6 +2179,98 @@ func shutdownServerSafely(server *http.Server, peerServer *PeerServer, limiter *
 	return true, nil
 }
 
+// clampBigIntToInt64 converts a non-negative *big.Int to int64, clamping values below 0 to 0
+// and values above math.MaxInt64 to math.MaxInt64 so JSON fields never wrap on overflow.
+func clampBigIntToInt64(v *big.Int) int64 {
+	if v == nil || v.Sign() <= 0 {
+		return 0
+	}
+	if !v.IsInt64() {
+		return math.MaxInt64
+	}
+	return v.Int64()
+}
+
+// startBackgroundMiner launches the daemon's built-in CPU miner when cfg.EnableMining is set
+// with a valid address, returning a channel closed once the worker exits.
+func startBackgroundMiner(ctx context.Context, bc *core.Blockchain, peerServer *PeerServer, cfg *Config) <-chan struct{} {
+	done := make(chan struct{})
+	if cfg == nil || !cfg.EnableMining || bc == nil {
+		close(done)
+		return done
+	}
+	minerAddr := strings.TrimSpace(cfg.MinerAddress)
+	if minerAddr == "" || !core.ValidateAddress(minerAddr) {
+		fmt.Println("[!] Mining enabled but no valid miner address configured. Skipping background miner.")
+		close(done)
+		return done
+	}
+	delay := time.Duration(cfg.MiningDelayMS) * time.Millisecond
+	if delay < 500*time.Millisecond {
+		delay = 2000 * time.Millisecond
+	}
+	fmt.Printf("[+] Automated background CPU miner active for address: %s\n", minerAddr)
+	go func() {
+		defer close(done)
+		runBackgroundMiner(ctx, bc, peerServer, minerAddr, delay)
+	}()
+	return done
+}
+
+// runBackgroundMiner mines blocks only while the P2P node reports Synced, relays every mined
+// block to connected peers, and exits promptly when ctx is cancelled.
+func runBackgroundMiner(ctx context.Context, bc *core.Blockchain, peerServer *PeerServer, minerAddr string, delay time.Duration) {
+	if bc == nil || minerAddr == "" || !core.ValidateAddress(minerAddr) {
+		return
+	}
+	if delay <= 0 {
+		delay = 50 * time.Millisecond
+	}
+	waitingForSync := false
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		if peerServer != nil {
+			syncSt := peerServer.GetSyncStatus()
+			if !syncSt.Synced {
+				if !waitingForSync {
+					core.LogInfo(core.LogCategoryMiner, "Background miner paused while P2P node is syncing (%s)", syncSt.Reason)
+					waitingForSync = true
+				}
+				continue
+			}
+			waitingForSync = false
+		}
+
+		b, err := bc.MineBlockContext(ctx, minerAddr)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			fmt.Printf("[Miner] [-] Mining round error: %v\n", err)
+			continue
+		}
+
+		if peerServer != nil {
+			peerServer.RelayBlock(b, "")
+		}
+
+		// Read reward from the coinbase tx (b.Transactions[0]) rather than
+		// calling bc.GetBlockReward(b.Index) which reads bc.Chain without a lock.
+		var rewardAmt int64 = 0
+		if len(b.Transactions) > 0 {
+			rewardAmt = b.Transactions[0].Amount
+		}
+		fmt.Printf("[Miner] [OK] Block #%d mined! Reward: %s\n", b.Index, core.FormatArmxDecimal(rewardAmt))
+	}
+}
+
 // RunServerWithConfig initializes and runs the P2P engine and HTTP RPC daemon using Config [N-18].
 // It blocks until the server stops and returns an error on startup or serve failure.
 func RunServerWithConfig(bc *core.Blockchain, cfg *Config) error {
@@ -2215,6 +2308,21 @@ func RunServerWithConfig(bc *core.Blockchain, cfg *Config) error {
 	}
 	server := newRPCHTTPServer(net.JoinHostPort(bindHost, bindPort), handler)
 
+	minerCtx, cancelMiner := context.WithCancel(context.Background())
+	minerDone := startBackgroundMiner(minerCtx, bc, peerServer, cfg)
+	stopBackgroundMiner := func(timeout time.Duration) {
+		cancelMiner()
+		if timeout <= 0 {
+			return
+		}
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		select {
+		case <-minerDone:
+		case <-t.C:
+		}
+	}
+
 	// Graceful Shutdown (SIGINT, SIGTERM)
 	stopChan := make(chan os.Signal, 1)
 	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
@@ -2222,6 +2330,7 @@ func RunServerWithConfig(bc *core.Blockchain, cfg *Config) error {
 	go func() {
 		<-stopChan
 		fmt.Println("\n[!] Shutdown signal received. Initiating graceful shutdown...")
+		stopBackgroundMiner(3 * time.Second)
 		drained, err := ShutdownServerSafely(server, peerServer, limiter, bc, 5*time.Second)
 		if !drained {
 			fmt.Printf("[-] Server shutdown aborted cleanly with active handlers: %v\n", err)
@@ -2243,6 +2352,7 @@ func RunServerWithConfig(bc *core.Blockchain, cfg *Config) error {
 		serveErr = server.ListenAndServe()
 	}
 	if serveErr != nil && serveErr != http.ErrServerClosed {
+		stopBackgroundMiner(3 * time.Second)
 		if peerServer != nil {
 			peerServer.Stop()
 		}
@@ -2251,6 +2361,7 @@ func RunServerWithConfig(bc *core.Blockchain, cfg *Config) error {
 		}
 		return serveErr
 	}
+	stopBackgroundMiner(3 * time.Second)
 	return nil
 }
 
