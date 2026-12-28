@@ -139,22 +139,52 @@ func scanChain(dbPath string, policy *Policy) (*chainActivity, error) {
 		if b.Index == 0 || b.Index > policy.CutoffHeight {
 			return nil
 		}
+		// Sum non-coinbase transaction fees first so recycled fees are never credited as newly
+		// minted mining subsidy in solo rewards or pool payout ceilings.
+		var blockFees int64
 		for i := range b.Transactions {
 			tx := &b.Transactions[i]
-			var err error
 			if isCoinbaseSender(tx.Sender) {
-				act.solo[tx.Recipient], err = addArmoids(act.solo[tx.Recipient], tx.Amount)
-			} else {
-				act.transferIn[tx.Recipient], err = addArmoids(act.transferIn[tx.Recipient], tx.Amount)
-				if err == nil && pools[tx.Sender] {
-					h := tx.HashHex()
-					if _, dup := act.transfers[h]; dup {
-						return fmt.Errorf("transaction %s appears twice on the canonical chain", h)
-					}
-					act.transfers[h] = onChainTransfer{Height: b.Index, Sender: tx.Sender, Recipient: tx.Recipient, Amount: tx.Amount}
+				if tx.Amount < 0 {
+					return fmt.Errorf("block %d: negative amount", b.Index)
 				}
+				continue
 			}
-			if err != nil {
+			var err error
+			if blockFees, err = addArmoids(blockFees, tx.Fee); err != nil {
+				return fmt.Errorf("block %d: %w", b.Index, err)
+			}
+			if act.transferIn[tx.Recipient], err = addArmoids(act.transferIn[tx.Recipient], tx.Amount); err != nil {
+				return fmt.Errorf("block %d: %w", b.Index, err)
+			}
+			if pools[tx.Sender] {
+				h := tx.HashHex()
+				if _, dup := act.transfers[h]; dup {
+					return fmt.Errorf("transaction %s appears twice on the canonical chain", h)
+				}
+				act.transfers[h] = onChainTransfer{Height: b.Index, Sender: tx.Sender, Recipient: tx.Recipient, Amount: tx.Amount}
+			}
+		}
+		for i := range b.Transactions {
+			tx := &b.Transactions[i]
+			if !isCoinbaseSender(tx.Sender) {
+				continue
+			}
+			var credit int64
+			switch {
+			case i == 0:
+				// The miner coinbase pays block subsidy plus collected user fees; deduct user fees
+				// to match core.BlockMintedSubsidy and keep recycled coins out of solo entitlements.
+				if tx.Amount > blockFees {
+					credit = tx.Amount - blockFees
+				}
+			case i == 1 && tx.Signature == core.TreasuryRewardSignature:
+				credit = tx.Amount
+			default:
+				return fmt.Errorf("block %d: unexpected coinbase transaction at index %d", b.Index, i)
+			}
+			var err error
+			if act.solo[tx.Recipient], err = addArmoids(act.solo[tx.Recipient], credit); err != nil {
 				return fmt.Errorf("block %d: %w", b.Index, err)
 			}
 		}
@@ -336,6 +366,9 @@ func classify(p *Policy, act *chainActivity, poolPaid map[string]int64) ([]Entry
 // reserve capacity too, so resolving them later never overdraws the program.
 func applyCaps(entries []Entry, p *Policy) (Totals, error) {
 	var t Totals
+	if p.WalletCapArmoids <= 0 || p.ProgramCapArmoids <= 0 || p.WalletCapArmoids > p.ProgramCapArmoids {
+		return t, errors.New("policy caps must be positive and wallet_cap_armoids must not exceed program_cap_armoids")
+	}
 	total := new(big.Int)
 	for i := range entries {
 		e := &entries[i]
@@ -493,12 +526,12 @@ func checkEntryInvariants(e *Entry, targetNetworkID string) error {
 			return errors.New("status none must carry no entitlement or target")
 		}
 	case StatusClaimed:
-		if e.Category == CategoryPending || e.EntitlementArmoids == 0 {
-			return errors.New("claimed entries must be eligible with an entitlement")
+		if e.Category == CategoryPending || e.EntitlementArmoids <= 0 {
+			return errors.New("claimed entries must be eligible with a positive entitlement")
 		}
 	case StatusUnclaimed, StatusClaimConflict:
-		if e.Category == CategoryPending || e.EntitlementArmoids == 0 || e.TargetAddress != "" {
-			return errors.New("unclaimed or conflicting entries carry no target")
+		if e.Category == CategoryPending || e.EntitlementArmoids <= 0 || e.TargetAddress != "" {
+			return errors.New("unclaimed or conflicting entries carry a positive entitlement and no target")
 		}
 	default:
 		return fmt.Errorf("unknown status %q", e.Status)
@@ -561,7 +594,10 @@ func verifyManifest(m *Manifest) error {
 	if m.Version != ManifestVersion || m.Domain != ManifestDomain {
 		return errors.New("unsupported manifest version or domain")
 	}
-	if m.FinalityDepth < FinalityDepth || m.TipHeight < m.Policy.CutoffHeight+m.FinalityDepth {
+	if err := m.Policy.validateEmbedded(); err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	if m.FinalityDepth < FinalityDepth || m.TipHeight-m.FinalityDepth < m.Policy.CutoffHeight {
 		return errors.New("manifest snapshot is not final")
 	}
 	if m.Policy.Digest() != m.PolicySHA256 {
@@ -582,7 +618,8 @@ func verifyManifest(m *Manifest) error {
 	}
 	for i := range entries {
 		e := &entries[i]
-		if e.SoloArmoids < 0 || e.PoolPayoutArmoids < 0 || e.TransferInArmoids < 0 || e.EligibleArmoids < 0 {
+		if e.SoloArmoids < 0 || e.PoolPayoutArmoids < 0 || e.TransferInArmoids < 0 || e.EligibleArmoids < 0 ||
+			e.CappedArmoids < 0 || e.ExcessArmoids < 0 || e.EntitlementArmoids < 0 {
 			return fmt.Errorf("entry %s has a negative amount", e.SourceAddress)
 		}
 		if err := checkEntryInvariants(e, m.Policy.TargetNetworkID); err != nil {

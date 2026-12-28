@@ -48,17 +48,18 @@ func newMigrationFixture(t *testing.T) *migrationFixture {
 	c.add(coinbase(a["pool"], armx(100))) // 4
 	f.poolTx["B1"] = c.transfer(a["pool"], a["poolB"], armx(40))
 	f.poolTx["C1"] = c.transfer(a["pool"], a["mixedC"], armx(20))
-	c.add(coinbase(a["devD"], armx(1)), f.poolTx["B1"], f.poolTx["C1"]) // 5
+	c.add(coinbase(a["devD"], armx(1)+f.poolTx["B1"].Fee+f.poolTx["C1"].Fee), f.poolTx["B1"], f.poolTx["C1"]) // 5
 	// A pool send that no ledger lists is an ordinary transfer.
 	f.poolTx["G1"] = c.transfer(a["pool"], a["transferG"], armx(10))
-	c.add(coinbase(a["mixedC"], armx(15)), f.poolTx["G1"])                                     // 6
-	c.add(coinbase(a["devD"], armx(50)))                                                       // 7
-	c.add(coinbase(a["pendingE"], armx(25)))                                                   // 8
-	c.add(coinbase(a["faucetF"], armx(80)), c.transfer(a["faucetF"], a["transferG"], armx(5))) // 9
-	c.add(coinbase(a["bigH"], armx(500)))                                                      // 10 = cutoff
-	c.add(coinbase(a["soloA"], armx(30)))                                                      // 11: after the cutoff
+	c.add(coinbase(a["mixedC"], armx(15)+f.poolTx["G1"].Fee), f.poolTx["G1"]) // 6
+	c.add(coinbase(a["devD"], armx(50)))                                      // 7
+	c.add(coinbase(a["pendingE"], armx(25)))                                  // 8
+	faucetTx := c.transfer(a["faucetF"], a["transferG"], armx(5))
+	c.add(coinbase(a["faucetF"], armx(80)+faucetTx.Fee), faucetTx) // 9
+	c.add(coinbase(a["bigH"], armx(500)))                          // 10 = cutoff
+	c.add(coinbase(a["soloA"], armx(30)))                          // 11: after the cutoff
 	f.poolTx["B2"] = c.transfer(a["pool"], a["poolB"], armx(5))
-	c.add(coinbase(a["pool"], armx(1)), f.poolTx["B2"]) // 12: after the cutoff
+	c.add(coinbase(a["pool"], armx(1)+f.poolTx["B2"].Fee), f.poolTx["B2"]) // 12: after the cutoff
 	c.padTo(testCutoff + FinalityDepth)
 	f.db = c.write(t)
 
@@ -542,4 +543,260 @@ func TestCLI_EndToEndWithFiles(t *testing.T) {
 	if code := run([]string{"reconcile", "-db", f.db, "-policy", policyPath, "-out", filepath.Join(dir, "x.json"), "stray"}, &stdout, &stderr); code == 0 {
 		t.Fatal("positional arguments must be rejected")
 	}
+}
+
+func TestReconcile_ExcludesTransactionFeesFromCoinbaseCredits(t *testing.T) {
+	core.LockNetworkForTesting(t)
+	if err := core.SetNetwork("testnet"); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("recycled self-transfer fees do not inflate solo rewards", func(t *testing.T) {
+		faucet := addrOn(t, testKey(t, "fee-faucet"), "")
+		miner := addrOn(t, testKey(t, "fee-miner"), "")
+		feeOnly := addrOn(t, testKey(t, "fee-only"), "")
+
+		c := newTestChain()
+		// Miner receives non-eligible faucet coins, then recycles them as high fees across blocks.
+		fund := c.transfer(faucet, miner, armx(500))
+		c.add(coinbase(faucet, armx(60)+fund.Fee), fund) // 1
+
+		for i := 0; i < 3; i++ {
+			recycle := c.transfer(miner, miner, 1)
+			recycle.Fee = armx(200)
+			// Real coinbase pays 60 ARMX subsidy plus the 200 ARMX recycled fee.
+			c.add(coinbase(miner, armx(60)+recycle.Fee), recycle)
+		}
+
+		// A coinbase claiming no more than collected fees must credit zero mined subsidy.
+		burnTx := c.transfer(faucet, feeOnly, 1)
+		burnTx.Fee = armx(50)
+		c.add(coinbase(feeOnly, armx(50)), burnTx)
+
+		c.padTo(testCutoff + FinalityDepth)
+		p := testPolicy(t, Policy{
+			CutoffHeight:      testCutoff,
+			WalletCapArmoids:  armx(1000),
+			ProgramCapArmoids: armx(5000),
+			FaucetAddresses:   []string{faucet},
+		})
+		m, err := reconcile(reconcileInputs{DBPath: c.write(t), Policy: p})
+		if err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		gotMiner := entryFor(t, m, miner)
+		if gotMiner.SoloArmoids != armx(180) || gotMiner.EligibleArmoids != armx(180) {
+			t.Fatalf("miner solo must count only 3*60 ARMX subsidy, got %+v", gotMiner)
+		}
+		gotFeeOnly := entryFor(t, m, feeOnly)
+		if gotFeeOnly.SoloArmoids != 0 || gotFeeOnly.Category != CategoryTransferOnly || gotFeeOnly.EntitlementArmoids != 0 {
+			t.Fatalf("fee-only coinbase must not create eligibility, got %+v", gotFeeOnly)
+		}
+		if err := verifyManifest(m); err != nil {
+			t.Fatalf("verifyManifest: %v", err)
+		}
+	})
+
+	t.Run("collected fees do not raise pool payout ceiling", func(t *testing.T) {
+		poolKey := testKey(t, "fee-pool")
+		opKey := testKey(t, "fee-pool-op")
+		workerKey := testKey(t, "fee-pool-worker")
+		poolAddr := addrOn(t, poolKey, "")
+		workerAddr := addrOn(t, workerKey, "")
+
+		c := newTestChain()
+		// Pool mines 10 ARMX subsidy plus 50 ARMX collected fees (60 ARMX raw coinbase).
+		highFee := c.transfer(workerAddr, poolAddr, 1)
+		highFee.Fee = armx(50)
+		c.add(coinbase(poolAddr, armx(10)+highFee.Fee), highFee) // 1
+		payout := c.transfer(poolAddr, workerAddr, armx(20))
+		c.add(coinbase(workerAddr, armx(1)+payout.Fee), payout) // 2
+		c.padTo(testCutoff + FinalityDepth)
+
+		p := testPolicy(t, Policy{
+			CutoffHeight:      testCutoff,
+			WalletCapArmoids:  armx(100),
+			ProgramCapArmoids: armx(1000),
+			Pools:             []PoolPolicy{{Address: poolAddr, OperatorPublicKeys: []string{hexKey(opKey)}}},
+		})
+		l := mustLedger(t, opKey, PoolLedgerManifest{
+			PoolAddress: poolAddr,
+			StartHeight: 1,
+			EndHeight:   testCutoff,
+			Payouts:     []PoolPayout{{Height: 2, TxHash: payout.HashHex(), Recipient: workerAddr, Amount: armx(20)}},
+		})
+		_, err := reconcile(reconcileInputs{DBPath: c.write(t), Policy: p, Ledgers: []*SignedPoolLedger{l}})
+		if err == nil || !strings.Contains(err.Error(), "exceed its coinbase") {
+			t.Fatalf("pool payout above net subsidy must be refused, got %v", err)
+		}
+	})
+
+	t.Run("treasury coinbase at tx[1] keeps its subsidy while user fees deduct from tx[0]", func(t *testing.T) {
+		minerAddr := addrOn(t, testKey(t, "split-miner"), "")
+		treasuryAddr := addrOn(t, testKey(t, "split-treasury"), "")
+		senderAddr := addrOn(t, testKey(t, "split-sender"), "")
+
+		c := newTestChain()
+		userTx := c.transfer(senderAddr, minerAddr, armx(5))
+		userTx.Fee = armx(7)
+		tc := coinbase(treasuryAddr, armx(12))
+		tc.Signature = core.TreasuryRewardSignature
+		c.add(coinbase(minerAddr, armx(48)+userTx.Fee), tc, userTx)
+		c.padTo(testCutoff + FinalityDepth)
+
+		p := testPolicy(t, Policy{
+			CutoffHeight:      testCutoff,
+			WalletCapArmoids:  armx(100),
+			ProgramCapArmoids: armx(1000),
+			ExcludedAddresses: []string{treasuryAddr},
+		})
+		m, err := reconcile(reconcileInputs{DBPath: c.write(t), Policy: p})
+		if err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if got := entryFor(t, m, minerAddr).SoloArmoids; got != armx(48) {
+			t.Fatalf("miner solo got %d, want %d", got, armx(48))
+		}
+		if got := entryFor(t, m, treasuryAddr).SoloArmoids; got != armx(12) {
+			t.Fatalf("treasury solo got %d, want %d", got, armx(12))
+		}
+	})
+
+	t.Run("unexpected coinbase at non-zero index is rejected", func(t *testing.T) {
+		minerAddr := addrOn(t, testKey(t, "stray-cb-miner"), "")
+		c := newTestChain()
+		c.add(coinbase(minerAddr, armx(10)), coinbase(minerAddr, armx(10)))
+		c.padTo(testCutoff + FinalityDepth)
+		p := testPolicy(t, Policy{CutoffHeight: testCutoff, WalletCapArmoids: armx(100), ProgramCapArmoids: armx(1000)})
+		if _, err := reconcile(reconcileInputs{DBPath: c.write(t), Policy: p}); err == nil || !strings.Contains(err.Error(), "unexpected coinbase") {
+			t.Fatalf("expected unexpected coinbase error, got %v", err)
+		}
+	})
+}
+
+func TestManifestVerify_RejectsInvalidAndUnnormalizedPolicy(t *testing.T) {
+	core.LockNetworkForTesting(t)
+	if err := core.SetNetwork("testnet"); err != nil {
+		t.Fatal(err)
+	}
+	f := newMigrationFixture(t)
+	base, err := reconcile(reconcileInputs{
+		DBPath:  f.db,
+		Policy:  f.policy(t, armx(100), armx(1000)),
+		Ledgers: []*SignedPoolLedger{mustLedger(t, f.poolKey, f.ledger)},
+		Claims:  f.claims(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cloneManifest := func(src *Manifest) Manifest {
+		var cp Manifest
+		data, err := json.Marshal(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &cp); err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+
+	reseal := func(m *Manifest) {
+		m.PolicySHA256 = m.Policy.Digest()
+		root, err := entriesRoot(m.Entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.EntriesMerkleRoot = root
+	}
+
+	t.Run("zero program cap with negative wallet cap is rejected", func(t *testing.T) {
+		m := cloneManifest(base)
+		m.Policy.ProgramCapArmoids = 0
+		m.Policy.WalletCapArmoids = -1
+		// Craft matching negative entitlements and totals so only policy/sign validation catches it.
+		var totalCapped, claimed, unclaimed, escrow int64
+		for i := range m.Entries {
+			e := &m.Entries[i]
+			if !isEligibleCategory(e.Category) {
+				continue
+			}
+			e.CappedArmoids = -1
+			e.ExcessArmoids = e.EligibleArmoids + 1
+			e.EntitlementArmoids = -1
+			totalCapped += -1
+			switch e.Status {
+			case StatusClaimed:
+				claimed += -1
+			case StatusUnclaimed:
+				unclaimed += -1
+			case StatusClaimConflict, StatusPending:
+				escrow += -1
+			}
+		}
+		m.Totals = Totals{
+			ReservedArmoids:    totalCapped,
+			ClaimedArmoids:     claimed,
+			UnclaimedArmoids:   unclaimed,
+			EscrowArmoids:      escrow,
+			CappedTotalArmoids: totalCapped,
+		}
+		reseal(&m)
+		if err := verifyManifest(&m); err == nil {
+			t.Fatal("manifest with zero program_cap_armoids and negative wallet_cap_armoids must be rejected")
+		}
+	})
+
+	t.Run("zero program cap with empty entries is rejected", func(t *testing.T) {
+		m := cloneManifest(base)
+		m.Policy.ProgramCapArmoids = 0
+		m.Entries = []Entry{}
+		m.Totals = Totals{}
+		reseal(&m)
+		if err := verifyManifest(&m); err == nil {
+			t.Fatal("manifest with zero program_cap_armoids must be rejected")
+		}
+	})
+
+	t.Run("wallet cap exceeding program cap is rejected", func(t *testing.T) {
+		m := cloneManifest(base)
+		m.Policy.WalletCapArmoids = m.Policy.ProgramCapArmoids + 1
+		reseal(&m)
+		if err := verifyManifest(&m); err == nil {
+			t.Fatal("manifest with wallet_cap_armoids > program_cap_armoids must be rejected")
+		}
+	})
+
+	t.Run("overlapping policy roles are rejected", func(t *testing.T) {
+		m := cloneManifest(base)
+		m.Policy.FaucetAddresses = append(m.Policy.FaucetAddresses, f.addr["devD"])
+		reseal(&m)
+		if err := verifyManifest(&m); err == nil {
+			t.Fatal("manifest with overlapping policy roles must be rejected")
+		}
+	})
+
+	t.Run("unnormalized unsorted policy is rejected", func(t *testing.T) {
+		m := cloneManifest(base)
+		extra := addrOn(t, testKey(t, "extra-excluded"), "")
+		if extra < f.addr["devD"] {
+			m.Policy.ExcludedAddresses = []string{f.addr["devD"], extra}
+		} else {
+			m.Policy.ExcludedAddresses = []string{extra, f.addr["devD"]}
+		}
+		reseal(&m)
+		if err := verifyManifest(&m); err == nil {
+			t.Fatal("manifest with unsorted policy lists must be rejected")
+		}
+	})
+
+	t.Run("unknown source network is rejected", func(t *testing.T) {
+		m := cloneManifest(base)
+		m.Policy.SourceNetworkID = "ARMX-UNKNOWN-9"
+		reseal(&m)
+		if err := verifyManifest(&m); err == nil {
+			t.Fatal("manifest with unknown source_network_id must be rejected")
+		}
+	})
 }
