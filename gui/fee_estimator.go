@@ -4,8 +4,41 @@ import (
 	"strings"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/core/pqsig"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
+
+// placeholderMLDSA65SigHex has the exact hex length of an ML-DSA-65 signature so fee estimation
+// can measure TxBinaryV1 and JSON serialized sizes without reading or invoking a private key.
+var placeholderMLDSA65SigHex = strings.Repeat("0", 2*pqsig.SignatureSize)
+
+// estimateMinMempoolFeeWithoutSigning computes the minimum relay fee for a standard ML-DSA-65
+// transaction using only public identity fields, avoiding any private-key access during estimation.
+func estimateMinMempoolFeeWithoutSigning(senderAddr, senderPub, recipient string, amount, nonce int64, nextBlockHeight int) int64 {
+	fallbackFee := core.CalculateMinMempoolFee(wallet.TypicalTxEffectiveSize(nextBlockHeight))
+	if senderAddr == "" || senderPub == "" {
+		return fallbackFee
+	}
+	dummy := core.Transaction{
+		Sender:    senderAddr,
+		SenderPub: senderPub,
+		Recipient: recipient,
+		Amount:    amount,
+		Fee:       fallbackFee,
+		Nonce:     nonce,
+		SigAlg:    pqsig.SigAlgMLDSA65,
+		Signature: placeholderMLDSA65SigHex,
+	}
+	minFee := core.CalculateMinMempoolFee(core.FeeEffectiveTxSize(&dummy, nextBlockHeight))
+	if dummy.Fee != minFee {
+		dummy.Fee = minFee
+		dummy.InvalidateCache()
+		if exactMin := core.CalculateMinMempoolFee(core.FeeEffectiveTxSize(&dummy, nextBlockHeight)); exactMin > minFee {
+			minFee = exactMin
+		}
+	}
+	return minFee
+}
 
 // FeeEstimateResponse exposes protocol-accurate fee tiers computed from core.MinRelayFee and tx size.
 type FeeEstimateResponse struct {
@@ -51,7 +84,7 @@ func ComputeGUIFeeEstimateAtHeight(w *wallet.Wallet, recipient string, amount in
 	}
 	minFee := core.CalculateMinMempoolFee(estBytes)
 
-	if w != nil && w.PrivateKey != nil {
+	if w != nil && w.Address != "" && w.PublicKey != "" {
 		dummy := core.Transaction{
 			Sender:    w.Address,
 			SenderPub: w.PublicKey,
@@ -59,26 +92,25 @@ func ComputeGUIFeeEstimateAtHeight(w *wallet.Wallet, recipient string, amount in
 			Amount:    amount,
 			Fee:       minFee,
 			Nonce:     0,
+			SigAlg:    pqsig.SigAlgMLDSA65,
+			Signature: placeholderMLDSA65SigHex,
 		}
-		if dummy.Sign(w.PrivateKey) == nil {
-			if binaryActive {
-				if binSz := dummy.BinarySize(); binSz > 0 {
-					estBytes = binSz
-				} else {
-					estBytes = dummy.Size()
-				}
+		if binaryActive {
+			if binSz := dummy.BinarySize(); binSz > 0 {
+				estBytes = binSz
 			} else {
 				estBytes = dummy.Size()
 			}
-			minFee = core.CalculateMinMempoolFee(estBytes)
-			if !binaryActive && dummy.Fee != minFee {
-				dummy.Fee = minFee
-				if dummy.Sign(w.PrivateKey) == nil {
-					estBytes = dummy.Size()
-					if exactMin := core.CalculateMinMempoolFee(estBytes); exactMin > minFee {
-						minFee = exactMin
-					}
-				}
+		} else {
+			estBytes = dummy.Size()
+		}
+		minFee = core.CalculateMinMempoolFee(estBytes)
+		if !binaryActive && dummy.Fee != minFee {
+			dummy.Fee = minFee
+			dummy.InvalidateCache()
+			estBytes = dummy.Size()
+			if exactMin := core.CalculateMinMempoolFee(estBytes); exactMin > minFee {
+				minFee = exactMin
 			}
 		}
 	}

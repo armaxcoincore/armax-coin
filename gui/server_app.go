@@ -1256,18 +1256,38 @@ func loadOrInitWallet() {
 	fmt.Printf("[!] No wallet keystore found at %s. Onboarding required.\n", walletFile)
 }
 
-func getActiveUnlockedWalletSnapshot() *wallet.Wallet {
+// isActiveWalletUnlocked reports whether the active wallet currently has an unlocked private key.
+func isActiveWalletUnlocked() bool {
 	unlockedMu.RLock()
 	defer unlockedMu.RUnlock()
 	if activeWalletID != "" {
 		if w := unlockedWallets[activeWalletID]; w != nil && w.PrivateKey != nil {
-			return w
+			return true
 		}
 	}
-	if activeWallet != nil && activeWallet.PrivateKey != nil {
-		return activeWallet
+	return activeWallet != nil && activeWallet.PrivateKey != nil
+}
+
+// snapshotActiveWalletPublic returns a value-copied Wallet containing only public identity fields
+// (Address and PublicKey) for the active unlocked wallet, so callers like fee estimation never
+// share a pointer with zeroizeAllUnlockedWallets.
+func snapshotActiveWalletPublic() *wallet.Wallet {
+	unlockedMu.RLock()
+	defer unlockedMu.RUnlock()
+	var w *wallet.Wallet
+	if activeWalletID != "" {
+		w = unlockedWallets[activeWalletID]
 	}
-	return nil
+	if w == nil {
+		w = activeWallet
+	}
+	if w == nil || w.PrivateKey == nil {
+		return nil
+	}
+	return &wallet.Wallet{
+		Address:   w.Address,
+		PublicKey: w.PublicKey,
+	}
 }
 
 func handleAppExit(w http.ResponseWriter, r *http.Request) {
@@ -1303,7 +1323,7 @@ func handleWalletInfo(w http.ResponseWriter, r *http.Request) {
 		// Do not leak wallet address until the startup passphrase has been verified
 		exposedAddr = ""
 	}
-	isUnlocked := getActiveUnlockedWalletSnapshot() != nil
+	isUnlocked := isActiveWalletUnlocked()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -1468,7 +1488,7 @@ func handleWalletsList(w http.ResponseWriter, r *http.Request) {
 			ID:        e.ID,
 			Label:     e.Label,
 			Address:   e.Address,
-			FilePath:  e.FilePath,
+			FilePath:  RedactLocalPaths(e.FilePath),
 			CreatedAt: e.CreatedAt,
 			IsActive:  e.ID == curID,
 			Unlocked:  isUnl,
@@ -2165,7 +2185,7 @@ func handleFeeEstimate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	est := ComputeGUIFeeEstimateAtHeight(
-		getActiveUnlockedWalletSnapshot(),
+		snapshotActiveWalletPublic(),
 		recipient,
 		amtArmoids,
 		int(atomic.LoadInt64(&lastMempoolSize)),
@@ -2382,9 +2402,10 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	curID, _ := getActiveWalletMeta()
-	var signingWallet *wallet.Wallet
+	var loadedW *wallet.Wallet
+	var cachedWalletID string
+	var senderAddr, senderPub string
 	if req.Passphrase != "" {
-		var loadedW *wallet.Wallet
 		var err error
 		if curID != "" {
 			loadedW, err = ensureWalletManager().DecryptWallet(curID, req.Passphrase)
@@ -2396,20 +2417,25 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer loadedW.Zeroize()
-		signingWallet = loadedW
+		senderAddr = loadedW.Address
+		senderPub = loadedW.PublicKey
 		touchWalletActivity()
 	} else {
 		unlockedMu.RLock()
 		var cached *wallet.Wallet
-		if activeWalletID != "" {
-			cached = unlockedWallets[activeWalletID]
+		cachedWalletID = activeWalletID
+		if cachedWalletID != "" {
+			cached = unlockedWallets[cachedWalletID]
 		}
 		if cached == nil && activeWallet != nil && (activeAddress == "" || core.MatchAddress(activeWallet.Address, activeAddress)) {
 			cached = activeWallet
 		}
-		unlockedMu.RUnlock()
 		if cached != nil && cached.PrivateKey != nil {
-			signingWallet = cached
+			senderAddr = cached.Address
+			senderPub = cached.PublicKey
+		}
+		unlockedMu.RUnlock()
+		if senderAddr != "" {
 			touchWalletActivity()
 		} else {
 			http.Error(w, "Wallet passphrase is required to sign transactions", http.StatusUnauthorized)
@@ -2418,14 +2444,14 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The signing wallet must belong to the active network too; never sign with a foreign-network key.
-	if !core.ValidateAddress(signingWallet.Address) {
+	if !core.ValidateAddress(senderAddr) {
 		http.Error(w, fmt.Sprintf("Rejected before signing: active wallet is not a %s wallet (expected %s1...)",
 			core.GetActiveNetwork().NetworkID, core.ActiveAddressHRP()), http.StatusBadRequest)
 		return
 	}
 
 	nextH := currentNextBlockHeightForFee()
-	minFee := wallet.EstimateMinMempoolFeeAtHeight(signingWallet, to, amtArmoids, 0, nextH)
+	minFee := estimateMinMempoolFeeWithoutSigning(senderAddr, senderPub, to, amtArmoids, 0, nextH)
 	if explicitFee && feeArmoids < minFee {
 		http.Error(w, fmt.Sprintf(
 			"Transaction fee %s is below minimum required network relay fee %s (core.MinRelayFee = %d Armoids/KB)",
@@ -2442,7 +2468,7 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := http.Client{Timeout: 5 * time.Second}
-	bResp, err := client.Get(fmt.Sprintf("%s/balance?address=%s", rpcURL, url.QueryEscape(signingWallet.Address)))
+	bResp, err := client.Get(fmt.Sprintf("%s/balance?address=%s", rpcURL, url.QueryEscape(senderAddr)))
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to query nonce: %v", err), http.StatusBadGateway)
 		return
@@ -2490,41 +2516,59 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tx := core.Transaction{
-		Sender:    signingWallet.Address,
-		SenderPub: signingWallet.PublicKey,
+		Sender:    senderAddr,
+		SenderPub: senderPub,
 		Recipient: to,
 		Amount:    amtArmoids,
 		Fee:       feeArmoids,
 		Nonce:     txNonce,
 	}
 
-	if err := tx.Sign(signingWallet.PrivateKey); err != nil {
-		http.Error(w, fmt.Sprintf("Signature creation failed: %v", err), http.StatusInternalServerError)
-		return
+	// Coordinate cached-wallet signing under unlockedMu.RLock so concurrent auto-lock or manual
+	// lock (zeroizeAllUnlockedWallets) can never race with or zeroize PrivateKey mid-sign.
+	signTx := func() (int, string) {
+		signW := loadedW
+		if signW == nil {
+			unlockedMu.RLock()
+			defer unlockedMu.RUnlock()
+			var cur *wallet.Wallet
+			if cachedWalletID != "" {
+				cur = unlockedWallets[cachedWalletID]
+			}
+			if cur == nil && activeWallet != nil && core.MatchAddress(activeWallet.Address, senderAddr) {
+				cur = activeWallet
+			}
+			if cur == nil || cur.PrivateKey == nil || !core.MatchAddress(cur.Address, senderAddr) {
+				return http.StatusUnauthorized, "Wallet was locked; passphrase is required to sign transactions"
+			}
+			signW = cur
+		}
+		if err := tx.Sign(signW.PrivateKey); err != nil {
+			return http.StatusInternalServerError, fmt.Sprintf("Signature creation failed: %v", err)
+		}
+		if exactMin := core.CalculateMinMempoolFee(core.FeeEffectiveTxSize(&tx, nextH)); feeArmoids < exactMin {
+			if explicitFee {
+				return http.StatusBadRequest, fmt.Sprintf(
+					"Transaction fee %s is below minimum required network relay fee %s (core.MinRelayFee = %d Armoids/KB)",
+					core.FormatArmxDecimal(feeArmoids), core.FormatArmxDecimal(exactMin), core.MinRelayFee)
+			}
+			feeArmoids = exactMin
+			if amtArmoids > core.MaxSupply-feeArmoids {
+				return http.StatusBadRequest, "Amount plus fee exceeds maximum supply"
+			}
+			if avail < amtArmoids+feeArmoids {
+				return http.StatusBadRequest, "Insufficient balance"
+			}
+			tx.Fee = feeArmoids
+			if err := tx.Sign(signW.PrivateKey); err != nil {
+				return http.StatusInternalServerError, fmt.Sprintf("Signature creation failed: %v", err)
+			}
+		}
+		return 0, ""
 	}
-
-	if exactMin := core.CalculateMinMempoolFee(core.FeeEffectiveTxSize(&tx, nextH)); feeArmoids < exactMin {
-		if explicitFee {
-			http.Error(w, fmt.Sprintf(
-				"Transaction fee %s is below minimum required network relay fee %s (core.MinRelayFee = %d Armoids/KB)",
-				core.FormatArmxDecimal(feeArmoids), core.FormatArmxDecimal(exactMin), core.MinRelayFee),
-				http.StatusBadRequest)
-			return
-		}
-		feeArmoids = exactMin
-		if amtArmoids > core.MaxSupply-feeArmoids {
-			http.Error(w, "Amount plus fee exceeds maximum supply", http.StatusBadRequest)
-			return
-		}
-		if avail < amtArmoids+feeArmoids {
-			http.Error(w, "Insufficient balance", http.StatusBadRequest)
-			return
-		}
-		tx.Fee = feeArmoids
-		if err := tx.Sign(signingWallet.PrivateKey); err != nil {
-			http.Error(w, fmt.Sprintf("Signature creation failed: %v", err), http.StatusInternalServerError)
-			return
-		}
+	if statusCode, errMsg := signTx(); statusCode != 0 {
+		http.Error(w, errMsg, statusCode)
+		return
 	}
 
 	txData, _ := json.Marshal(tx)
@@ -3060,6 +3104,7 @@ func handleMineStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleAddressBook(w http.ResponseWriter, r *http.Request) {
+	const maxAddressBookFileSize = 1 << 20
 	bookFile := findAddressBookPath()
 	type ContactEntry struct {
 		Name      string `json:"name"`
@@ -3068,10 +3113,16 @@ func handleAddressBook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodGet {
-		var contacts []ContactEntry
-		data, err := os.ReadFile(bookFile)
-		if err == nil {
-			_ = json.Unmarshal(data, &contacts)
+		contacts := []ContactEntry{}
+		if f, err := os.Open(bookFile); err == nil {
+			data, readErr := io.ReadAll(io.LimitReader(f, maxAddressBookFileSize+1))
+			_ = f.Close()
+			if readErr == nil && len(data) <= maxAddressBookFileSize {
+				var parsed []ContactEntry
+				if json.Unmarshal(data, &parsed) == nil && parsed != nil {
+					contacts = parsed
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(contacts)
@@ -3079,11 +3130,24 @@ func handleAddressBook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodPost {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, maxAddressBookFileSize)
 		var contacts []ContactEntry
 		if err := json.NewDecoder(r.Body).Decode(&contacts); err != nil {
 			http.Error(w, "Invalid JSON", http.StatusBadRequest)
 			return
+		}
+		for i := range contacts {
+			contacts[i].Name = strings.TrimSpace(contacts[i].Name)
+			contacts[i].Address = strings.TrimSpace(contacts[i].Address)
+			contacts[i].DateAdded = strings.TrimSpace(contacts[i].DateAdded)
+			if contacts[i].Name == "" {
+				http.Error(w, fmt.Sprintf("Contact #%d name is required", i+1), http.StatusBadRequest)
+				return
+			}
+			if !core.ValidateAddress(contacts[i].Address) {
+				http.Error(w, fmt.Sprintf("Contact #%d has an invalid %s Bech32 address", i+1, core.GetActiveNetwork().NetworkID), http.StatusBadRequest)
+				return
+			}
 		}
 		data, _ := json.MarshalIndent(contacts, "", "  ")
 		bookDir := filepath.Dir(bookFile)
