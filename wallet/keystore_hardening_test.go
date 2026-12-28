@@ -390,7 +390,7 @@ func TestKeystore_AtomicReplacementFailurePreservesExisting(t *testing.T) {
 	}
 
 	// Attempt to save to an invalid target where rename will fail (e.g. target path is an existing directory)
-	err = EncryptAndSaveKeystore(w, "testpass", blockedDir)
+	err = EncryptAndSaveKeystore(w, "TestPassphrase2026!", blockedDir)
 	if err == nil {
 		t.Fatalf("Expected save to fail when destination is a directory")
 	}

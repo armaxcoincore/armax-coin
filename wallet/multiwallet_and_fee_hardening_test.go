@@ -175,7 +175,7 @@ func TestWallet_LegacyPassphraseCheckAndMnemonicValidation(t *testing.T) {
 	}
 	defer w.Zeroize()
 
-	if err := EncryptAndSaveKeystore(w, GetLegacyDefaultPassphrase(), legacyPath); err != nil {
+	if err := encryptAndSaveKeystoreUncheckedPassphrase(w, GetLegacyDefaultPassphrase(), legacyPath); err != nil {
 		t.Fatalf("EncryptAndSaveKeystore legacy failed: %v", err)
 	}
 	if err := EncryptAndSaveKeystore(w, "NonLegacy!Passphrase2026", modernPath); err != nil {

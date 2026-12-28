@@ -3,6 +3,7 @@ package wallet
 import (
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -79,14 +80,42 @@ func IsKeystoreUsingLegacyPassphrase(filePath string) bool {
 
 // MigrateKeystorePassphrase upgrades an existing keystore protected by oldPassphrase
 // to a new passphrase that satisfies ValidateNewKeystorePassphrase [L3-1].
+// It refuses to re-seal a keystore from another network (or while the foreign-network override
+// environment variable is active) and writes an atomic 0600 backup before replacing filePath.
 func MigrateKeystorePassphrase(filePath, oldPassphrase, newPassphrase string) (*Wallet, error) {
 	if err := ValidateNewKeystorePassphrase(newPassphrase); err != nil {
 		return nil, fmt.Errorf("cannot migrate keystore to the new passphrase: %w", err)
+	}
+	if os.Getenv(AllowForeignNetworkKeystoreEnv) == "1" {
+		return nil, fmt.Errorf("cannot migrate keystore while %s=1 is set; unset it and run migration on the keystore's own network", AllowForeignNetworkKeystoreEnv)
+	}
+
+	rawOrig, err := readBoundedFile(filePath, MaxKeystoreFileSize)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read keystore for migration: %w", err)
+	}
+	var ks KeystoreFile
+	if err := json.Unmarshal(rawOrig, &ks); err != nil {
+		return nil, fmt.Errorf("invalid keystore JSON format: %w", err)
+	}
+	ksNetID, err := keystoreNetworkID(&ks)
+	if err != nil {
+		return nil, err
+	}
+	activeNetID := core.NetworkID()
+	if ksNetID == "" || !strings.EqualFold(ksNetID, activeNetID) {
+		return nil, fmt.Errorf("cannot migrate keystore: keystore belongs to network %s; active network is %s", ksNetID, activeNetID)
 	}
 
 	w, err := DecryptAndLoadKeystore(oldPassphrase, filePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unlock keystore with current passphrase: %w", err)
+	}
+
+	backupPath := fmt.Sprintf("%s.backup.%d", filePath, time.Now().UnixNano())
+	if err := writeFileAtomic0600(backupPath, rawOrig, ".wallet-migrate-backup-*.tmp"); err != nil {
+		w.Zeroize()
+		return nil, fmt.Errorf("failed to create pre-migration backup at %s: %w", backupPath, err)
 	}
 
 	if err := EncryptAndSaveKeystore(w, newPassphrase, filePath); err != nil {
