@@ -12,16 +12,19 @@ jobs:
   validate_release:
     name: Validate Version & Commit Ref
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
       commit_sha: ${{ steps.validate.outputs.commit_sha }}
       clean_version: ${{ steps.validate.outputs.clean_version }}
+      is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
     steps:
       - name: Check out source code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate Release Version Tag
         id: validate
@@ -64,20 +67,39 @@ jobs:
             exit 1
           fi
 
-          # 4. Ensure release does not already exist to preserve immutable audit trail
+          # 3c. Verify tagged commit's core.Version matches the release tag (without leading 'v')
+          EXPECTED_CODE_VERSION="${RELEASE_VERSION#v}"
+          CODE_VERSION=$(git show "${TAG_COMMIT}:core/consensus.go" | sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+          if [ -z "${CODE_VERSION}" ]; then
+            echo "Error: Unable to extract core.Version from core/consensus.go at ${TAG_COMMIT}" >&2
+            exit 1
+          fi
+          if [ "${CODE_VERSION}" != "${EXPECTED_CODE_VERSION}" ]; then
+            echo "Error: Tag '${RELEASE_VERSION}' expects core.Version='${EXPECTED_CODE_VERSION}', found '${CODE_VERSION}' in core/consensus.go" >&2
+            exit 1
+          fi
+
+          # 4. Ensure release does not already exist to preserve immutable release history
           if gh release view "${RELEASE_VERSION}" >/dev/null 2>&1; then
             echo "Error: A release for tag '${RELEASE_VERSION}' already exists. Overwrites are strictly prohibited." >&2
             exit 1
           fi
 
+          IS_PRERELEASE="false"
+          if [[ "${RELEASE_VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
           echo "commit_sha=${TAG_COMMIT}" >> "$GITHUB_OUTPUT"
           echo "clean_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Validated Release Version: ${RELEASE_VERSION} at commit ${TAG_COMMIT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Validated Release Version: ${RELEASE_VERSION} (prerelease=${IS_PRERELEASE}) at commit ${TAG_COMMIT}"
 
   verify_tests:
     name: Run Quality Gates & Tests
     needs: [validate_release]
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -85,6 +107,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate_release.outputs.commit_sha }}
+          persist-credentials: false
 
       - name: Verify checked out commit matches target tag
         env:
@@ -125,18 +148,39 @@ jobs:
       - name: Run govulncheck
         run: govulncheck ./...
 
+      - name: Personal Data Hygiene Check
+        run: go test -v -count=1 -run TestNoPersonalDataInTree .
+
+      - name: ArmaxHash Python Reference Vectors
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-argon2
+          python3 scripts/armaxhash_reference.py --require-v1
+
+      - name: Run Disk-Bound Sync Speed Budget (Non-Race)
+        run: go test -tags testhooks -v -count=1 -run '^TestC25_InitialSyncSpeed2000Blocks$' ./core
+
       - name: Run Test Suite with Race Detector
         run: go test -tags testhooks -v -race -count=1 ./...
 
-      - name: Fuzz untrusted parsers
+      - name: Fuzz untrusted parsers and PoW
         run: |
-          go test -tags testhooks ./core -run='^$' -fuzz=FuzzTransactionParser -fuzztime=20s
-          go test -tags testhooks ./node -run='^$' -fuzz=FuzzP2PMessageParser -fuzztime=20s
+          go test -tags testhooks ./core -run='^$' -fuzz='^FuzzTransactionParser$' -fuzztime=10s
+          go test -tags testhooks ./core -run='^$' -fuzz='^FuzzBlockDecode$' -fuzztime=10s
+          go test -tags testhooks ./core -run='^$' -fuzz='^FuzzBech32Decode$' -fuzztime=10s
+          go test -tags testhooks ./core -run='^$' -fuzz='^FuzzAmountAndTargetInvariants$' -fuzztime=10s
+          go test -tags testhooks ./core -run='^$' -fuzz='^FuzzMedianTimePastN$' -fuzztime=10s
+          go test -tags testhooks ./node -run='^$' -fuzz='^FuzzP2PMessageParser$' -fuzztime=10s
+          go test -tags testhooks ./wallet -run='^$' -fuzz='^FuzzKeystoreParameterValidation$' -fuzztime=10s
+          go test -tags testhooks ./armaxhash -run='^$' -fuzz='^FuzzHashV2MatchesReference$' -fuzztime=10s
+          go test -tags testhooks ./armaxhash -run='^$' -fuzz='^FuzzHashVersionNoPanic$' -fuzztime=10s
+          go test -tags testhooks ./armaxhash -run='^$' -fuzz='^FuzzV2JobHasherMatchesHashV2$' -fuzztime=10s
 
   build:
     name: Build Multi-Architecture Binaries
     needs: [validate_release, verify_tests]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     environment: release-signing
     permissions:
       contents: read
@@ -165,6 +209,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate_release.outputs.commit_sha }}
+          persist-credentials: false
 
       - name: Verify checked out commit matches target tag
         env:
@@ -224,11 +269,27 @@ jobs:
           test -f "release_dist/armreconcile$EXT" || (echo "Error: armreconcile$EXT was not built" && exit 1)
           test -f "release_dist/armgui$EXT" || (echo "Error: armgui$EXT was not built" && exit 1)
 
+      - name: Smoke-Test Built Binaries (linux/amd64)
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        env:
+          RELEASE_VERSION: ${{ needs.validate_release.outputs.clean_version }}
+        run: |
+          set -euo pipefail
+          for bin in armcoind armminer armsend armwallet armreconcile armgui; do
+            OUT=$("./release_dist/${bin}" -version)
+            echo "  ${bin} -version -> ${OUT}"
+            if [ "${OUT}" != "${bin} ${RELEASE_VERSION}" ]; then
+              echo "Error: ${bin} -version output '${OUT}' does not match expected '${bin} ${RELEASE_VERSION}'" >&2
+              exit 1
+            fi
+          done
+
       - name: Sign Windows Executables (Authenticode + RFC 3161 Timestamp)
         if: matrix.os == 'windows'
         env:
           WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
           WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          OSSLSIGNCODE_VERSION_PREFIX: "2.13-"
         run: |
           set -euo pipefail
           set +x
@@ -241,23 +302,47 @@ jobs:
             echo "Error: Required secret WINDOWS_PFX_PASSWORD is missing or empty. Configure it in the 'release-signing' environment." >&2
             exit 1
           fi
+          if [ ! -f "scripts/certs/armax-code-signing.cer" ]; then
+            echo "Error: Required signing certificate scripts/certs/armax-code-signing.cer is missing." >&2
+            exit 1
+          fi
 
           echo "::add-mask::${WINDOWS_PFX_BASE64}"
           echo "::add-mask::${WINDOWS_PFX_PASSWORD}"
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq osslsigncode
-          # Record the exact signer version in the build log. Informational only: a
-          # non-zero exit from the version query must not abort signing.
+          sudo apt-get install -y -qq --no-install-recommends "osslsigncode=${OSSLSIGNCODE_VERSION_PREFIX}*"
+          INSTALLED_OSSLSIGNCODE=$(dpkg-query -W -f='${Version}' osslsigncode)
+          echo "Installed osslsigncode package version: ${INSTALLED_OSSLSIGNCODE}"
+          if [[ "${INSTALLED_OSSLSIGNCODE}" != ${OSSLSIGNCODE_VERSION_PREFIX}* ]]; then
+            echo "Error: Unexpected osslsigncode version '${INSTALLED_OSSLSIGNCODE}' (expected prefix '${OSSLSIGNCODE_VERSION_PREFIX}')" >&2
+            exit 1
+          fi
+          dpkg --verify osslsigncode
+          sha256sum "$(command -v osslsigncode)"
+          # Informational only: osslsigncode --version may exit non-zero via CMD_HELP.
           osslsigncode --version || true
 
           SIGN_DIR="${RUNNER_TEMP}/armax_win_sign"
           mkdir -p "${SIGN_DIR}"
           chmod 700 "${SIGN_DIR}"
           PFX_FILE="${SIGN_DIR}/armax-code-signing.pfx"
+          CA_PEM="${SIGN_DIR}/armax-code-signing.pem"
 
           printf '%s' "${WINDOWS_PFX_BASE64}" | base64 --decode > "${PFX_FILE}"
           chmod 600 "${PFX_FILE}"
+
+          if grep -q "BEGIN CERTIFICATE" scripts/certs/armax-code-signing.cer; then
+            cp scripts/certs/armax-code-signing.cer "${CA_PEM}"
+          else
+            openssl x509 -inform DER -in scripts/certs/armax-code-signing.cer -out "${CA_PEM}"
+          fi
+          EXPECTED_FP=$(openssl x509 -in "${CA_PEM}" -noout -fingerprint -sha256 | sed 's/^.*=//;s/://g' | tr '[:lower:]' '[:upper:]')
+          if ! echo "${EXPECTED_FP}" | grep -Eq '^[0-9A-F]{64}$'; then
+            echo "Error: Invalid signing certificate SHA-256 fingerprint '${EXPECTED_FP}'" >&2
+            exit 1
+          fi
+          echo "Expected Authenticode leaf SHA-256 fingerprint: ${EXPECTED_FP}"
 
           for exe in release_dist/*.exe; do
             echo "[+] Signing and timestamping ${exe}..."
@@ -267,10 +352,10 @@ jobs:
               -n "Armaxcoin Core" \
               -i "https://github.com/armaxcoincore/armax-coin" \
               -h sha256 \
-              -ts "https://timestamp.digicert.com" \
+              -ts "https://timestamp.sectigo.com" \
               -in "${exe}" \
               -out "${exe}.signed"; then
-              echo "[!] Primary timestamp authority failed for ${exe}; retrying with fallback http://timestamp.sectigo.com..."
+              echo "[!] Primary HTTPS TSA failed for ${exe}; retrying with fallback https://timestamp.acs.microsoft.com..."
               rm -f "${exe}.signed"
               osslsigncode sign \
                 -pkcs12 "${PFX_FILE}" \
@@ -278,17 +363,29 @@ jobs:
                 -n "Armaxcoin Core" \
                 -i "https://github.com/armaxcoincore/armax-coin" \
                 -h sha256 \
-                -ts "http://timestamp.sectigo.com" \
+                -ts "https://timestamp.acs.microsoft.com" \
                 -in "${exe}" \
                 -out "${exe}.signed"
             fi
             mv "${exe}.signed" "${exe}"
 
-            echo "[+] Verifying Authenticode signature and timestamp on ${exe}..."
-            VERIFY_OUT=$(osslsigncode verify -in "${exe}" 2>&1 || true)
+            echo "[+] Verifying Authenticode signature, leaf thumbprint, and RFC 3161 timestamp on ${exe}..."
+            VERIFY_OUT=$(osslsigncode verify \
+              -CAfile "${CA_PEM}" \
+              -TSA-CAfile /etc/ssl/certs/ca-certificates.crt \
+              -require-leaf-hash "sha256:${EXPECTED_FP}" \
+              -in "${exe}" 2>&1)
             echo "${VERIFY_OUT}"
-            if ! echo "${VERIFY_OUT}" | grep -Eqi "Timestamp|Signing time|Message digest"; then
-              echo "Error: Signature/timestamp verification failed for ${exe}" >&2
+            if ! echo "${VERIFY_OUT}" | grep -Fq "Signature verification: ok"; then
+              echo "Error: Authenticode signature verification failed for ${exe}" >&2
+              exit 1
+            fi
+            if ! echo "${VERIFY_OUT}" | grep -Fq "Timestamp Server Signature verification: ok"; then
+              echo "Error: RFC 3161 timestamp verification failed for ${exe}" >&2
+              exit 1
+            fi
+            if ! echo "${VERIFY_OUT}" | grep -Fq "Leaf hash match: ok"; then
+              echo "Error: Signing certificate thumbprint check failed for ${exe}" >&2
               exit 1
             fi
           done
@@ -306,15 +403,21 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate_release.outputs.clean_version }}
         run: |
           set -euo pipefail
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          export TZ=UTC
+
           cd release_dist
-          sha256sum * > SHA256SUMS
+          LC_ALL=C find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
           test -s SHA256SUMS || (echo "Error: SHA256SUMS is empty" && exit 1)
+
+          find . -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
 
           PKG_NAME="armax-${RELEASE_VERSION}-${{ matrix.os }}-${{ matrix.arch }}"
           if [ "${{ matrix.os }}" = "windows" ]; then
-            zip -r ../${PKG_NAME}.zip .
+            find . -type f | sed 's|^\./||' | LC_ALL=C sort | zip -X -q -@ "../${PKG_NAME}.zip"
           else
-            tar -czvf ../${PKG_NAME}.tar.gz .
+            tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - . | gzip -n > "../${PKG_NAME}.tar.gz"
           fi
           cd ..
 
@@ -331,6 +434,7 @@ jobs:
     name: Sign Checksums & Publish GitHub Release
     needs: [validate_release, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: release-signing
     permissions:
       contents: write
@@ -340,6 +444,7 @@ jobs:
         with:
           ref: ${{ needs.validate_release.outputs.commit_sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify checked out commit matches target tag
         env:
@@ -357,21 +462,36 @@ jobs:
           path: artifacts
 
       - name: Aggregate Master SHA256SUMS
+        env:
+          RELEASE_VERSION: ${{ needs.validate_release.outputs.clean_version }}
         run: |
           set -euo pipefail
           mkdir -p release_assets
           cp -r artifacts/*/*.tar.gz release_assets/ 2>/dev/null || true
           cp -r artifacts/*/*.zip release_assets/ 2>/dev/null || true
 
-          # Fail if no archive artifacts were downloaded
-          ARCHIVE_COUNT=$(find release_assets -type f \( -name "*.tar.gz" -o -name "*.zip" \) | wc -l)
-          if [ "${ARCHIVE_COUNT}" -eq 0 ]; then
-            echo "Error: No release archive artifacts found" >&2
+          EXPECTED_ARCHIVES=(
+            "armax-${RELEASE_VERSION}-darwin-arm64.tar.gz"
+            "armax-${RELEASE_VERSION}-linux-amd64.tar.gz"
+            "armax-${RELEASE_VERSION}-linux-arm64.tar.gz"
+            "armax-${RELEASE_VERSION}-windows-amd64.zip"
+          )
+
+          ARCHIVE_COUNT=$(find release_assets -maxdepth 1 -type f \( -name "*.tar.gz" -o -name "*.zip" \) | wc -l)
+          if [ "${ARCHIVE_COUNT}" -ne 4 ]; then
+            echo "Error: Expected exactly 4 release archives, found ${ARCHIVE_COUNT}" >&2
+            ls -la release_assets >&2
             exit 1
           fi
+          for archive in "${EXPECTED_ARCHIVES[@]}"; do
+            if [ ! -s "release_assets/${archive}" ]; then
+              echo "Error: Expected release archive missing or empty: ${archive}" >&2
+              exit 1
+            fi
+          done
 
           cd release_assets
-          sha256sum *.tar.gz *.zip > SHA256SUMS
+          LC_ALL=C sha256sum "${EXPECTED_ARCHIVES[@]}" > SHA256SUMS
           echo "Generated master SHA256SUMS:"
           cat SHA256SUMS
           test -s SHA256SUMS || (echo "Error: SHA256SUMS is empty" && exit 1)
@@ -410,31 +530,47 @@ jobs:
             gpg --batch --armor --export > release_assets/ARMAX-PGP-KEY.asc
           fi
 
-          # Verify detached signature before publishing
-          gpg --verify release_assets/SHA256SUMS.asc release_assets/SHA256SUMS
           test -s release_assets/SHA256SUMS.asc || (echo "Error: SHA256SUMS.asc is empty" && exit 1)
           test -s release_assets/ARMAX-PGP-KEY.asc || (echo "Error: ARMAX-PGP-KEY.asc is empty" && exit 1)
+
+          # Verify detached signature in a fresh keyring containing ONLY the published public key
+          VERIFY_GNUPGHOME="${RUNNER_TEMP}/armax_gnupg_verify"
+          mkdir -p "${VERIFY_GNUPGHOME}"
+          chmod 700 "${VERIFY_GNUPGHOME}"
+          GNUPGHOME="${VERIFY_GNUPGHOME}" gpg --batch --import release_assets/ARMAX-PGP-KEY.asc
+          GNUPGHOME="${VERIFY_GNUPGHOME}" gpg --batch --verify release_assets/SHA256SUMS.asc release_assets/SHA256SUMS
 
       - name: Wipe Temporary GPG Keyring
         if: always()
         run: |
-          if [ -d "${RUNNER_TEMP}/armax_gnupg" ]; then
-            gpgconf --homedir "${RUNNER_TEMP}/armax_gnupg" --kill gpg-agent 2>/dev/null || true
-            find "${RUNNER_TEMP}/armax_gnupg" -type f -exec shred -u {} \; 2>/dev/null || rm -rf "${RUNNER_TEMP}/armax_gnupg"
-            rm -rf "${RUNNER_TEMP}/armax_gnupg"
-          fi
+          for dir in "${RUNNER_TEMP}/armax_gnupg" "${RUNNER_TEMP}/armax_gnupg_verify"; do
+            if [ -d "${dir}" ]; then
+              gpgconf --homedir "${dir}" --kill gpg-agent 2>/dev/null || true
+              find "${dir}" -type f -exec shred -u {} \; 2>/dev/null || rm -rf "${dir}"
+              rm -rf "${dir}"
+            fi
+          done
 
       - name: Publish GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_VERSION: ${{ needs.validate_release.outputs.clean_version }}
+          IS_PRERELEASE: ${{ needs.validate_release.outputs.is_prerelease }}
         run: |
           set -euo pipefail
 
           # Create release and upload all assets using official GitHub CLI with --verify-tag
-          gh release create "${RELEASE_VERSION}" release_assets/* \
-            --verify-tag \
-            --title "Armaxcoin ${RELEASE_VERSION} (Public Testnet Release)" \
-            --latest \
-            --generate-notes
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            gh release create "${RELEASE_VERSION}" release_assets/* \
+              --verify-tag \
+              --title "Armaxcoin ${RELEASE_VERSION} (Public Testnet Pre-Release)" \
+              --prerelease \
+              --generate-notes
+          else
+            gh release create "${RELEASE_VERSION}" release_assets/* \
+              --verify-tag \
+              --title "Armaxcoin ${RELEASE_VERSION} (Public Testnet Release)" \
+              --latest \
+              --generate-notes
+          fi

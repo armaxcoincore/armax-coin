@@ -13,7 +13,9 @@ on:
       - 'armaxhash/**'
       - 'internal/powjob/**'
       - 'core/**'
+      - 'core/pqsig/**'
       - 'miner/**'
+      - 'scripts/armaxhash_reference.py'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/portability.yml'
@@ -23,7 +25,9 @@ on:
       - 'armaxhash/**'
       - 'internal/powjob/**'
       - 'core/**'
+      - 'core/pqsig/**'
       - 'miner/**'
+      - 'scripts/armaxhash_reference.py'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/portability.yml'
@@ -42,6 +46,7 @@ jobs:
   hash-tests:
     name: PoW hashing (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +62,8 @@ jobs:
     steps:
       - name: Check out source code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -79,3 +86,7 @@ jobs:
       - name: Miner hashing tests
         shell: bash
         run: go test -tags testhooks -count=1 -v -run 'Hash|Nonce|Stratum' ./miner/
+
+      - name: Post-quantum signature tests
+        shell: bash
+        run: go test -tags testhooks -count=1 -v ./core/pqsig/...

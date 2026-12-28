@@ -4,6 +4,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +134,10 @@ func TestC25_CorruptedDBRenamedToInvalidNotDeleted(t *testing.T) {
 // TestC25_InitialSyncSpeed2000Blocks benchmarks that append-only bolt storage
 // can sync/process 2,000 blocks quickly without O(n^2) disk serialization [C-25].
 func TestC25_InitialSyncSpeed2000Blocks(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("skipping disk-bound wall-clock speed budget under -race")
+	}
+
 	tempDir := t.TempDir()
 	dbPath := filepath.Join(tempDir, "blockchain.db")
 	SetDBPath(dbPath)
@@ -189,11 +194,11 @@ func TestC25_InitialSyncSpeed2000Blocks(t *testing.T) {
 	t.Logf("2,000 blocks mined and saved in %v", elapsed)
 
 	// Under JSON serialization, 2,000 blocks with quadratic writes took > 120 seconds.
-	// Under bbolt, it should stay under 90s even with slow Windows NTFS fsync. The race detector
-	// slows the same work down, and shared CI runners differ in speed by more than a factor of two.
-	limit := 90 * time.Second
-	if raceDetectorEnabled {
-		limit = 180 * time.Second
+	// Under bbolt, non-Windows hosts finish well under 30s; Windows NTFS fsync adds
+	// significant per-commit overhead (~35-55s), so allow 90s on Windows.
+	limit := 30 * time.Second
+	if runtime.GOOS == "windows" {
+		limit = 90 * time.Second
 	}
 	if elapsed > limit {
 		t.Fatalf("[C-25] FAILED: 2,000 blocks took too long (%v > %v)", elapsed, limit)
