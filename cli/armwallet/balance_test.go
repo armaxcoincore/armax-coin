@@ -7,6 +7,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/wallet"
 )
 
 func captureStdout(t *testing.T, fn func()) string {
@@ -30,6 +33,7 @@ func TestCheckBalanceRendersAccountDetails(t *testing.T) {
 		if r.URL.Path != "/balance" || r.URL.Query().Get("address") != "armx1test" {
 			t.Errorf("unexpected request %s", r.URL.String())
 		}
+		w.Header().Set("X-Network-ID", core.NetworkID())
 		_, _ = w.Write([]byte(`{"address":"armx1test","balance":150000000,"pending_balance":150000000,"nonce":2,"pending_nonce":2,"next_nonce":3}`))
 	}))
 	defer srv.Close()
@@ -44,6 +48,7 @@ func TestCheckBalanceRendersAccountDetails(t *testing.T) {
 
 func TestCheckBalanceShowsImmatureRewards(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Network-ID", core.NetworkID())
 		_, _ = w.Write([]byte(`{"address":"a","balance":300,"immature_balance":200,"spendable_balance":100,"coinbase_maturity":10}`))
 	}))
 	defer srv.Close()
@@ -56,6 +61,7 @@ func TestCheckBalanceShowsImmatureRewards(t *testing.T) {
 
 func TestCheckBalanceFallsBackToRawOnInvalidJSON(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Network-ID", core.NetworkID())
 		_, _ = w.Write([]byte("plain text"))
 	}))
 	defer srv.Close()
@@ -67,17 +73,24 @@ func TestCheckBalanceFallsBackToRawOnInvalidJSON(t *testing.T) {
 }
 
 func TestRescanWalletParsesHistoryArray(t *testing.T) {
-	ksPath := t.TempDir() + "/wallet.json"
-	addr := "armx17nqa4uyewe8elsn4w8qfygjv7aafkkzj25r8antzdmecwnhpd28sayl2yl"
-	if err := os.WriteFile(ksPath, []byte(`{"version":2,"address":"`+addr+`"}`), 0600); err != nil {
-		t.Fatal(err)
+	w, err := wallet.NewWallet()
+	if err != nil {
+		t.Fatalf("NewWallet: %v", err)
 	}
+	defer w.Zeroize()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ksPath := t.TempDir() + "/wallet.json"
+	if err := wallet.EncryptAndSaveKeystore(w, "BalanceTestPass#2026", ksPath); err != nil {
+		t.Fatalf("EncryptAndSaveKeystore: %v", err)
+	}
+	addr := w.Address
+
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/history" || r.URL.Query().Get("address") != addr {
 			t.Errorf("unexpected request %s", r.URL.String())
 		}
-		_, _ = w.Write([]byte(`[
+		rw.Header().Set("X-Network-ID", core.NetworkID())
+		_, _ = rw.Write([]byte(`[
 			{"block_index":1,"timestamp":1700000000,"status":"confirmed","tx":{"sender":"SYSTEM","recipient":"` + addr + `","amount":6000000000,"fee":0,"nonce":1}},
 			{"block_index":2,"timestamp":1700000120,"status":"confirmed","tx":{"sender":"` + addr + `","recipient":"armx1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqplwcdd","amount":100000000,"fee":1000,"nonce":1}}
 		]`))
@@ -85,7 +98,7 @@ func TestRescanWalletParsesHistoryArray(t *testing.T) {
 	defer srv.Close()
 
 	out := captureStdout(t, func() { rescanWallet(ksPath, srv.URL, http.Get) })
-	for _, want := range []string{"(2 txs found)", "[1] Mined: 60.00000000", "[2] Sent: 1.00000000"} {
+	for _, want := range []string{"(2 txs found)", "[1] Mined: 60.00000000", "[2] Sent: 1.00000000", "non-paged /history"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("rescan output missing %q:\n%s", want, out)
 		}

@@ -32,10 +32,17 @@ func TestArmwalletShowAddress(t *testing.T) {
 	tempDir := t.TempDir()
 	ksPath := filepath.Join(tempDir, "test_wallet.json")
 
+	w, err := wallet.NewWallet()
+	if err != nil {
+		t.Fatalf("NewWallet failed: %v", err)
+	}
+	defer w.Zeroize()
+
 	dummyKS := wallet.KeystoreFile{
-		Version:   2,
-		Address:   "armx17nqa4uyewe8elsn4w8qfygjv7aafkkzj25r8antzdmecwnhpd28sayl2yl",
-		PublicKey: strings.Repeat("a", 3904),
+		Version:   wallet.KeystoreVersionV2,
+		Network:   core.NetworkID(),
+		Address:   w.Address,
+		PublicKey: w.PublicKey,
 	}
 
 	data, err := json.Marshal(dummyKS)

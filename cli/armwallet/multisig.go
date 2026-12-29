@@ -115,6 +115,9 @@ func runMultisig(args []string, env multisigEnv) int {
 		if daemonURL == "" {
 			daemonURL = cliNet.DaemonURL
 		}
+		if err = validateDaemonURLForMode(daemonURL, *localMainnet); err != nil {
+			break
+		}
 		err = multisigBroadcast(env, inputs, daemonURL, *rpcUser, *rpcPass)
 	default:
 		fmt.Fprintf(env.stderr, "[-] unknown multisig subcommand %q\n\n%s", sub, multisigUsage)
@@ -347,6 +350,9 @@ func multisigCombine(env multisigEnv, inputs []string, out string) error {
 }
 
 func multisigBroadcast(env multisigEnv, inputs []string, daemonURL, user, pass string) error {
+	if err := validateDaemonURLForMode(daemonURL, false); err != nil {
+		return err
+	}
 	if len(inputs) != 1 {
 		return errors.New("broadcast takes exactly one -in combined transaction file")
 	}
@@ -362,7 +368,12 @@ func multisigBroadcast(env multisigEnv, inputs []string, daemonURL, user, pass s
 	}
 	client := env.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	do := func(method, endpoint string, body io.Reader) (*http.Response, error) {
 		req, err := http.NewRequest(method, endpoint, body)
