@@ -20,8 +20,12 @@ import (
 )
 
 const (
-	DefaultWalletFile = "wallet.json"
-	PassphraseEnvVar  = "ARMX_WALLET_PASSPHRASE"
+	DefaultWalletFile       = "wallet.json"
+	PassphraseEnvVar        = "ARMX_WALLET_PASSPHRASE"
+	maxBalanceResponseBytes = 4 << 20
+	maxRPCResponseBytes     = 16 << 20
+	maxRescanPages          = 500
+	maxRescanRecords        = 100_000
 )
 
 func main() {
@@ -180,6 +184,10 @@ func main() {
 			daemonURL = cliNet.DaemonURL
 		}
 	}
+	if err := validateDaemonURLForMode(daemonURL, *localMainnetPtr); err != nil {
+		fmt.Fprintf(os.Stderr, "[-] %v\n", err)
+		os.Exit(1)
+	}
 
 	fmt.Println("==================================================")
 	fmt.Println(core.NetworkWarningLine())
@@ -198,10 +206,16 @@ func main() {
 		return
 	}
 
-	// Helper for authenticated HTTP GET requests
+	// Helper for authenticated HTTP GET requests (do not follow redirects so credentials and
+	// loopback checks cannot be redirected to another host).
 	httpGetAuth := func(endpoint string) (*http.Response, error) {
-		client := &http.Client{Timeout: 10 * time.Second}
-		req, err := http.NewRequest("GET", endpoint, nil)
+		client := &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -230,7 +244,7 @@ func main() {
 	} else if *addressPtr || *listAddressesPtr {
 		showAddresses(targetWalletPath)
 	} else if *backupPtr != "" {
-		backupWallet(targetWalletPath, *backupPtr)
+		backupWallet(targetWalletPath, *backupPtr, *forcePtr)
 	} else if *walletCheckPtr {
 		walletCheck(targetWalletPath)
 	} else if *getTxPtr != "" {
@@ -277,7 +291,7 @@ Usage:
   armwallet -restore "WORDS" [-wallet <FILE>]            restore a wallet from a mnemonic (deprecated: leaks via ps)
   armwallet -address | -listaddresses [-wallet <FILE>]   show addresses in the keystore
   armwallet -walletcheck [-wallet <FILE>]                verify keystore decryption and integrity
-  armwallet -backup <DEST_FILE> [-wallet <FILE>]         back up the keystore safely
+  armwallet -backup <DEST_FILE> [-wallet <FILE>] [-force] back up the keystore safely
   armwallet -balance <ADDRESS> [-daemon <URL>]           check balance via the daemon
   armwallet -gettransaction <TXID> [-daemon <URL>]       show transaction details
   armwallet -mempool [-daemon <URL>]                     show unconfirmed transactions
@@ -394,12 +408,81 @@ func showAddress(filePath string) {
 	showAddresses(filePath)
 }
 
+func validateDaemonURLForMode(daemonURL string, localMainnet bool) error {
+	if (localMainnet || core.IsLocalMainnet()) && !rpcauth.IsLoopbackURL(daemonURL) {
+		return fmt.Errorf("-local-mainnet refuses non-loopback daemon URL %q (only localhost, 127.0.0.0/8, or ::1 permitted)", rpcauth.SanitizeURL(daemonURL))
+	}
+	return nil
+}
+
+func fetchDaemonJSON(endpoint string, maxBytes int64, httpGet func(string) (*http.Response, error)) ([]byte, error) {
+	resp, err := httpGet(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to daemon: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read daemon response: %w", err)
+	}
+	if int64(len(body)) > maxBytes {
+		return nil, fmt.Errorf("daemon response exceeds maximum size limit (%d bytes)", maxBytes)
+	}
+	if resp.StatusCode != http.StatusOK {
+		snippet := strings.TrimSpace(string(body))
+		if len(snippet) > 256 {
+			snippet = snippet[:256] + "..."
+		}
+		if snippet != "" {
+			return nil, fmt.Errorf("daemon returned HTTP %d: %s", resp.StatusCode, snippet)
+		}
+		return nil, fmt.Errorf("daemon returned HTTP %d", resp.StatusCode)
+	}
+
+	expectedNetID := core.NetworkID()
+	gotNetID := strings.TrimSpace(resp.Header.Get("X-Network-ID"))
+	if gotNetID == "" {
+		return nil, fmt.Errorf("network check failed: daemon did not report X-Network-ID (expected %s)", expectedNetID)
+	}
+	if !strings.EqualFold(gotNetID, expectedNetID) {
+		return nil, fmt.Errorf("network mismatch: daemon is on %s, active network is %s", gotNetID, expectedNetID)
+	}
+	return body, nil
+}
+
 func validateKeystoreMetadata(ks *wallet.KeystoreFile) error {
 	if ks == nil || strings.TrimSpace(ks.Address) == "" {
 		return fmt.Errorf("keystore contains empty or missing address")
 	}
-	if ks.Crypto.Ciphertext != "" && ks.PublicKey != "" && core.ValidateAddress(ks.Address) {
-		derivedAddr, err := wallet.AddressFromPubKeyHex(strings.TrimSpace(ks.PublicKey))
+	if ks.Version != 0 && ks.Version != wallet.KeystoreVersionV1 && ks.Version != wallet.KeystoreVersionV2 {
+		return fmt.Errorf("unsupported keystore version %d", ks.Version)
+	}
+	if !core.ValidateAddress(ks.Address) {
+		if netID, ok := core.NetworkIDForAddress(ks.Address); ok {
+			return fmt.Errorf("keystore address belongs to network %s; active network is %s", netID, core.NetworkID())
+		}
+		return fmt.Errorf("keystore address %q is not a valid %s address", ks.Address, core.NetworkID())
+	}
+	if ks.Version == wallet.KeystoreVersionV2 && strings.TrimSpace(ks.Network) == "" {
+		return fmt.Errorf("version 2 keystore is missing its network")
+	}
+	if netTag := strings.TrimSpace(ks.Network); netTag != "" {
+		hrp, ok := core.AddressHRPForNetwork(netTag)
+		if !ok {
+			return fmt.Errorf("keystore names unknown network %q", ks.Network)
+		}
+		if hrp != core.ActiveAddressHRP() {
+			return fmt.Errorf("keystore belongs to network %s; active network is %s", ks.Network, core.NetworkID())
+		}
+	}
+	pubHex := strings.TrimSpace(ks.PublicKey)
+	if pubHex == "" {
+		if ks.Version == wallet.KeystoreVersionV2 || strings.TrimSpace(ks.Crypto.Ciphertext) != "" {
+			return fmt.Errorf("keystore is missing its public key")
+		}
+	} else {
+		derivedAddr, err := wallet.AddressFromPubKeyHex(pubHex)
 		if err != nil || !core.MatchAddress(ks.Address, derivedAddr) {
 			return fmt.Errorf("keystore metadata mismatch: address %s does not match public key", ks.Address)
 		}
@@ -458,25 +541,57 @@ func showAddresses(filePath string) {
 	fmt.Println("==================================================")
 }
 
-func backupWallet(sourcePath, destPath string) {
+func backupWallet(sourcePath, destPath string, force bool) {
+	if err := backupWalletErr(sourcePath, destPath, force); err != nil {
+		fmt.Fprintf(os.Stderr, "[-] %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func backupWalletErr(sourcePath, destPath string, force bool) error {
+	if strings.TrimSpace(destPath) == "" {
+		return fmt.Errorf("backup destination path cannot be empty")
+	}
+	srcInfo, err := os.Stat(sourcePath)
+	if err != nil {
+		return fmt.Errorf("failed to stat wallet keystore '%s': %w", sourcePath, err)
+	}
+	if srcInfo.IsDir() {
+		return fmt.Errorf("source keystore '%s' is a directory", sourcePath)
+	}
+	destInfo, statErr := os.Stat(destPath)
+	if statErr == nil {
+		if destInfo.IsDir() {
+			return fmt.Errorf("backup destination '%s' is a directory", destPath)
+		}
+		if os.SameFile(srcInfo, destInfo) {
+			return fmt.Errorf("refusing to backup keystore onto itself ('%s')", destPath)
+		}
+		if !force {
+			return fmt.Errorf("backup destination '%s' already exists (use -force to overwrite)", destPath)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("cannot inspect backup destination '%s': %w", destPath, statErr)
+	}
+
 	data, err := readBoundedKeystoreFile(sourcePath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[-] Failed to read wallet keystore '%s': %v\n", sourcePath, err)
-		os.Exit(1)
+		return fmt.Errorf("failed to read wallet keystore '%s': %w", sourcePath, err)
 	}
 
 	// Validate source is valid keystore JSON without exposing secrets
 	var ks wallet.KeystoreFile
-	if err := json.Unmarshal(data, &ks); err != nil || validateKeystoreMetadata(&ks) != nil {
-		fmt.Fprintf(os.Stderr, "[-] Refusing to backup corrupted keystore file '%s'\n", sourcePath)
-		os.Exit(1)
+	if err := json.Unmarshal(data, &ks); err != nil {
+		return fmt.Errorf("refusing to backup corrupted keystore file '%s': %w", sourcePath, err)
+	}
+	if err := validateKeystoreMetadata(&ks); err != nil {
+		return fmt.Errorf("refusing to backup invalid keystore file '%s': %w", sourcePath, err)
 	}
 
 	destDir := filepath.Dir(destPath)
 	if destDir != "" && destDir != "." {
 		if err := os.MkdirAll(destDir, 0700); err != nil {
-			fmt.Fprintf(os.Stderr, "[-] Cannot create target backup directory '%s': %v\n", destDir, err)
-			os.Exit(1)
+			return fmt.Errorf("cannot create target backup directory '%s': %w", destDir, err)
 		}
 	}
 
@@ -484,37 +599,35 @@ func backupWallet(sourcePath, destPath string) {
 	// existing good copy with partial ciphertext after an interruption.
 	tmp, err := os.CreateTemp(destDir, ".wallet-backup-*.tmp")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[-] Backup failed: could not create temporary file: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("backup failed: could not create temporary file: %w", err)
 	}
 	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	if err := tmp.Chmod(0600); err != nil {
 		_ = tmp.Close()
-		fmt.Fprintf(os.Stderr, "[-] Backup failed: could not secure temporary file: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("backup failed: could not secure temporary file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		fmt.Fprintf(os.Stderr, "[-] Backup failed: could not write temporary file: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("backup failed: could not write temporary file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		fmt.Fprintf(os.Stderr, "[-] Backup failed: could not sync temporary file: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("backup failed: could not sync temporary file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		fmt.Fprintf(os.Stderr, "[-] Backup failed: could not close temporary file: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("backup failed: could not close temporary file: %w", err)
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
-		fmt.Fprintf(os.Stderr, "[-] Backup failed: could not write to destination file '%s': %v\n", destPath, err)
-		os.Exit(1)
+		return fmt.Errorf("backup failed: could not write to destination file '%s': %w", destPath, err)
 	}
+	tmpPath = ""
 	if err := os.Chmod(destPath, 0600); err != nil {
-		fmt.Fprintf(os.Stderr, "[-] Backup failed: could not secure destination file '%s': %v\n", destPath, err)
-		os.Exit(1)
+		return fmt.Errorf("backup failed: could not secure destination file '%s': %w", destPath, err)
 	}
 
 	fmt.Println("==================================================")
@@ -525,6 +638,7 @@ func backupWallet(sourcePath, destPath string) {
 	fmt.Printf("  Wallet Address      : %s\n", ks.Address)
 	fmt.Println("  [OK] Encrypted wallet backup completed securely.")
 	fmt.Println("==================================================")
+	return nil
 }
 
 func walletCheck(filePath string) {
@@ -560,19 +674,18 @@ func walletCheck(filePath string) {
 }
 
 func showTransaction(txid string, daemonURL string, httpGet func(string) (*http.Response, error)) {
-	cleanTxid := strings.TrimSpace(txid)
-	fmt.Printf("[~] Querying transaction %s from daemon %s...\n", cleanTxid, daemonURL)
-	resp, err := httpGet(fmt.Sprintf("%s/tx?hash=%s", daemonURL, url.QueryEscape(cleanTxid)))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[-] Failed to connect to daemon: %v\n", err)
+	if err := showTransactionErr(txid, daemonURL, httpGet); err != nil {
+		fmt.Fprintf(os.Stderr, "[-] %v\n", err)
 		os.Exit(1)
 	}
-	defer resp.Body.Close()
+}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "[-] Transaction '%s' not found (HTTP %d)\n", cleanTxid, resp.StatusCode)
-		os.Exit(1)
+func showTransactionErr(txid string, daemonURL string, httpGet func(string) (*http.Response, error)) error {
+	cleanTxid := strings.TrimSpace(txid)
+	fmt.Printf("[~] Querying transaction %s from daemon %s...\n", cleanTxid, rpcauth.SanitizeURL(daemonURL))
+	body, err := fetchDaemonJSON(fmt.Sprintf("%s/tx?hash=%s", daemonURL, url.QueryEscape(cleanTxid)), maxRPCResponseBytes, httpGet)
+	if err != nil {
+		return fmt.Errorf("failed to query transaction '%s': %w", cleanTxid, err)
 	}
 
 	var res struct {
@@ -585,9 +698,10 @@ func showTransaction(txid string, daemonURL string, httpGet func(string) (*http.
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		fmt.Printf("[OK] Raw Transaction Data:\n%s\n", string(body))
-		return
+		return nil
 	}
 
+	netID := core.NetworkID()
 	fmt.Println("==================================================")
 	fmt.Println(" ARMAX TRANSACTION DETAILS:")
 	fmt.Println("==================================================")
@@ -596,59 +710,135 @@ func showTransaction(txid string, daemonURL string, httpGet func(string) (*http.
 	fmt.Printf("  Block Index    : #%d (Hash: %s)\n", res.BlockIndex, res.BlockHash)
 	fmt.Printf("  Sender         : %s\n", res.Tx.Sender)
 	fmt.Printf("  Recipient      : %s\n", res.Tx.Recipient)
-	fmt.Printf("  Amount         : %.8f %s (%d Armoids)\n", float64(res.Tx.Amount)/1e8, core.ActiveTicker(), res.Tx.Amount)
-	fmt.Printf("  Miner Fee      : %.8f %s (%d Armoids)\n", float64(res.Tx.Fee)/1e8, core.ActiveTicker(), res.Tx.Fee)
+	fmt.Printf("  Amount         : %s (%d Armoids)\n", core.FormatAmountWithTicker(res.Tx.Amount, netID), res.Tx.Amount)
+	fmt.Printf("  Miner Fee      : %s (%d Armoids)\n", core.FormatAmountWithTicker(res.Tx.Fee, netID), res.Tx.Fee)
 	fmt.Printf("  Nonce          : #%d\n", res.Tx.Nonce)
 	fmt.Printf("  Size           : %d bytes (ML-DSA-65)\n", res.Tx.Size())
 	fmt.Println("==================================================")
+	return nil
 }
 
 func rescanWallet(filePath string, daemonURL string, httpGet func(string) (*http.Response, error)) {
-	data, err := readBoundedKeystoreFile(filePath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[-] Cannot read keystore file '%s': %v\n", filePath, err)
+	if err := rescanWalletErr(filePath, daemonURL, httpGet); err != nil {
+		fmt.Fprintf(os.Stderr, "[-] %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func rescanWalletErr(filePath string, daemonURL string, httpGet func(string) (*http.Response, error)) error {
+	data, err := readBoundedKeystoreFile(filePath)
+	if err != nil {
+		return fmt.Errorf("cannot read keystore file '%s': %w", filePath, err)
+	}
 	var ks wallet.KeystoreFile
-	if err := json.Unmarshal(data, &ks); err != nil || validateKeystoreMetadata(&ks) != nil {
-		fmt.Fprintln(os.Stderr, "[-] Invalid keystore file format:", err)
-		os.Exit(1)
+	if err := json.Unmarshal(data, &ks); err != nil {
+		return fmt.Errorf("invalid keystore file format: %w", err)
+	}
+	if err := validateKeystoreMetadata(&ks); err != nil {
+		return fmt.Errorf("keystore integrity error: %w", err)
 	}
 
 	fmt.Printf("[~] Rescanning transactions for wallet address: %s...\n", ks.Address)
-	resp, err := httpGet(fmt.Sprintf("%s/history?address=%s", daemonURL, url.QueryEscape(ks.Address)))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[-] Failed to query transaction history: %v\n", err)
-		os.Exit(1)
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	type txHistoryRecord struct {
 		BlockIndex int              `json:"block_index"`
 		Timestamp  int64            `json:"timestamp"`
 		Status     string           `json:"status"`
 		Tx         core.Transaction `json:"tx"`
 	}
-
-	var txs []core.Transaction
-	var records []txHistoryRecord
-	if err := json.Unmarshal(body, &records); err == nil {
-		for _, rec := range records {
-			txs = append(txs, rec.Tx)
-		}
-	} else {
-		var legacyResp struct {
-			Address      string             `json:"address"`
-			Transactions []core.Transaction `json:"transactions"`
-		}
-		if errLegacy := json.Unmarshal(body, &legacyResp); errLegacy != nil {
-			fmt.Fprintf(os.Stderr, "[-] Failed to parse history response: %v\n", err)
-			os.Exit(1)
-		}
-		txs = legacyResp.Transactions
+	type pagedHistoryResponse struct {
+		Records          []txHistoryRecord `json:"records"`
+		ChainHeight      int               `json:"chain_height"`
+		ScannedFrom      int               `json:"scanned_from"`
+		ScannedTo        int               `json:"scanned_to"`
+		NextCursorHeight int               `json:"next_cursor_height"`
+		HasMore          bool              `json:"has_more"`
 	}
 
+	var txs []core.Transaction
+	seenHashes := make(map[string]struct{})
+	appendUnique := func(tx core.Transaction) {
+		h := tx.HashHex()
+		if _, dup := seenHashes[h]; dup {
+			return
+		}
+		seenHashes[h] = struct{}{}
+		txs = append(txs, tx)
+	}
+
+	baseEndpoint := fmt.Sprintf("%s/history?address=%s&format=paged&limit=250&batch_blocks=2000", daemonURL, url.QueryEscape(ks.Address))
+	body, err := fetchDaemonJSON(baseEndpoint, maxRPCResponseBytes, httpGet)
+	if err != nil {
+		return fmt.Errorf("failed to query transaction history: %w", err)
+	}
+
+	trimmed := strings.TrimSpace(string(body))
+	var windowWarning string
+	if strings.HasPrefix(trimmed, "[") {
+		var records []txHistoryRecord
+		if err := json.Unmarshal(body, &records); err != nil {
+			return fmt.Errorf("failed to parse history response: %w", err)
+		}
+		for _, rec := range records {
+			appendUnique(rec.Tx)
+		}
+		windowWarning = "[!] Note: daemon returned non-paged /history (bounded to recent ~2,000 blocks / 100 txs); older transactions may not be shown."
+	} else if strings.HasPrefix(trimmed, "{") {
+		var rawObj map[string]json.RawMessage
+		if err := json.Unmarshal(body, &rawObj); err != nil {
+			return fmt.Errorf("failed to parse history response: %w", err)
+		}
+		if _, isPaged := rawObj["records"]; isPaged {
+			prevCursor := -1
+			for pageNum := 0; pageNum < maxRescanPages; pageNum++ {
+				var page pagedHistoryResponse
+				if err := json.Unmarshal(body, &page); err != nil {
+					return fmt.Errorf("failed to parse paged history response: %w", err)
+				}
+				for _, rec := range page.Records {
+					if len(txs) >= maxRescanRecords {
+						windowWarning = fmt.Sprintf("[!] Warning: rescan reached client display cap (%d txs at height #%d); older transactions omitted.", maxRescanRecords, page.ScannedTo)
+						break
+					}
+					appendUnique(rec.Tx)
+				}
+				if windowWarning != "" || !page.HasMore || page.NextCursorHeight < 0 {
+					break
+				}
+				if prevCursor >= 0 && page.NextCursorHeight >= prevCursor {
+					windowWarning = fmt.Sprintf("[!] Warning: rescan stopped at height #%d due to non-advancing cursor; older transactions may be omitted.", page.ScannedTo)
+					break
+				}
+				if pageNum+1 >= maxRescanPages {
+					windowWarning = fmt.Sprintf("[!] Warning: rescan reached page limit (%d pages, stopped at height #%d); older transactions may be omitted.", maxRescanPages, page.ScannedTo)
+					break
+				}
+				prevCursor = page.NextCursorHeight
+				nextURL := fmt.Sprintf("%s&cursor_height=%d", baseEndpoint, page.NextCursorHeight)
+				body, err = fetchDaemonJSON(nextURL, maxRPCResponseBytes, httpGet)
+				if err != nil {
+					return fmt.Errorf("failed to query transaction history page %d: %w", pageNum+2, err)
+				}
+			}
+		} else if _, isLegacy := rawObj["transactions"]; isLegacy {
+			var legacyResp struct {
+				Address      string             `json:"address"`
+				Transactions []core.Transaction `json:"transactions"`
+			}
+			if err := json.Unmarshal(body, &legacyResp); err != nil {
+				return fmt.Errorf("failed to parse legacy history response: %w", err)
+			}
+			for _, tx := range legacyResp.Transactions {
+				appendUnique(tx)
+			}
+			windowWarning = "[!] Note: daemon returned non-paged /history (bounded to recent ~2,000 blocks / 100 txs); older transactions may not be shown."
+		} else {
+			return fmt.Errorf("failed to parse history response: unexpected JSON object")
+		}
+	} else {
+		return fmt.Errorf("failed to parse history response: unexpected payload")
+	}
+
+	netID := core.NetworkID()
 	fmt.Println("==================================================")
 	fmt.Printf(" RESCAN RESULTS FOR %s (%d txs found):\n", ks.Address, len(txs))
 	fmt.Println("==================================================")
@@ -659,28 +849,31 @@ func rescanWallet(filePath string, daemonURL string, httpGet func(string) (*http
 		} else if core.MatchAddress(tx.Sender, ks.Address) {
 			role = "Sent"
 		}
-		fmt.Printf("  [%d] %s: %.8f %s | Nonce #%d | Fee: %d Armoids | TXID: %s\n",
-			i+1, role, float64(tx.Amount)/1e8, core.ActiveTicker(), tx.Nonce, tx.Fee, tx.HashHex())
+		fmt.Printf("  [%d] %s: %s | Nonce #%d | Fee: %d Armoids | TXID: %s\n",
+			i+1, role, core.FormatAmountWithTicker(tx.Amount, netID), tx.Nonce, tx.Fee, tx.HashHex())
 	}
 	if len(txs) == 0 {
 		fmt.Println("  (no transactions recorded yet for this address)")
 	}
+	if windowWarning != "" {
+		fmt.Println(windowWarning)
+	}
 	fmt.Println("==================================================")
+	return nil
 }
 
 func checkBalance(address string, daemonURL string, httpGet func(string) (*http.Response, error)) {
-	fmt.Printf("[~] Connecting to daemon %s for address: %s...\n", daemonURL, address)
-	resp, err := httpGet(daemonURL + "/balance?address=" + url.QueryEscape(address))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "[-] Failed to connect to daemon (ensure armcoind is running):", err)
+	if err := checkBalanceErr(address, daemonURL, httpGet); err != nil {
+		fmt.Fprintf(os.Stderr, "[-] %v\n", err)
 		os.Exit(1)
 	}
-	defer resp.Body.Close()
+}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+func checkBalanceErr(address string, daemonURL string, httpGet func(string) (*http.Response, error)) error {
+	fmt.Printf("[~] Connecting to daemon %s for address: %s...\n", rpcauth.SanitizeURL(daemonURL), address)
+	body, err := fetchDaemonJSON(daemonURL+"/balance?address="+url.QueryEscape(address), maxBalanceResponseBytes, httpGet)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "[-] Failed to read daemon response:", err)
-		os.Exit(1)
+		return fmt.Errorf("balance query failed (ensure armcoind is running): %w", err)
 	}
 
 	var result struct {
@@ -697,7 +890,7 @@ func checkBalance(address string, daemonURL string, httpGet func(string) (*http.
 
 	if err := json.Unmarshal(body, &result); err != nil {
 		fmt.Printf("[OK] Raw response:\n%s\n", string(body))
-		return
+		return nil
 	}
 
 	nextNonce := result.NextNonce
@@ -705,46 +898,48 @@ func checkBalance(address string, daemonURL string, httpGet func(string) (*http.
 		nextNonce = result.PendingNonce + 1
 	}
 
+	netID := core.NetworkID()
 	fmt.Println("\n==================================================")
 	fmt.Println(" ARMAX ACCOUNT DETAILS:")
 	fmt.Println("==================================================")
 	fmt.Printf("  Wallet Address    : %s\n", result.Address)
 	if result.ImmatureBalance > 0 {
-		fmt.Printf("  Spendable Balance : %.8f %s (%d Armoids)\n", float64(result.SpendableBalance)/1e8, core.ActiveTicker(), result.SpendableBalance)
-		fmt.Printf("  Immature Rewards  : %.8f %s (%d Armoids) [< %d block confirmations]\n", float64(result.ImmatureBalance)/1e8, core.ActiveTicker(), result.ImmatureBalance, result.CoinbaseMaturity)
-		fmt.Printf("  Total Confirmed   : %.8f %s (%d Armoids)\n", float64(result.Balance)/1e8, core.ActiveTicker(), result.Balance)
+		fmt.Printf("  Spendable Balance : %s (%d Armoids)\n", core.FormatAmountWithTicker(result.SpendableBalance, netID), result.SpendableBalance)
+		fmt.Printf("  Immature Rewards  : %s (%d Armoids) [< %d block confirmations]\n", core.FormatAmountWithTicker(result.ImmatureBalance, netID), result.ImmatureBalance, result.CoinbaseMaturity)
+		fmt.Printf("  Total Confirmed   : %s (%d Armoids)\n", core.FormatAmountWithTicker(result.Balance, netID), result.Balance)
 	} else {
-		fmt.Printf("  Confirmed Balance : %.8f %s (%d Armoids)\n", float64(result.Balance)/1e8, core.ActiveTicker(), result.Balance)
-		fmt.Printf("  Available Balance : %.8f %s (%d Armoids) [after pending mempool txs]\n", float64(result.PendingBalance)/1e8, core.ActiveTicker(), result.PendingBalance)
+		fmt.Printf("  Confirmed Balance : %s (%d Armoids)\n", core.FormatAmountWithTicker(result.Balance, netID), result.Balance)
+		fmt.Printf("  Available Balance : %s (%d Armoids) [after pending mempool txs]\n", core.FormatAmountWithTicker(result.PendingBalance, netID), result.PendingBalance)
 	}
 	fmt.Printf("  Account Nonce     : #%d (Pending Nonce: #%d, Next TX Nonce: #%d)\n", result.Nonce, result.PendingNonce, nextNonce)
 	fmt.Printf("  Query Timestamp   : %s\n", time.Now().Format("2006-01-02 15:04:05"))
 	fmt.Println("==================================================")
+	return nil
 }
 
 func showMempool(daemonURL string, httpGet func(string) (*http.Response, error)) {
-	fmt.Printf("[~] Querying mempool queue from daemon %s...\n", daemonURL)
-	resp, err := httpGet(daemonURL + "/mempool")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "[-] Failed to connect to daemon (ensure armcoind is running):", err)
+	if err := showMempoolErr(daemonURL, httpGet); err != nil {
+		fmt.Fprintf(os.Stderr, "[-] %v\n", err)
 		os.Exit(1)
 	}
-	defer resp.Body.Close()
+}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "[-] Failed to retrieve mempool from daemon (HTTP %d)\n", resp.StatusCode)
-		os.Exit(1)
+func showMempoolErr(daemonURL string, httpGet func(string) (*http.Response, error)) error {
+	fmt.Printf("[~] Querying mempool queue from daemon %s...\n", rpcauth.SanitizeURL(daemonURL))
+	body, err := fetchDaemonJSON(daemonURL+"/mempool", maxRPCResponseBytes, httpGet)
+	if err != nil {
+		return fmt.Errorf("failed to retrieve mempool from daemon: %w", err)
 	}
 
 	var txs []core.Transaction
-	if json.Unmarshal(body, &txs) != nil {
+	if errArr := json.Unmarshal(body, &txs); errArr != nil {
 		var mp struct {
 			Transactions []core.Transaction `json:"transactions"`
 		}
-		if json.Unmarshal(body, &mp) == nil {
-			txs = mp.Transactions
+		if errObj := json.Unmarshal(body, &mp); errObj != nil {
+			return fmt.Errorf("failed to parse mempool response: %w", errObj)
 		}
+		txs = mp.Transactions
 	}
 
 	totalBytes := 0
@@ -769,4 +964,5 @@ func showMempool(daemonURL string, httpGet func(string) (*http.Response, error))
 		fmt.Println("  (mempool queue is currently empty - 0 pending transactions)")
 	}
 	fmt.Println("==================================================")
+	return nil
 }
