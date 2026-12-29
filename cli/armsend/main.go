@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"flag"
@@ -13,9 +14,19 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/core/pqsig"
 	"github.com/armaxcoincore/armax-coin/internal/rpcauth"
 	"github.com/armaxcoincore/armax-coin/wallet"
 )
+
+const (
+	defaultWaitTimeout  = 10 * time.Minute
+	defaultWaitInterval = 3 * time.Second
+	maxWaitBodyBytes    = 4 << 20
+	maxWaitNotFound     = 2
+)
+
+var placeholderSigHex = strings.Repeat("0", 2*pqsig.SignatureSize)
 
 type BalanceResponse struct {
 	Address          string `json:"address"`
@@ -67,22 +78,175 @@ func sendNetworkLabel(netID string) string {
 	return core.NetworkBadgeForNetworkID(netID) + " (" + core.TickerForNetworkID(netID) + ")"
 }
 
-// amountText formats Armoids exactly (no float rounding) with the active network's ticker, for
-// human-readable output. JSON output keeps its existing numeric fields for compatibility.
+// amountText formats Armoids exactly (no float rounding) with the active network's ticker.
 func amountText(armoids int64) string {
 	return core.FormatAmountWithTicker(armoids, core.GetActiveNetwork().NetworkID)
+}
+
+func validateDaemonURLForMode(daemonURL string, localMainnet bool) error {
+	if (localMainnet || core.IsLocalMainnet()) && !rpcauth.IsLoopbackURL(daemonURL) {
+		return fmt.Errorf("-local-mainnet refuses non-loopback daemon URL %q (only localhost, 127.0.0.0/8, or ::1 permitted)", rpcauth.SanitizeURL(daemonURL))
+	}
+	return nil
+}
+
+// readKeystorePublicMetadata loads unencrypted address and public key metadata from a keystore
+// file within MaxKeystoreFileSize so pre-unlock checks (self-transfer, -dry-run) never touch
+// private key material.
+func readKeystorePublicMetadata(filePath string) (*wallet.KeystoreFile, error) {
+	fi, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() > wallet.MaxKeystoreFileSize {
+		return nil, fmt.Errorf("keystore file size (%d bytes) exceeds maximum allowable limit (%d bytes)", fi.Size(), wallet.MaxKeystoreFileSize)
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, wallet.MaxKeystoreFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > wallet.MaxKeystoreFileSize {
+		return nil, fmt.Errorf("keystore file exceeds maximum limit (%d bytes)", wallet.MaxKeystoreFileSize)
+	}
+	var ks wallet.KeystoreFile
+	if err := json.Unmarshal(data, &ks); err != nil {
+		return nil, fmt.Errorf("invalid keystore JSON format: %w", err)
+	}
+	if strings.TrimSpace(ks.Address) == "" {
+		return nil, fmt.Errorf("keystore integrity failure: missing stored address")
+	}
+	if strings.TrimSpace(ks.PublicKey) == "" {
+		return nil, fmt.Errorf("keystore integrity failure: missing stored public key")
+	}
+	return &ks, nil
+}
+
+// measureStandardTxEffectiveSize returns the canonical effective size of an unsigned standard
+// transaction using a zero-byte ML-DSA-65 placeholder signature (without signing).
+func measureStandardTxEffectiveSize(tx core.Transaction, nextHeight int) int {
+	tx.SigAlg = pqsig.SigAlgMLDSA65
+	tx.Signature = placeholderSigHex
+	tx.InvalidateCache()
+	return core.FeeEffectiveTxSize(&tx, nextHeight)
+}
+
+func confirmBroadcast(r io.Reader, w io.Writer, activeNet core.NetworkProfile, sender, recipient string, amount, fee, nonce int64) error {
+	netLabel := sendNetworkLabel(activeNet.NetworkID)
+	fmt.Fprintln(w, "==================================================")
+	fmt.Fprintln(w, " CONFIRM TRANSACTION BEFORE BROADCAST:")
+	fmt.Fprintln(w, "==================================================")
+	fmt.Fprintf(w, "  Network     : %s\n", netLabel)
+	fmt.Fprintf(w, "  Sender      : %s\n", sender)
+	fmt.Fprintf(w, "  Recipient   : %s\n", recipient)
+	fmt.Fprintf(w, "  Amount      : %s (%d Armoids)\n", core.FormatAmountWithTicker(amount, activeNet.NetworkID), amount)
+	fmt.Fprintf(w, "  Miner Fee   : %s (%d Armoids)\n", core.FormatAmountWithTicker(fee, activeNet.NetworkID), fee)
+	fmt.Fprintf(w, "  Total Spend : %s (%d Armoids)\n", core.FormatAmountWithTicker(amount+fee, activeNet.NetworkID), amount+fee)
+	fmt.Fprintf(w, "  Nonce       : #%d\n", nonce)
+	fmt.Fprintln(w, "==================================================")
+	fmt.Fprint(w, "Type 'send' to sign and broadcast this transaction: ")
+	line, _ := bufio.NewReader(r).ReadString('\n')
+	if strings.TrimSpace(line) != "send" {
+		return fmt.Errorf("transaction cancelled before signing")
+	}
+	return nil
+}
+
+func waitForConfirmation(txHash, daemonURL, expectedNetID string, timeout, interval time.Duration, jsonMode bool, httpGet func(string) (*http.Response, error)) error {
+	if timeout <= 0 {
+		return fmt.Errorf("wait timeout must be greater than 0")
+	}
+	if interval <= 0 {
+		interval = defaultWaitInterval
+	}
+	waitStart := time.Now()
+	deadline := waitStart.Add(timeout)
+	if !jsonMode {
+		fmt.Printf("[~] Waiting for transaction %s to be included in block (timeout: %s)...\n", txHash, timeout)
+	}
+	endpoint := fmt.Sprintf("%s/tx?hash=%s", daemonURL, url.QueryEscape(txHash))
+	notFoundCount := 0
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("timed out after %s waiting for transaction %s confirmation", timeout, txHash)
+		}
+		sleepDur := interval
+		if sleepDur > remaining {
+			sleepDur = remaining
+		}
+		time.Sleep(sleepDur)
+
+		checkResp, err := httpGet(endpoint)
+		if err != nil {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timed out after %s waiting for transaction %s confirmation (last error: %v)", timeout, txHash, err)
+			}
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(checkResp.Body, maxWaitBodyBytes+1))
+		checkResp.Body.Close()
+		if readErr != nil {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timed out after %s waiting for transaction %s confirmation (read error: %v)", timeout, txHash, readErr)
+			}
+			continue
+		}
+		if int64(len(data)) > maxWaitBodyBytes {
+			return fmt.Errorf("daemon /tx response during -wait exceeded maximum size (%d bytes)", maxWaitBodyBytes)
+		}
+		gotNet := strings.TrimSpace(checkResp.Header.Get("X-Network-ID"))
+		if gotNet == "" {
+			return fmt.Errorf("network check failed during -wait: daemon did not report X-Network-ID (expected %s)", expectedNetID)
+		}
+		if !strings.EqualFold(gotNet, expectedNetID) {
+			return fmt.Errorf("network mismatch during -wait: daemon is on %s, expected %s", gotNet, expectedNetID)
+		}
+		if checkResp.StatusCode == http.StatusNotFound {
+			notFoundCount++
+			if notFoundCount >= maxWaitNotFound {
+				return fmt.Errorf("transaction %s was not found in mempool or chain (evicted or dropped)", txHash)
+			}
+			continue
+		}
+		if checkResp.StatusCode == http.StatusOK {
+			notFoundCount = 0
+			var res struct {
+				Status        string `json:"status"`
+				BlockIndex    int    `json:"block_index"`
+				Confirmations int    `json:"confirmations"`
+			}
+			if json.Unmarshal(data, &res) == nil {
+				if res.Status == "confirmed" && res.Confirmations >= 1 {
+					if !jsonMode {
+						elapsed := int(time.Since(waitStart).Seconds())
+						fmt.Printf("[%s] [OK] Transaction mined into Block #%d (%d confirmation(s), %ds)!\n",
+							time.Now().Format("15:04:05"), res.BlockIndex, res.Confirmations, elapsed)
+					}
+					return nil
+				}
+				if strings.EqualFold(res.Status, "rejected") || strings.EqualFold(res.Status, "evicted") {
+					return fmt.Errorf("transaction %s was %s before confirmation", txHash, res.Status)
+				}
+			}
+		}
+	}
 }
 
 func printUsage() {
 	fmt.Fprint(os.Stderr, `armsend - send coins and query transactions
 
 Usage:
-  armsend -to <ADDRESS> -amount <DECIMAL> [-fee <DECIMAL>] [-wallet <FILE>]
-  armsend -to <ADDRESS> -amount-armoids <N> [-fee-armoids <N>] [-wallet <FILE>]
+  armsend -to <ADDRESS> -amount <DECIMAL> [-fee <DECIMAL>] [-wallet <FILE>] [-yes]
+  armsend -to <ADDRESS> -amount-armoids <N> [-fee-armoids <N>] [-wallet <FILE>] [-yes]
   armsend -mempool | -decode <TXID> | -confirmations <TXID> | -estimatefee | -info | -version
 
-Sending:    -to, -amount, -amount-armoids, -fee, -fee-armoids, -dry-run, -wait
-Connection: -network, -daemon, -rpcport, -p2pport, -rpcuser, -rpcpassword, -datadir
+Sending:    -to, -amount, -amount-armoids, -fee, -fee-armoids, -dry-run, -yes, -wait, -wait-timeout
+Connection: -network, -local-mainnet, -daemon, -rpcport, -p2pport, -rpcuser, -rpcpassword, -datadir
 Output:     -json (machine-readable; errors are JSON objects on stdout)
 
 Environment:
@@ -92,7 +256,8 @@ Environment:
 
 Examples:
   armsend -to armx1... -amount 10.5
-  armsend -to armx1... -amount 10.5 -fee 0.0001 -dry-run
+  armsend -to armx1... -amount 10.5 -dry-run
+  armsend -to armx1... -amount 10.5 -yes
   armsend -mempool
   armsend -decode <TXID>
 
@@ -116,13 +281,15 @@ func main() {
 	daemonPtr := flag.String("daemon", "", "RPC daemon node URL (default: profile port)")
 	rpcUserPtr := flag.String("rpcuser", os.Getenv("ARMX_RPC_USER"), "Username for RPC authentication (or ARMX_RPC_USER)")
 	rpcPasswordPtr := flag.String("rpcpassword", os.Getenv("ARMX_RPC_PASSWORD"), "Password for RPC authentication (prefer ARMX_RPC_PASSWORD env var)")
-	dryRunPtr := flag.Bool("dry-run", false, "Validate transaction parameters and balance without broadcasting to network")
+	dryRunPtr := flag.Bool("dry-run", false, "Validate transaction parameters and balance without signing or broadcasting to network")
+	yesPtr := flag.Bool("yes", false, "Skip interactive confirmation prompt before signing and broadcasting")
 	estimateFeePtr := flag.Bool("estimatefee", false, "Calculate and display estimated minimum transaction fee")
 	mempoolPtr := flag.Bool("mempool", false, "Display unconfirmed transactions waiting in daemon mempool")
 	getMempoolInfoPtr := flag.Bool("getmempoolinfo", false, "Display unconfirmed transactions waiting in daemon mempool (deprecated alias for -mempool)")
 	decodePtr := flag.String("decode", "", "Query and decode details of a transaction by TXID")
 	confirmationsPtr := flag.String("confirmations", "", "Query confirmation count for a given transaction TXID")
 	waitPtr := flag.Bool("wait", false, "Wait until transaction is included in a block with at least 1 confirmation")
+	waitTimeoutPtr := flag.Duration("wait-timeout", defaultWaitTimeout, "Maximum time to wait for confirmation when -wait is set")
 	jsonPtr := flag.Bool("json", false, "Output results in JSON format for scripting and automation")
 	portPtr := flag.String("port", "", "RPC Daemon port (deprecated: use -rpcport)")
 	rpcPortPtr := flag.String("rpcport", "", "RPC Daemon port (overrides default)")
@@ -176,9 +343,19 @@ func main() {
 	}
 
 	walletExplicit := false
+	amountArmoidsSet := false
+	feeArmoidsSet := false
+	feeSet := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "wallet" || f.Name == "file" {
+		switch f.Name {
+		case "wallet", "file":
 			walletExplicit = true
+		case "amount-armoids":
+			amountArmoidsSet = true
+		case "fee-armoids":
+			feeArmoidsSet = true
+		case "fee":
+			feeSet = true
 		}
 	})
 
@@ -262,11 +439,20 @@ func main() {
 			daemonURL = cliNet.DaemonURL
 		}
 	}
+	if err := validateDaemonURLForMode(daemonURL, *localMainnetPtr); err != nil {
+		exitError(*jsonPtr, err.Error())
+	}
 
-	// Helper function for authenticated HTTP GET requests
+	// Helper function for authenticated HTTP GET requests (redirects disabled so credentials and
+	// loopback checks cannot be forwarded to another host).
 	httpGetAuth := func(endpoint string) (*http.Response, error) {
-		client := &http.Client{Timeout: 10 * time.Second}
-		req, err := http.NewRequest("GET", endpoint, nil)
+		client := &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -276,10 +462,15 @@ func main() {
 		return client.Do(req)
 	}
 
-	// Helper function for authenticated HTTP POST requests
+	// Helper function for authenticated HTTP POST requests (redirects disabled).
 	httpPostAuth := func(endpoint string, contentType string, body io.Reader) (*http.Response, error) {
-		client := &http.Client{Timeout: 15 * time.Second}
-		req, err := http.NewRequest("POST", endpoint, body)
+		client := &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		req, err := http.NewRequest(http.MethodPost, endpoint, body)
 		if err != nil {
 			return nil, err
 		}
@@ -374,9 +565,10 @@ func main() {
 		if *jsonPtr {
 			out, _ := json.Marshal(map[string]interface{}{
 				"typical_size_bytes": typicalTxSize,
-				"fee_armx":           float64(estFee) / 1e8,
+				"fee_armx":           core.FormatArmxDecimal(estFee),
 				"fee_armoids":        estFee,
 				"binary_size_bytes":  binaryTxSize,
+				"binary_fee_armx":    core.FormatArmxDecimal(binFee),
 				"binary_fee_armoids": binFee,
 			})
 			fmt.Println(string(out))
@@ -449,7 +641,10 @@ func main() {
 
 	// Resolve send amount (priority: -amount-armoids, then -amount, then -amount-armx)
 	var finalAmount int64 = 0
-	if *amountArmoidsPtr > 0 {
+	if amountArmoidsSet {
+		if *amountArmoidsPtr <= 0 {
+			exitError(*jsonPtr, fmt.Sprintf("Invalid -amount-armoids '%d': must be greater than 0", *amountArmoidsPtr))
+		}
 		if *amountArmoidsPtr > core.MaxSupply {
 			exitError(*jsonPtr, fmt.Sprintf("Invalid -amount-armoids '%d': exceeds maximum supply (%d)", *amountArmoidsPtr, core.MaxSupply))
 		}
@@ -459,33 +654,51 @@ func main() {
 		if err != nil {
 			exitError(*jsonPtr, fmt.Sprintf("Invalid -amount '%s': %v", *amountPtr, err))
 		}
+		if parsed <= 0 {
+			exitError(*jsonPtr, fmt.Sprintf("Invalid -amount '%s': must be greater than 0", *amountPtr))
+		}
 		finalAmount = parsed
 	} else if *amountArmxPtr != "" {
 		parsed, err := core.ParseArmxDecimal(*amountArmxPtr)
 		if err != nil {
 			exitError(*jsonPtr, fmt.Sprintf("Invalid -amount-armx '%s': %v", *amountArmxPtr, err))
 		}
+		if parsed <= 0 {
+			exitError(*jsonPtr, fmt.Sprintf("Invalid -amount-armx '%s': must be greater than 0", *amountArmxPtr))
+		}
 		finalAmount = parsed
 	}
 
-	// Resolve transaction fee
+	// Resolve transaction fee (explicit -fee / -fee-armoids must never be negative or silently upgraded)
 	var userFee int64 = 0
-	if *feeArmoidsPtr > 0 {
+	userFeeExplicit := false
+	if feeArmoidsSet {
+		if *feeArmoidsPtr < 0 {
+			exitError(*jsonPtr, fmt.Sprintf("Invalid -fee-armoids '%d': cannot be negative", *feeArmoidsPtr))
+		}
 		if *feeArmoidsPtr > core.MaxSupply {
 			exitError(*jsonPtr, fmt.Sprintf("Invalid -fee-armoids '%d': exceeds maximum supply (%d)", *feeArmoidsPtr, core.MaxSupply))
 		}
 		userFee = *feeArmoidsPtr
-	} else if *feePtr != "" {
+		userFeeExplicit = true
+	} else if feeSet {
 		parsedFee, err := core.ParseArmxDecimal(*feePtr)
 		if err != nil {
 			exitError(*jsonPtr, fmt.Sprintf("Invalid -fee '%s': %v", *feePtr, err))
 		}
+		if parsedFee < 0 {
+			exitError(*jsonPtr, fmt.Sprintf("Invalid -fee '%s': cannot be negative", *feePtr))
+		}
 		userFee = parsedFee
+		userFeeExplicit = true
 	}
 
 	if *toPtr == "" || finalAmount <= 0 {
 		printUsage()
 		os.Exit(2)
+	}
+	if *waitPtr && *waitTimeoutPtr <= 0 {
+		exitError(*jsonPtr, fmt.Sprintf("Invalid -wait-timeout '%s': must be greater than 0", *waitTimeoutPtr))
 	}
 
 	minBoundFee := userFee
@@ -505,21 +718,52 @@ func main() {
 		exitError(*jsonPtr, fmt.Sprintf("Invalid recipient address '%s': must be canonical Bech32 for this network (%s1...)", *toPtr, core.ActiveAddressHRP()))
 	}
 
-	passphrase, err := wallet.PromptPassphrase("ARMX_WALLET_PASSPHRASE", "Enter keystore passphrase: ")
-	if err != nil {
-		exitError(*jsonPtr, fmt.Sprintf("Passphrase error: %v", err))
+	// Inspect unencrypted keystore metadata before prompting for a passphrase so self-transfers
+	// and -dry-run never prompt for or decrypt private key material unnecessarily.
+	ksMeta, metaErr := readKeystorePublicMetadata(targetWalletFile)
+	if metaErr != nil {
+		exitError(*jsonPtr, fmt.Sprintf("Failed to read wallet keystore '%s': %v", targetWalletFile, metaErr))
+	}
+	if core.MatchAddress(ksMeta.Address, *toPtr) {
+		exitError(*jsonPtr, fmt.Sprintf("Refusing self-transfer: recipient '%s' is the same as sender address '%s'", *toPtr, ksMeta.Address))
 	}
 
-	w, err := wallet.DecryptAndLoadKeystore(passphrase, targetWalletFile)
-	if err != nil {
-		exitError(*jsonPtr, fmt.Sprintf("Failed to unlock wallet keystore '%s': %v", targetWalletFile, err))
+	var senderAddr, senderPub string
+	var unlockedWallet *wallet.Wallet
+	if *dryRunPtr {
+		if !core.ValidateAddress(ksMeta.Address) {
+			if netID, ok := core.NetworkIDForAddress(ksMeta.Address); ok {
+				exitError(*jsonPtr, fmt.Sprintf("Keystore belongs to network %s; active network is %s", netID, activeNet.NetworkID))
+			}
+			exitError(*jsonPtr, fmt.Sprintf("Keystore address '%s' is not valid for %s", ksMeta.Address, activeNet.NetworkID))
+		}
+		if derived, err := wallet.AddressFromPubKeyHex(strings.TrimSpace(ksMeta.PublicKey)); err != nil || !core.MatchAddress(ksMeta.Address, derived) {
+			exitError(*jsonPtr, "Keystore integrity failure: stored public key does not match stored address")
+		}
+		senderAddr = ksMeta.Address
+		senderPub = strings.TrimSpace(ksMeta.PublicKey)
+	} else {
+		passphrase, err := wallet.PromptPassphrase("ARMX_WALLET_PASSPHRASE", "Enter keystore passphrase: ")
+		if err != nil {
+			exitError(*jsonPtr, fmt.Sprintf("Passphrase error: %v", err))
+		}
+		w, err := wallet.DecryptAndLoadKeystore(passphrase, targetWalletFile)
+		if err != nil {
+			exitError(*jsonPtr, fmt.Sprintf("Failed to unlock wallet keystore '%s': %v", targetWalletFile, err))
+		}
+		defer w.Zeroize()
+		if core.MatchAddress(w.Address, *toPtr) {
+			exitError(*jsonPtr, fmt.Sprintf("Refusing self-transfer: recipient '%s' is the same as sender address '%s'", *toPtr, w.Address))
+		}
+		unlockedWallet = w
+		senderAddr = w.Address
+		senderPub = w.PublicKey
 	}
-	defer w.Zeroize()
 
 	if !*jsonPtr {
-		fmt.Printf("[~] Querying account nonce and balance from %s...\n", daemonURL)
+		fmt.Printf("[~] Querying account nonce and balance from %s...\n", rpcauth.SanitizeURL(daemonURL))
 	}
-	resp, err := httpGetAuth(fmt.Sprintf("%s/balance?address=%s", daemonURL, url.QueryEscape(w.Address)))
+	resp, err := httpGetAuth(fmt.Sprintf("%s/balance?address=%s", daemonURL, url.QueryEscape(senderAddr)))
 	if err != nil {
 		exitError(*jsonPtr, fmt.Sprintf("Failed to query daemon: %v", err))
 	}
@@ -550,83 +794,49 @@ func main() {
 	}
 
 	nextHeight := queryNextBlockHeight(httpGetAuth, daemonURL, activeNet.NetworkID)
-	preSignMinFee := userFee
-	if estFee := wallet.EstimateMinMempoolFeeAtHeight(w, *toPtr, finalAmount, txNonce, nextHeight); preSignMinFee < estFee {
-		preSignMinFee = estFee
-	}
-	if finalAmount > core.MaxSupply-preSignMinFee {
-		exitError(*jsonPtr, fmt.Sprintf("Transaction amount (%d) + fee (%d) exceeds maximum supply (%d)", finalAmount, preSignMinFee, core.MaxSupply))
-	}
+	pubWallet := &wallet.Wallet{Address: senderAddr, PublicKey: senderPub}
 
-	preSignAvailBal := balResp.PendingBalance
-	if balResp.ImmatureBalance > 0 || balResp.SpendableBalance > 0 {
-		preSignAvailBal = balResp.SpendableBalance
-	}
-	if preSignAvailBal < finalAmount+preSignMinFee {
-		preSignTotal := finalAmount + preSignMinFee
-		if balResp.ImmatureBalance > 0 {
-			exitError(*jsonPtr, fmt.Sprintf("Insufficient spendable balance: has %s spendable (%s immature < %d blocks), requires %s (amount %s + fee %s)",
-				amountText(preSignAvailBal), amountText(balResp.ImmatureBalance), activeNet.CoinbaseMaturity,
-				amountText(preSignTotal), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(preSignMinFee)))
+	// Determine exact relay fee without calling PrivateKey.Sign.
+	var txFee int64
+	var effSize int
+	if userFeeExplicit {
+		candidate := core.Transaction{
+			Sender:    senderAddr,
+			SenderPub: senderPub,
+			Recipient: *toPtr,
+			Amount:    finalAmount,
+			Fee:       userFee,
+			Nonce:     txNonce,
 		}
-		exitError(*jsonPtr, fmt.Sprintf("Insufficient balance: has %s, requires %s (amount %s + fee %s)",
-			amountText(preSignAvailBal), amountText(preSignTotal), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(preSignMinFee)))
-	}
-
-	if !*jsonPtr {
-		fmt.Printf("[+] Sender Address     : %s\n", w.Address)
-		fmt.Printf("[+] Available Balance  : %s (%d Armoids)\n", amountText(balResp.PendingBalance), balResp.PendingBalance)
-		fmt.Printf("[+] Current Nonce      : #%d\n", balResp.PendingNonce)
-	}
-
-	if !*jsonPtr {
-		fmt.Printf("[+] Next TX Nonce      : #%d\n", txNonce)
-	}
-
-	// Construct transaction and calculate minimum fee using consensus FeeEffectiveTxSize
-	tx := core.Transaction{
-		Sender:    w.Address,
-		SenderPub: w.PublicKey,
-		Recipient: *toPtr,
-		Amount:    finalAmount,
-		Fee:       userFee,
-		Nonce:     txNonce,
-	}
-
-	if err := tx.Sign(w.PrivateKey); err != nil {
-		exitError(*jsonPtr, fmt.Sprintf("Post-quantum signature creation failed: %v", err))
-	}
-
-	effSize := core.FeeEffectiveTxSize(&tx, nextHeight)
-	minRequiredFee := core.CalculateMinMempoolFee(effSize)
-	if userFee < minRequiredFee {
-		if userFee == 0 {
-			if !*jsonPtr {
-				fmt.Printf("[+] Automatic fee applied: %s (%d Armoids for %d effective bytes)\n",
-					amountText(minRequiredFee), minRequiredFee, effSize)
-			}
-		} else {
-			if !*jsonPtr {
-				fmt.Fprintf(os.Stderr, "[!] User fee (%s) below minimum relay fee. Automatically upgraded to: %s (%d Armoids for %d effective bytes)\n",
-					amountText(userFee), amountText(minRequiredFee), minRequiredFee, effSize)
-			}
+		effSize = measureStandardTxEffectiveSize(candidate, nextHeight)
+		minRequiredFee := core.CalculateMinMempoolFee(effSize)
+		if userFee < minRequiredFee {
+			exitError(*jsonPtr, fmt.Sprintf("Specified fee %s (%d Armoids) is below required minimum relay fee %s (%d Armoids for %d effective bytes); omit -fee/-fee-armoids for automatic fee or raise the fee",
+				amountText(userFee), userFee, amountText(minRequiredFee), minRequiredFee, effSize))
 		}
-		tx.Fee = minRequiredFee
-		if err := tx.Sign(w.PrivateKey); err != nil {
-			exitError(*jsonPtr, fmt.Sprintf("Re-signing failed: %v", err))
+		txFee = userFee
+	} else {
+		txFee = wallet.EstimateMinMempoolFeeAtHeight(pubWallet, *toPtr, finalAmount, txNonce, nextHeight)
+		candidate := core.Transaction{
+			Sender:    senderAddr,
+			SenderPub: senderPub,
+			Recipient: *toPtr,
+			Amount:    finalAmount,
+			Fee:       txFee,
+			Nonce:     txNonce,
 		}
-		if effAfter := core.FeeEffectiveTxSize(&tx, nextHeight); core.CalculateMinMempoolFee(effAfter) > tx.Fee {
-			tx.Fee = core.CalculateMinMempoolFee(effAfter)
-			if err := tx.Sign(w.PrivateKey); err != nil {
-				exitError(*jsonPtr, fmt.Sprintf("Re-signing failed: %v", err))
-			}
+		effSize = measureStandardTxEffectiveSize(candidate, nextHeight)
+		if !*jsonPtr {
+			fmt.Printf("[+] Automatic fee applied: %s (%d Armoids for %d effective bytes)\n",
+				amountText(txFee), txFee, effSize)
 		}
 	}
 
-	if finalAmount > core.MaxSupply-tx.Fee {
-		exitError(*jsonPtr, fmt.Sprintf("Transaction amount (%d) + fee (%d) exceeds maximum supply (%d)", finalAmount, tx.Fee, core.MaxSupply))
+	if finalAmount > core.MaxSupply-txFee {
+		exitError(*jsonPtr, fmt.Sprintf("Transaction amount (%d) + fee (%d) exceeds maximum supply (%d)", finalAmount, txFee, core.MaxSupply))
 	}
-	totalCost := finalAmount + tx.Fee
+
+	totalCost := finalAmount + txFee
 	availBal := balResp.PendingBalance
 	if balResp.ImmatureBalance > 0 || balResp.SpendableBalance > 0 {
 		availBal = balResp.SpendableBalance
@@ -635,25 +845,48 @@ func main() {
 		if balResp.ImmatureBalance > 0 {
 			exitError(*jsonPtr, fmt.Sprintf("Insufficient spendable balance: has %s spendable (%s immature < %d blocks), requires %s (amount %s + fee %s)",
 				amountText(availBal), amountText(balResp.ImmatureBalance), activeNet.CoinbaseMaturity,
-				amountText(totalCost), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(tx.Fee)))
+				amountText(totalCost), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(txFee)))
 		}
 		exitError(*jsonPtr, fmt.Sprintf("Insufficient balance: has %s, requires %s (amount %s + fee %s)",
-			amountText(availBal), amountText(totalCost), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(tx.Fee)))
+			amountText(availBal), amountText(totalCost), core.FormatArmxDecimal(finalAmount), core.FormatArmxDecimal(txFee)))
 	}
 
-	// Handle Dry-Run Mode
+	if !*jsonPtr {
+		fmt.Printf("[+] Sender Address     : %s\n", senderAddr)
+		fmt.Printf("[+] Available Balance  : %s (%d Armoids)\n", amountText(balResp.PendingBalance), balResp.PendingBalance)
+		fmt.Printf("[+] Current Nonce      : #%d\n", balResp.PendingNonce)
+		fmt.Printf("[+] Next TX Nonce      : #%d\n", txNonce)
+	}
+
+	tx := core.Transaction{
+		Sender:    senderAddr,
+		SenderPub: senderPub,
+		Recipient: *toPtr,
+		Amount:    finalAmount,
+		Fee:       txFee,
+		Nonce:     txNonce,
+		SigAlg:    pqsig.SigAlgMLDSA65,
+	}
+
+	// Handle Dry-Run Mode without producing a live signature.
 	if *dryRunPtr {
+		preview := tx
+		preview.Signature = placeholderSigHex
+		preview.InvalidateCache()
+		previewSize := preview.Size()
 		if *jsonPtr {
 			out, _ := json.Marshal(map[string]interface{}{
-				"status":    "valid",
-				"dry_run":   true,
-				"txid":      tx.HashHex(),
-				"sender":    tx.Sender,
-				"recipient": tx.Recipient,
-				"amount":    float64(tx.Amount) / 1e8,
-				"fee":       float64(tx.Fee) / 1e8,
-				"nonce":     tx.Nonce,
-				"size":      tx.Size(),
+				"status":         "valid",
+				"dry_run":        true,
+				"txid":           preview.HashHex(),
+				"sender":         preview.Sender,
+				"recipient":      preview.Recipient,
+				"amount":         core.FormatArmxDecimal(preview.Amount),
+				"amount_armoids": preview.Amount,
+				"fee":            core.FormatArmxDecimal(preview.Fee),
+				"fee_armoids":    preview.Fee,
+				"nonce":          preview.Nonce,
+				"size":           previewSize,
 			})
 			fmt.Println(string(out))
 			return
@@ -662,16 +895,31 @@ func main() {
 		fmt.Println(" DRY-RUN TRANSACTION VALIDATION SUCCEEDED:")
 		fmt.Println("==================================================")
 		fmt.Printf("  Network        : %s\n", sendNetworkLabel(activeNet.NetworkID))
-		fmt.Printf("  TXID / Hash    : %s\n", tx.HashHex())
-		fmt.Printf("  Sender         : %s\n", tx.Sender)
-		fmt.Printf("  Recipient      : %s\n", tx.Recipient)
-		fmt.Printf("  Amount         : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Amount, activeNet.NetworkID), tx.Amount)
-		fmt.Printf("  Miner Fee      : %s (%d Armoids)\n", core.FormatAmountWithTicker(tx.Fee, activeNet.NetworkID), tx.Fee)
-		fmt.Printf("  Nonce          : #%d\n", tx.Nonce)
-		fmt.Printf("  Payload Size   : %d bytes (ML-DSA-65 quantum-safe)\n", tx.Size())
-		fmt.Println("  Broadcast      : SKIPPED (dry-run mode: no transaction broadcast)")
+		fmt.Printf("  TXID / Hash    : %s\n", preview.HashHex())
+		fmt.Printf("  Sender         : %s\n", preview.Sender)
+		fmt.Printf("  Recipient      : %s\n", preview.Recipient)
+		fmt.Printf("  Amount         : %s (%d Armoids)\n", core.FormatAmountWithTicker(preview.Amount, activeNet.NetworkID), preview.Amount)
+		fmt.Printf("  Miner Fee      : %s (%d Armoids)\n", core.FormatAmountWithTicker(preview.Fee, activeNet.NetworkID), preview.Fee)
+		fmt.Printf("  Nonce          : #%d\n", preview.Nonce)
+		fmt.Printf("  Payload Size   : %d bytes (ML-DSA-65 quantum-safe)\n", previewSize)
+		fmt.Println("  Broadcast      : SKIPPED (dry-run mode: no live signature generated or broadcast)")
 		fmt.Println("==================================================")
 		return
+	}
+
+	// Require explicit confirmation before signing and broadcasting unless -yes or -json is set.
+	if !*yesPtr && !*jsonPtr {
+		if err := confirmBroadcast(os.Stdin, os.Stdout, activeNet, tx.Sender, tx.Recipient, tx.Amount, tx.Fee, tx.Nonce); err != nil {
+			exitError(*jsonPtr, err.Error())
+		}
+	}
+
+	// Sign exactly once right before broadcast.
+	if err := tx.Sign(unlockedWallet.PrivateKey); err != nil {
+		exitError(*jsonPtr, fmt.Sprintf("Post-quantum signature creation failed: %v", err))
+	}
+	if postMinFee := core.CalculateMinMempoolFee(core.FeeEffectiveTxSize(&tx, nextHeight)); tx.Fee < postMinFee {
+		exitError(*jsonPtr, fmt.Sprintf("Signed transaction fee %d Armoids is below required relay fee %d Armoids; aborting broadcast", tx.Fee, postMinFee))
 	}
 
 	txData, _ := json.Marshal(tx)
@@ -679,7 +927,7 @@ func main() {
 		fmt.Printf("[~] Sending %s (fee %s) to %s on %s\n",
 			core.FormatAmountWithTicker(tx.Amount, activeNet.NetworkID), core.FormatAmountWithTicker(tx.Fee, activeNet.NetworkID),
 			tx.Recipient, sendNetworkLabel(activeNet.NetworkID))
-		fmt.Printf("[~] Broadcasting transaction to mempool: %s/tx/new...\n", daemonURL)
+		fmt.Printf("[~] Broadcasting transaction to mempool: %s/tx/new...\n", rpcauth.SanitizeURL(daemonURL))
 	}
 
 	postResp, err := httpPostAuth(daemonURL+"/tx/new", "application/json", bytes.NewBuffer(txData))
@@ -710,14 +958,16 @@ func main() {
 
 	if *jsonPtr {
 		out, _ := json.Marshal(map[string]interface{}{
-			"status":    "broadcast_success",
-			"txid":      txHash,
-			"sender":    tx.Sender,
-			"recipient": tx.Recipient,
-			"amount":    float64(tx.Amount) / 1e8,
-			"fee":       float64(tx.Fee) / 1e8,
-			"nonce":     tx.Nonce,
-			"size":      tx.Size(),
+			"status":         "broadcast_success",
+			"txid":           txHash,
+			"sender":         tx.Sender,
+			"recipient":      tx.Recipient,
+			"amount":         core.FormatArmxDecimal(tx.Amount),
+			"amount_armoids": tx.Amount,
+			"fee":            core.FormatArmxDecimal(tx.Fee),
+			"fee_armoids":    tx.Fee,
+			"nonce":          tx.Nonce,
+			"size":           tx.Size(),
 		})
 		fmt.Println(string(out))
 	} else {
@@ -736,35 +986,10 @@ func main() {
 		fmt.Println("==================================================")
 	}
 
-	// Handle Wait Confirmation Mode
+	// Handle Wait Confirmation Mode with timeout, X-Network-ID check, and eviction detection.
 	if *waitPtr {
-		waitStart := time.Now()
-		if !*jsonPtr {
-			fmt.Printf("[~] Waiting for transaction %s to be included in block...\n", txHash)
-		}
-		for {
-			time.Sleep(3 * time.Second)
-			checkResp, err := httpGetAuth(fmt.Sprintf("%s/tx?hash=%s", daemonURL, url.QueryEscape(txHash)))
-			if err != nil {
-				continue
-			}
-			data, _ := io.ReadAll(io.LimitReader(checkResp.Body, 4<<20))
-			checkResp.Body.Close()
-			if checkResp.StatusCode == http.StatusOK {
-				var res struct {
-					Status        string `json:"status"`
-					BlockIndex    int    `json:"block_index"`
-					Confirmations int    `json:"confirmations"`
-				}
-				if json.Unmarshal(data, &res) == nil && res.Status == "confirmed" && res.Confirmations >= 1 {
-					if !*jsonPtr {
-						elapsed := int(time.Since(waitStart).Seconds())
-						fmt.Printf("[%s] [OK] Transaction mined into Block #%d (%d confirmation(s), %ds)!\n",
-							time.Now().Format("15:04:05"), res.BlockIndex, res.Confirmations, elapsed)
-					}
-					break
-				}
-			}
+		if err := waitForConfirmation(txHash, daemonURL, activeNet.NetworkID, *waitTimeoutPtr, defaultWaitInterval, *jsonPtr, httpGetAuth); err != nil {
+			exitError(*jsonPtr, err.Error())
 		}
 	}
 }

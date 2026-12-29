@@ -388,6 +388,7 @@ func TestAF05_ArmsendPreSignValidationAndBroadcastFlow(t *testing.T) {
 		"-wallet", walletPath,
 		"-to", recipientWallet.Address,
 		"-amount", "2.5",
+		"-yes",
 	)
 	if code != 0 {
 		t.Fatalf("expected valid send to succeed, code=%d out=%s", code, out)
@@ -519,6 +520,7 @@ func TestArmsendBinaryFeeHeightPreSignBalanceCheck(t *testing.T) {
 		"-wallet", walletPath,
 		"-to", regtestRecipient,
 		"-amount", "1.0",
+		"-yes",
 	)
 	if code != 0 {
 		t.Fatalf("expected armsend with exact binary-fee balance (%d) to succeed when /stats height=10, got code=%d out=%s", exactBinaryBalance, code, out)
