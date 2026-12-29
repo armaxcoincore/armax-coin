@@ -25,10 +25,11 @@ const LegacyFutureTimestampLimitSeconds = 2 * 60 * 60
 
 // GetFutureTimestampLimitActivationHeight returns the first block height validated with the
 // tighter future-timestamp limit. A negative value means the limit is disabled.
+// A runtime override never applies on Mainnet.
 func GetFutureTimestampLimitActivationHeight() int64 {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	if futureLimitHeightOverride != nil {
+	if futureLimitHeightOverride != nil && !activeNetwork.IsMainnet {
 		return *futureLimitHeightOverride
 	}
 	// Rehearsal hook: regtest only, so it can never alter testnet or mainnet consensus.
@@ -130,10 +131,11 @@ func validateFutureTimestamp(b *Block) error {
 
 // GetTimestampRulesActivationHeight returns the first block height validated with the
 // C1/C2 timestamp rules. A negative value means the rules are disabled.
+// A runtime override never applies on Mainnet.
 func GetTimestampRulesActivationHeight() int64 {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	if timestampRulesHeightOverride != nil {
+	if timestampRulesHeightOverride != nil && !activeNetwork.IsMainnet {
 		return *timestampRulesHeightOverride
 	}
 	return activeNetwork.TimestampRulesActivationHeight

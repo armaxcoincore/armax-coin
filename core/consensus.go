@@ -199,10 +199,10 @@ func validateBlockContext(b *Block, prev *Block, chainHistory []Block, isHistori
 	}
 
 	// 0. Size constraints [C-04]
-	effBlkSize := EffectiveBlockSize(b)
+	var effBlkSize int
 	if useAltProfile {
 		if altProf.BlockBinarySizeActivationHeight >= 0 && int64(b.Index) >= altProf.BlockBinarySizeActivationHeight {
-			if binSz := b.BinarySize(); binSz > 0 {
+			if binSz := b.binarySizeForProfile(altProf); binSz > 0 {
 				effBlkSize = binSz
 			} else {
 				effBlkSize = b.Size()
@@ -210,6 +210,8 @@ func validateBlockContext(b *Block, prev *Block, chainHistory []Block, isHistori
 		} else {
 			effBlkSize = b.Size()
 		}
+	} else {
+		effBlkSize = EffectiveBlockSize(b)
 	}
 	if effBlkSize > MaxBlockSize {
 		return fmt.Errorf("block size %d exceeds MaxBlockSize (%d)", effBlkSize, MaxBlockSize)
@@ -218,7 +220,7 @@ func validateBlockContext(b *Block, prev *Block, chainHistory []Block, isHistori
 		var txSize int
 		if useAltProfile {
 			altBinary := altProf.BlockBinarySizeActivationHeight >= 0 && int64(b.Index) >= altProf.BlockBinarySizeActivationHeight
-			txSize = effectiveTxSize(&b.Transactions[idx], altBinary)
+			txSize = effectiveTxSizeForProfile(&b.Transactions[idx], altProf, altBinary)
 		} else {
 			txSize = EffectiveTxSize(&b.Transactions[idx], b.Index)
 		}
@@ -848,6 +850,12 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 	}
 	bc.Lock.RUnlock()
 
+	chainNetID := bc.GetNetworkID()
+	chainMat := bc.coinbaseMaturityForNetwork(chainNetID)
+	if clonedState.addressNetID == "" {
+		clonedState.addressNetID = chainNetID
+	}
+
 	// Rollback state from localLen-1 down to ancestorIndex+1 using undo records [C-24]
 	for h := localLen - 1; h > ancestorIndex; h-- {
 		undo, err := bc.GetBlockUndoRecord(h)
@@ -865,11 +873,12 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 		} else {
 			// Fallback: Rebuild state up to ancestorIndex if undo records unavailable
 			clonedState = NewStateManager()
-			clonedState.CoinbaseMaturity = bc.GetCoinbaseMaturity()
+			clonedState.CoinbaseMaturity = chainMat
+			clonedState.addressNetID = chainNetID
 			var fallbackSupply int64 = 0
 			for i := 0; i <= ancestorIndex; i++ {
 				r := CalculateBlockRewardGivenSupply(i, fallbackSupply)
-				if err := clonedState.VerifyAndApplyBlock(&prefixChain[i], r, bc.GetCoinbaseMaturity()); err != nil {
+				if err := clonedState.VerifyAndApplyBlock(&prefixChain[i], r, chainMat); err != nil {
 					return fmt.Errorf("failed to reconstruct state at ancestor: %w", err)
 				}
 				fallbackSupply += BlockMintedSubsidy(&prefixChain[i], r)
@@ -897,7 +906,7 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 			PrevAccs: make(map[string]AccountState),
 		}
 		if len(curr.Transactions) > 0 {
-			if minerHex, err := AddressToHex(curr.Transactions[0].Recipient); err == nil {
+			if minerHex, err := clonedState.addressHex(curr.Transactions[0].Recipient); err == nil {
 				if acc, ok := clonedState.Accounts[minerHex]; ok {
 					undo.PrevAccs[minerHex] = cloneAccountState(acc)
 				} else {
@@ -905,7 +914,7 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 				}
 			}
 			for _, tx := range curr.Transactions[1:] {
-				if sHex, err := AddressToHex(tx.Sender); err == nil {
+				if sHex, err := clonedState.addressHex(tx.Sender); err == nil {
 					if _, exists := undo.PrevAccs[sHex]; !exists {
 						if acc, ok := clonedState.Accounts[sHex]; ok {
 							undo.PrevAccs[sHex] = cloneAccountState(acc)
@@ -914,7 +923,7 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 						}
 					}
 				}
-				if rHex, err := AddressToHex(tx.Recipient); err == nil {
+				if rHex, err := clonedState.addressHex(tx.Recipient); err == nil {
 					if _, exists := undo.PrevAccs[rHex]; !exists {
 						if acc, ok := clonedState.Accounts[rHex]; ok {
 							undo.PrevAccs[rHex] = cloneAccountState(acc)
@@ -927,7 +936,7 @@ func (bc *Blockchain) ResolveFork(ancestorIndex int, newBlocks []Block) error {
 		}
 
 		reward := CalculateBlockRewardGivenSupply(curr.Index, runningSupply)
-		if err := clonedState.VerifyAndApplyBlock(curr, reward, bc.GetCoinbaseMaturity()); err != nil {
+		if err := clonedState.VerifyAndApplyBlock(curr, reward, chainMat); err != nil {
 			return fmt.Errorf("candidate block #%d state execution failed: %w", curr.Index, err)
 		}
 		newUndos[curr.Index] = undo

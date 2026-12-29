@@ -134,7 +134,7 @@ func (sm *StateManager) GetBalance(address string) int64 {
 	sm.Lock.RLock()
 	defer sm.Lock.RUnlock()
 
-	hexAddr, err := AddressToHexCached(address)
+	hexAddr, err := sm.addressHex(address)
 	if err != nil {
 		return 0
 	}
@@ -146,7 +146,7 @@ func (sm *StateManager) GetImmatureBalance(address string, blockHeight int, matu
 	sm.Lock.RLock()
 	defer sm.Lock.RUnlock()
 
-	hexAddr, err := AddressToHexCached(address)
+	hexAddr, err := sm.addressHex(address)
 	if err != nil {
 		return 0
 	}
@@ -158,7 +158,7 @@ func (sm *StateManager) GetSpendableBalance(address string, blockHeight int, mat
 	sm.Lock.RLock()
 	defer sm.Lock.RUnlock()
 
-	hexAddr, err := AddressToHexCached(address)
+	hexAddr, err := sm.addressHex(address)
 	if err != nil {
 		return 0
 	}
@@ -170,7 +170,7 @@ func (sm *StateManager) GetNonce(address string) int64 {
 	sm.Lock.RLock()
 	defer sm.Lock.RUnlock()
 
-	hexAddr, err := AddressToHexCached(address)
+	hexAddr, err := sm.addressHex(address)
 	if err != nil {
 		return 0
 	}

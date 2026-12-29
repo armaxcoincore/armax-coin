@@ -200,6 +200,34 @@ func effectiveTxSize(tx *Transaction, binaryActive bool) int {
 	return tx.Size()
 }
 
+// effectiveTxSizeForProfile returns BinarySize under prof's address HRP and hex-casing rules
+// when binary sizing applies, else JSON Size, without touching cachedBinarySize.
+func effectiveTxSizeForProfile(tx *Transaction, prof NetworkProfile, binaryActive bool) int {
+	if binaryActive || tx.SigAlg == SigAlgMultisigMLDSA65 {
+		if binSz := tx.binarySizeForProfile(prof); binSz > 0 {
+			return binSz
+		}
+	}
+	return tx.Size()
+}
+
+// binarySizeForProfile returns the deterministic TxBinaryV1 byte length of tx evaluated under
+// prof's address prefix and hex-casing rules without reading or mutating cachedBinarySize.
+func (tx *Transaction) binarySizeForProfile(prof NetworkProfile) int {
+	if tx == nil {
+		return 0
+	}
+	hrp := prof.AddressHRP
+	if hrp == "" {
+		hrp = Bech32HRP
+	}
+	data, err := tx.marshalBinaryFor(hrp, prof.IsMainnet)
+	if err != nil {
+		return 0
+	}
+	return len(data)
+}
+
 // FeeEffectiveTxSize returns the effective transaction byte size used for mempool/wallet relay fee
 // calculation at blockIndex (or height 0 if omitted). Uses BinarySize() once MempoolBinaryFeeActivationHeight
 // is active and legacy JSON Size() prior to activation for rolling compatibility.
@@ -258,12 +286,16 @@ func readU16Bytes(data []byte, off *int) ([]byte, error) {
 // ML-DSA-65 keys/signatures and serialize in ~60 bytes. A Coinbase that carries a sender public
 // key has no binary form and returns an error.
 func (tx *Transaction) MarshalBinary() ([]byte, error) {
-	return tx.marshalBinaryWithHRP(ActiveAddressHRP())
+	return tx.marshalBinaryFor(ActiveAddressHRP(), GetActiveNetwork().IsMainnet)
 }
 
 // marshalBinaryWithHRP encodes with hrp as the prefix of the derived sender address, so the
 // canonical re-encode in unmarshalBinaryWithHRP matches a transaction of another network.
 func (tx *Transaction) marshalBinaryWithHRP(hrp string) ([]byte, error) {
+	return tx.marshalBinaryFor(hrp, false)
+}
+
+func (tx *Transaction) marshalBinaryFor(hrp string, strictLower bool) ([]byte, error) {
 	if tx == nil {
 		return nil, errors.New("cannot marshal nil transaction")
 	}
@@ -286,7 +318,6 @@ func (tx *Transaction) marshalBinaryWithHRP(hrp string) ([]byte, error) {
 	}
 
 	var pubBytes, sigBytes []byte
-	strictLower := GetActiveNetwork().IsMainnet
 	isMultisig := !isCoinbase && tx.SigAlg == SigAlgMultisigMLDSA65
 	if isMultisig {
 		var err error

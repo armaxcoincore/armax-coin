@@ -308,6 +308,27 @@ func (b *Block) BinarySize() int {
 	return total
 }
 
+// binarySizeForProfile computes the exact TxBinaryV1 serialized byte size of b evaluated under
+// prof's address prefix and hex-casing rules without reading or mutating cachedBinarySize.
+func (b *Block) binarySizeForProfile(prof NetworkProfile) int {
+	if b == nil {
+		return 0
+	}
+	hdrBuf, err := appendBlockBinaryHeader(make([]byte, 0, 200), b)
+	if err != nil {
+		return 0
+	}
+	total := len(hdrBuf)
+	for i := range b.Transactions {
+		txSize := b.Transactions[i].binarySizeForProfile(prof)
+		if txSize <= 0 {
+			return 0
+		}
+		total += 4 + txSize
+	}
+	return total
+}
+
 // MarshalBinary encodes the block header and all transactions into compact binary format.
 func (b *Block) MarshalBinary() ([]byte, error) {
 	if b == nil {
