@@ -39,17 +39,21 @@ var (
 
 // GetTreasurySplitEndHeight returns the last height of the treasury split on the active network.
 // On Regtest, ARMX_TREASURY_SPLIT_END_HEIGHT enables a short local window.
-func GetTreasurySplitEndHeight() int64 { return treasurySplitEndHeightFor(GetActiveNetwork()) }
-
-// treasurySplitEndHeightFor is GetTreasurySplitEndHeight for an explicit profile. Test overrides
-// apply to every profile.
-func treasurySplitEndHeightFor(prof NetworkProfile) int64 {
+// A runtime override never applies on Mainnet.
+func GetTreasurySplitEndHeight() int64 {
+	prof := GetActiveNetwork()
 	treasuryOverrideMu.RLock()
 	override := treasurySplitEndHeightOverride
 	treasuryOverrideMu.RUnlock()
-	if override != nil {
+	if override != nil && !prof.IsMainnet {
 		return *override
 	}
+	return treasurySplitEndHeightFor(prof)
+}
+
+// treasurySplitEndHeightFor returns the canonical treasury split end height for an explicit
+// profile without applying active-network runtime overrides (preventing cross-profile leakage).
+func treasurySplitEndHeightFor(prof NetworkProfile) int64 {
 	if prof.Name == "regtest" {
 		if val := os.Getenv("ARMX_TREASURY_SPLIT_END_HEIGHT"); val != "" {
 			if h, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil && h >= -1 && h <= math.MaxInt32 {
@@ -61,17 +65,21 @@ func treasurySplitEndHeightFor(prof NetworkProfile) int64 {
 }
 
 // GetTreasuryAddress returns the treasury coinbase recipient on the active network.
-func GetTreasuryAddress() string { return treasuryAddressFor(GetActiveNetwork()) }
-
-// treasuryAddressFor is GetTreasuryAddress for an explicit profile. Test overrides apply to every
-// profile.
-func treasuryAddressFor(prof NetworkProfile) string {
+// A runtime override never applies on Mainnet.
+func GetTreasuryAddress() string {
+	prof := GetActiveNetwork()
 	treasuryOverrideMu.RLock()
 	override := treasuryAddressOverride
 	treasuryOverrideMu.RUnlock()
-	if override != nil {
+	if override != nil && !prof.IsMainnet {
 		return *override
 	}
+	return treasuryAddressFor(prof)
+}
+
+// treasuryAddressFor returns the canonical treasury address for an explicit profile without
+// applying active-network runtime overrides (preventing cross-profile leakage).
+func treasuryAddressFor(prof NetworkProfile) string {
 	return prof.TreasuryAddress
 }
 

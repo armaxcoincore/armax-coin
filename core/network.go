@@ -356,10 +356,11 @@ func IsArmaxHashActive(blockIndex int) bool {
 
 // GetArmaxHashV2ActivationHeight returns the block height where ArmaxHash v2 (Stream-Fast) activates.
 // An activation height <= 0 indicates ArmaxHash v2 is disabled.
+// A runtime override never applies on Mainnet: its PoW schedule is fixed by the profile.
 func GetArmaxHashV2ActivationHeight() int64 {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	if armaxHashV2ActivationHeightOverride != nil {
+	if armaxHashV2ActivationHeightOverride != nil && !activeNetwork.IsMainnet {
 		return *armaxHashV2ActivationHeightOverride
 	}
 	// Rehearsal hook: strictly regtest only to protect production consensus [HIGH-02]
@@ -444,10 +445,11 @@ func ProfileForNetworkID(netID string) (NetworkProfile, bool) {
 
 // GetAntiStallActivationHeight returns the block height where Option A Anti-Stall Emergency
 // Difficulty Adjustment (TEDR) activates. A value <= 0 or -1 indicates it is disabled.
+// A runtime override never applies on Mainnet.
 func GetAntiStallActivationHeight() int64 {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	if antiStallActivationHeightOverride != nil {
+	if antiStallActivationHeightOverride != nil && !activeNetwork.IsMainnet {
 		return *antiStallActivationHeightOverride
 	}
 	// Rehearsal hook: strictly regtest only to protect production consensus
@@ -496,10 +498,11 @@ func IsAntiStallActive(blockIndex int) bool {
 
 // GetASERTActivationHeight returns the block height where Armax-ASERT-AW DAA engine activates.
 // A value <= 0 or -1 indicates it is disabled.
+// A runtime override never applies on Mainnet.
 func GetASERTActivationHeight() int64 {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	if asertActivationHeightOverride != nil {
+	if asertActivationHeightOverride != nil && !activeNetwork.IsMainnet {
 		return *asertActivationHeightOverride
 	}
 	// Rehearsal hook: strictly regtest only to protect production consensus
@@ -528,16 +531,8 @@ func ResetASERTActivationHeightOverride() {
 }
 
 // IsASERTActive returns true if the block at blockIndex is evaluated under the Armax-ASERT-AW DAA rules.
-// Mainnet is strictly guarded until official consensus activation (ASERTActivationHeight >= 0).
+// Mainnet always follows MainnetProfile.ASERTActivationHeight and ignores runtime overrides.
 func IsASERTActive(blockIndex int) bool {
-	netMu.RLock()
-	isMain := activeNetwork.IsMainnet
-	mainAct := activeNetwork.ASERTActivationHeight
-	over := asertActivationHeightOverride
-	netMu.RUnlock()
-	if isMain && mainAct < 0 && over == nil {
-		return false
-	}
 	act := GetASERTActivationHeight()
 	if act < 0 || blockIndex <= 0 {
 		return false
@@ -547,10 +542,11 @@ func IsASERTActive(blockIndex int) bool {
 
 // GetBlockBinarySizeActivationHeight returns the block height where binary block/tx size rules activate.
 // A negative value indicates binary sizing is disabled.
+// A runtime override never applies on Mainnet.
 func GetBlockBinarySizeActivationHeight() int64 {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	if blockBinarySizeActivationHeightOverride != nil {
+	if blockBinarySizeActivationHeightOverride != nil && !activeNetwork.IsMainnet {
 		return *blockBinarySizeActivationHeightOverride
 	}
 	if activeNetwork.Name == "regtest" {
@@ -589,10 +585,11 @@ func IsBlockBinarySizeActive(blockIndex int) bool {
 
 // GetMempoolBinaryFeeActivationHeight returns the block height where mempool and wallet relay fees
 // switch to compact TxBinaryV1 BinarySize(). A negative value preserves legacy JSON Size() fees.
+// A runtime override never applies on Mainnet.
 func GetMempoolBinaryFeeActivationHeight() int64 {
 	netMu.RLock()
 	defer netMu.RUnlock()
-	if mempoolBinaryFeeActivationHeightOverride != nil {
+	if mempoolBinaryFeeActivationHeightOverride != nil && !activeNetwork.IsMainnet {
 		return *mempoolBinaryFeeActivationHeightOverride
 	}
 	if activeNetwork.Name == "regtest" {

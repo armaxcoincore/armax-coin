@@ -257,6 +257,11 @@ func (bc *Blockchain) CreateGenesisBlock() error {
 func (bc *Blockchain) GetNetworkID() string {
 	bc.Lock.RLock()
 	defer bc.Lock.RUnlock()
+	return bc.networkIDLocked()
+}
+
+// networkIDLocked returns the chain's network ID assuming bc.Lock is already held.
+func (bc *Blockchain) networkIDLocked() string {
 	if len(bc.Chain) > 0 {
 		h := bc.Chain[0].Hash
 		t := bc.Chain[0].Target
@@ -276,6 +281,19 @@ func (bc *Blockchain) GetNetworkID() string {
 	return NetworkID()
 }
 
+// coinbaseMaturityForNetwork resolves the maturity required for a chain of chainNetID.
+// Cross-profile validation always uses the chain's canonical profile maturity so the global active
+// profile cannot leak; same-network chains continue to honor an explicit bc.CoinbaseMaturity.
+func (bc *Blockchain) coinbaseMaturityForNetwork(chainNetID string) int {
+	mat := bc.GetCoinbaseMaturity()
+	if prof, ok := ProfileForNetworkID(chainNetID); ok && prof.CoinbaseMaturity > 0 {
+		if !strings.EqualFold(chainNetID, GetActiveNetwork().NetworkID) || bc.CoinbaseMaturity <= 0 {
+			mat = prof.CoinbaseMaturity
+		}
+	}
+	return mat
+}
+
 // GetTotalTransactions returns the cumulative transaction count in O(1) [N-21]
 func (bc *Blockchain) GetTotalTransactions() int64 {
 	bc.Lock.RLock()
@@ -288,9 +306,11 @@ func (bc *Blockchain) RebuildState() error {
 	bc.Lock.Lock()
 	defer bc.Lock.Unlock()
 
-	mat := bc.GetCoinbaseMaturity()
+	chainNetID := bc.networkIDLocked()
+	mat := bc.coinbaseMaturityForNetwork(chainNetID)
 	bc.State = NewStateManager()
 	bc.State.CoinbaseMaturity = mat
+	bc.State.addressNetID = chainNetID
 	var runningSupply int64 = 0
 	var totalTxs int64 = 0
 	for i := 0; i < len(bc.Chain); i++ {
@@ -1411,12 +1431,12 @@ func (bc *Blockchain) IsChainValid() bool {
 		return false
 	}
 	// [C-23] Strictly validate Genesis block against protocol specification for this chain's network
-	chainNetID := bc.GetNetworkID()
+	chainNetID := bc.networkIDLocked()
 	if err := ValidateGenesisBlockForNetwork(&bc.Chain[0], chainNetID); err != nil {
 		return false
 	}
 
-	mat := bc.GetCoinbaseMaturity()
+	mat := bc.coinbaseMaturityForNetwork(chainNetID)
 	simState := NewStateManager()
 	simState.CoinbaseMaturity = mat
 	simState.addressNetID = chainNetID

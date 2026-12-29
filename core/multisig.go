@@ -49,17 +49,21 @@ var (
 
 // GetMultisigActivationHeight returns the first block height that accepts multisig spends on the
 // active network. Zero or negative means multisig spends are disabled.
-func GetMultisigActivationHeight() int64 { return multisigActivationHeightFor(GetActiveNetwork()) }
-
-// multisigActivationHeightFor is GetMultisigActivationHeight for an explicit profile. The test
-// override applies to every profile.
-func multisigActivationHeightFor(prof NetworkProfile) int64 {
+// A runtime override never applies on Mainnet.
+func GetMultisigActivationHeight() int64 {
+	prof := GetActiveNetwork()
 	multisigActivationHeightMu.RLock()
 	override := multisigActivationHeightOverride
 	multisigActivationHeightMu.RUnlock()
-	if override != nil {
+	if override != nil && !prof.IsMainnet {
 		return *override
 	}
+	return multisigActivationHeightFor(prof)
+}
+
+// multisigActivationHeightFor returns the canonical multisig activation height for an explicit
+// profile without applying active-network runtime overrides (preventing cross-profile leakage).
+func multisigActivationHeightFor(prof NetworkProfile) int64 {
 	return prof.MultisigActivationHeight
 }
 
