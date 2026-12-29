@@ -659,12 +659,12 @@ func NewRPCHandler(bc *core.Blockchain, peerServer *PeerServer, limiter *IPRateL
 		}
 
 		bc.Lock.RLock()
-		balance := bc.GetBalance(address)
+		balance := bc.GetBalanceLocked(address)
 		pendingBal := bc.GetPendingBalanceLocked(address)
 		immatureBal := bc.GetImmatureBalanceLocked(address)
 		spendableBal := bc.GetSpendableBalanceLocked(address)
 		maturity := bc.GetCoinbaseMaturity()
-		nonce := bc.GetAccountNonce(address)
+		nonce := bc.GetAccountNonceLocked(address)
 		pendingNonce := bc.GetPendingNonceLocked(address)
 		bc.Lock.RUnlock()
 
