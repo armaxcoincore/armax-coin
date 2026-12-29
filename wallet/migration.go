@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/core"
+	"github.com/armaxcoincore/armax-coin/core/pqsig"
 )
 
 // LegacyDefaultPassphraseHex contains the hex bytes for the obsolete default desktop wallet passphrase.
@@ -194,11 +195,16 @@ func TypicalTxEffectiveSize(blockHeight int) int {
 	return 10800
 }
 
+// placeholderMLDSA65SigHex has the exact hex length of an ML-DSA-65 signature (3,309 bytes) so
+// relay-fee estimation measures exact serialized sizes without invoking private-key signing.
+var placeholderMLDSA65SigHex = strings.Repeat("0", 2*pqsig.SignatureSize)
+
 // EstimateMinMempoolFeeAtHeight calculates the required minimum fee for a standard transaction
-// signed by the provided wallet evaluated at blockHeight using canonical FeeEffectiveTxSize.
+// from w evaluated at blockHeight using canonical FeeEffectiveTxSize and a zero placeholder
+// signature without invoking w.PrivateKey.Sign, converging to a fixed point across 1 KB boundaries.
 func EstimateMinMempoolFeeAtHeight(w *Wallet, recipient string, amount, nonce int64, blockHeight int) int64 {
 	fallbackFee := core.CalculateMinMempoolFee(TypicalTxEffectiveSize(blockHeight))
-	if w == nil || w.PrivateKey == nil {
+	if w == nil || strings.TrimSpace(w.Address) == "" || strings.TrimSpace(w.PublicKey) == "" {
 		return fallbackFee
 	}
 	dummy := core.Transaction{
@@ -206,13 +212,20 @@ func EstimateMinMempoolFeeAtHeight(w *Wallet, recipient string, amount, nonce in
 		SenderPub: w.PublicKey,
 		Recipient: recipient,
 		Amount:    amount,
-		Fee:       fallbackFee,
+		Fee:       0,
 		Nonce:     nonce,
+		SigAlg:    pqsig.SigAlgMLDSA65,
+		Signature: placeholderMLDSA65SigHex,
 	}
-	if err := dummy.Sign(w.PrivateKey); err != nil {
+	fee, err := convergeMinRelayFee(func(candidateFee int64) int {
+		dummy.Fee = candidateFee
+		dummy.InvalidateCache()
+		return core.FeeEffectiveTxSize(&dummy, blockHeight)
+	})
+	if err != nil {
 		return fallbackFee
 	}
-	return core.CalculateMinMempoolFee(core.FeeEffectiveTxSize(&dummy, blockHeight))
+	return fee
 }
 
 // EstimateMinMempoolFee calculates the required minimum fee for a standard transaction
