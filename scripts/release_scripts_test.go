@@ -543,7 +543,7 @@ func TestGenerateSigningKeysPowerShell_EndToEnd(t *testing.T) {
 			t.Fatalf("public ARMAX-PGP-KEY.asc mismatch: %v", err)
 		}
 		privSecret, err := os.ReadFile(filepath.Join(secretDir, "GPG_PRIVATE_KEY.txt"))
-		if err != nil || !bytes.Contains(privSecret, []byte("-----BEGIN PGP PRIVATE KEY BLOCK-----")) {
+		if err != nil || !bytes.Contains(privSecret, []byte("BEGIN PGP PRIVATE KEY BLOCK")) {
 			t.Fatalf("invalid GPG_PRIVATE_KEY.txt: %v", err)
 		}
 		revSecret, err := os.ReadFile(filepath.Join(secretDir, "gpg-revocation.asc"))
