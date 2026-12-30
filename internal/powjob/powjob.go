@@ -115,7 +115,7 @@ type Hasher struct {
 	prefix    []byte
 	suffix    []byte
 	buf       []byte
-	v2        armaxhash.V2JobHasher
+	v2        *armaxhash.V2JobHasher
 }
 
 // NewHasher prepares a hasher for the header around the nonce. prefix and suffix are copied.
@@ -139,7 +139,12 @@ func NewHasher(networkID string, mode Mode, prefix, suffix []byte) (*Hasher, err
 }
 
 // Mode returns the hash function this hasher uses.
-func (h *Hasher) Mode() Mode { return h.mode }
+func (h *Hasher) Mode() Mode {
+	if h == nil {
+		return SHA256d
+	}
+	return h.mode
+}
 
 // UpdatePrefix replaces the header bytes before the nonce, as when a worker refreshes its
 // timestamp. prefix is copied.
@@ -147,16 +152,27 @@ func (h *Hasher) UpdatePrefix(prefix []byte) error {
 	if h == nil {
 		return errors.New("powjob: nil hasher")
 	}
-	h.prefix = append(h.prefix[:0], prefix...)
 	if h.mode == ArmaxHashV2 {
-		return h.v2.UpdatePrefix(h.prefix)
+		if h.v2 == nil {
+			return errors.New("powjob: uninitialized v2 hasher")
+		}
+		if err := h.v2.UpdatePrefix(prefix); err != nil {
+			return err
+		}
 	}
+	h.prefix = append(h.prefix[:0], prefix...)
 	return nil
 }
 
 // HashNonce returns the proof-of-work digest of the job header with nonce.
 func (h *Hasher) HashNonce(nonce int64) ([32]byte, error) {
+	if h == nil {
+		return [32]byte{}, errors.New("powjob: nil hasher")
+	}
 	if h.mode == ArmaxHashV2 {
+		if h.v2 == nil {
+			return [32]byte{}, errors.New("powjob: uninitialized v2 hasher")
+		}
 		return h.v2.HashNonce(nonce), nil
 	}
 	h.buf = AppendHeader(h.buf, h.prefix, nonce, h.suffix)
