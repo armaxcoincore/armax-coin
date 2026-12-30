@@ -1,11 +1,10 @@
 package wallet
 
 import (
-	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -15,12 +14,29 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+func clearBigInt(z *big.Int) {
+	if z == nil {
+		return
+	}
+	clear(z.Bits())
+	z.SetInt64(0)
+}
+
 // GenerateMnemonic generates a cryptographically secure BIP-39 mnemonic phrase.
-// Default is 24 words (256-bit entropy). If 12 is specified, generates 12 words (128-bit entropy).
+// Default is 24 words (256-bit entropy). Passing 12 generates 12 words (128-bit entropy);
+// any word count other than 12 or 24 returns an error.
 func GenerateMnemonic(numWords ...int) (string, error) {
 	wordsCount := 24
-	if len(numWords) > 0 && numWords[0] == 12 {
-		wordsCount = 12
+	if len(numWords) > 1 {
+		return "", fmt.Errorf("GenerateMnemonic accepts at most one word count argument, got %d", len(numWords))
+	}
+	if len(numWords) == 1 {
+		switch numWords[0] {
+		case 12, 24:
+			wordsCount = numWords[0]
+		default:
+			return "", fmt.Errorf("unsupported mnemonic word count %d: must be 12 or 24", numWords[0])
+		}
 	}
 
 	entropyLen := 32 // 256 bits for 24 words
@@ -37,17 +53,22 @@ func GenerateMnemonic(numWords ...int) (string, error) {
 	}
 
 	hash := sha256.Sum256(entropy)
+	defer clear(hash[:])
 	checksumByte := hash[0]
 
 	entBig := new(big.Int).SetBytes(entropy)
+	defer clearBigInt(entBig)
 	entBig.Lsh(entBig, uint(checksumBits))
 	entBig.Or(entBig, big.NewInt(int64(checksumByte>>(8-checksumBits))))
 
 	mask := big.NewInt(0x7FF) // 11 bits mask (2047)
 	indices := make([]int, wordsCount)
+	defer clear(indices)
 
+	temp := new(big.Int)
+	defer clearBigInt(temp)
 	for i := wordsCount - 1; i >= 0; i-- {
-		temp := new(big.Int).And(entBig, mask)
+		temp.And(entBig, mask)
 		indices[i] = int(temp.Int64())
 		entBig.Rsh(entBig, 11)
 	}
@@ -102,6 +123,7 @@ func ValidateMnemonic(mnemonic string) (int, bool) {
 	}
 
 	total := new(big.Int)
+	defer clearBigInt(total)
 	for _, w := range words {
 		idx, found := wordMap[w]
 		if !found {
@@ -140,6 +162,7 @@ func ValidateMnemonic(mnemonic string) (int, bool) {
 	}
 
 	hash := sha256.Sum256(entropyBytes)
+	defer clear(hash[:])
 	if wordsCount == 24 {
 		expectedChecksum = int(hash[0])
 	} else {
@@ -147,36 +170,6 @@ func ValidateMnemonic(mnemonic string) (int, bool) {
 	}
 
 	return wordsCount, checksum == expectedChecksum
-}
-
-// pbkdf2SHA512 derives a cryptographic key using PBKDF2 with HMAC-SHA512
-func pbkdf2SHA512(password, salt []byte, iterations, keyLen int) []byte {
-	numBlocks := (keyLen + sha512.Size - 1) / sha512.Size
-	var result []byte
-
-	for block := 1; block <= numBlocks; block++ {
-		var blockBytes [4]byte
-		binary.BigEndian.PutUint32(blockBytes[:], uint32(block))
-
-		mac := hmac.New(sha512.New, password)
-		mac.Write(salt)
-		mac.Write(blockBytes[:])
-		u := mac.Sum(nil)
-		ti := make([]byte, len(u))
-		copy(ti, u)
-
-		for iter := 1; iter < iterations; iter++ {
-			mac.Reset()
-			mac.Write(u)
-			u = mac.Sum(nil)
-			for j := range ti {
-				ti[j] ^= u[j]
-			}
-		}
-		result = append(result, ti...)
-	}
-
-	return result[:keyLen]
 }
 
 // MnemonicToSeed derives a 64-byte binary seed from a BIP-39 mnemonic sentence per the BIP-39 standard [Phase 4].
@@ -187,11 +180,14 @@ func pbkdf2SHA512(password, salt []byte, iterations, keyLen int) []byte {
 func MnemonicToSeed(mnemonic, passphrase string) []byte {
 	normMnemonic := norm.NFKD.String(mnemonic)
 	normPassphrase := NormalizePassphrase(passphrase)
-	password := []byte(normMnemonic)
 	salt := []byte("mnemonic" + normPassphrase)
-	defer clear(password)
 	defer clear(salt)
-	return pbkdf2SHA512(password, salt, 2048, 64)
+	seed, err := pbkdf2.Key(sha512.New, normMnemonic, salt, 2048, 64)
+	if err != nil {
+		// Parameters (2048 iterations, 64-byte output with SHA-512) are constant and valid.
+		panic(fmt.Sprintf("pbkdf2.Key failed with constant BIP-39 parameters: %v", err))
+	}
+	return seed
 }
 
 // WalletFromMnemonic deterministically restores an ARMX wallet from a BIP-39 mnemonic

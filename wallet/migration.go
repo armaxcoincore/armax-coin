@@ -1,12 +1,13 @@
 package wallet
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/big"
 	"os"
 	"strings"
 	"time"
@@ -127,14 +128,24 @@ func MigrateKeystorePassphrase(filePath, oldPassphrase, newPassphrase string) (*
 	return w, nil
 }
 
-// PickRandomWordIndices returns 3 unique 1-based indices between 1 and 24 for mnemonic verification [L3-1].
-func PickRandomWordIndices() [3]int {
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+// PickRandomWordIndices returns 3 unique, strictly ascending 1-based indices for mnemonic backup
+// verification using crypto/rand [L3-1]. Pass 12 for a 12-word mnemonic; omitting wordCount or
+// passing 24 selects indices in [1, 24].
+func PickRandomWordIndices(wordCount ...int) [3]int {
+	n := 24
+	if len(wordCount) > 0 && wordCount[0] == 12 {
+		n = 12
+	}
+	limit := big.NewInt(int64(n))
 	indices := [3]int{}
-	used := make(map[int]bool)
+	used := make(map[int]bool, 3)
 	for i := 0; i < 3; i++ {
 		for {
-			idx := r.Intn(24) + 1
+			v, err := rand.Int(rand.Reader, limit)
+			if err != nil {
+				panic(fmt.Sprintf("crypto/rand failed selecting mnemonic word index: %v", err))
+			}
+			idx := int(v.Int64()) + 1
 			if !used[idx] {
 				used[idx] = true
 				indices[i] = idx
@@ -154,19 +165,23 @@ func PickRandomWordIndices() [3]int {
 	return indices
 }
 
-// VerifyMnemonicWords verifies that the user correctly confirmed the 3 random words [L3-1].
+// VerifyMnemonicWords verifies that the user correctly confirmed 3 distinct words from a 12- or
+// 24-word mnemonic phrase [L3-1].
 func VerifyMnemonicWords(mnemonic string, indices [3]int, answers [3]string) bool {
-	words := strings.Fields(mnemonic)
-	if len(words) != 24 {
+	words := strings.Fields(NormalizeMnemonicInput(mnemonic))
+	wordCount := len(words)
+	if wordCount != 12 && wordCount != 24 {
 		return false
 	}
+	seen := make(map[int]bool, 3)
 	for i := 0; i < 3; i++ {
 		idx := indices[i]
-		if idx < 1 || idx > 24 {
+		if idx < 1 || idx > wordCount || seen[idx] {
 			return false
 		}
-		expected := strings.ToLower(strings.TrimSpace(words[idx-1]))
-		provided := strings.ToLower(strings.TrimSpace(answers[i]))
+		seen[idx] = true
+		expected := words[idx-1]
+		provided := NormalizeMnemonicInput(answers[i])
 		if expected == "" || expected != provided {
 			return false
 		}

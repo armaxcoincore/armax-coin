@@ -37,6 +37,11 @@ type MigrationClaim struct {
 // claimMessage is MigrationClaimDomain || 0x00 || target network ID || 0x00 || target address ||
 // 0x00 || uint64 big-endian cutoff height. None of the text fields can contain a NUL byte, so the
 // encoding is unambiguous.
+//
+// Format note (v1): sourceNetworkID is not part of the v1 signed preimage or strict JSON schema
+// (preserving compatibility with active v1 claims). Verification binds SourceAddress to the active
+// source network's HRP and key; operators should not reuse source wallet seeds across distinct
+// source networks, and a future v2 claim schema should include sourceNetworkID explicitly.
 func claimMessage(targetNetworkID, targetAddress string, cutoff int) []byte {
 	msg := make([]byte, 0, len(MigrationClaimDomain)+len(targetNetworkID)+len(targetAddress)+11)
 	msg = append(msg, MigrationClaimDomain...)
