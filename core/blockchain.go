@@ -372,7 +372,10 @@ func GetBlockRewardForChain(chain []Block, blockIndex int) int64 {
 	return CalculateBlockRewardGivenSupply(blockIndex, circulating)
 }
 
-// GetCirculatingSupply returns the cached total minted ARMX base units currently in existence in O(1) [C-28, C-34]
+// GetCirculatingSupply returns the cached cumulative gross newly minted ARMX subsidy (in base units)
+// in O(1) [C-28, C-34]. If a miner underclaims below a block's total transaction fees (burning fees),
+// BlockMintedSubsidy clamps the coinbase contribution to zero rather than subtracting burned fees, so
+// this value represents gross minted subsidy (>= net spendable account balances when fees were burned).
 func (bc *Blockchain) GetCirculatingSupply() int64 {
 	return atomic.LoadInt64(&bc.cachedSupply)
 }
@@ -399,8 +402,11 @@ func CalculateCirculatingSupply(chain []Block) int64 {
 	return total
 }
 
-// BlockMintedSubsidy returns the actual net new subsidy minted by the block's coinbase transaction,
-// deducting any transaction fees recycled from senders [HIGH-04].
+// BlockMintedSubsidy returns the gross newly minted subsidy credited by the block's coinbase
+// transaction(s), deducting transaction fees recycled from senders [HIGH-04]. When a miner claims
+// less than a block's total fees (burning fees), tx[0]'s contribution is clamped to 0 rather than
+// negative, so summing BlockMintedSubsidy tracks gross newly minted subsidy rather than net
+// circulating supply after fee burns.
 func BlockMintedSubsidy(b *Block, maxAllowedReward int64) int64 {
 	if b == nil || len(b.Transactions) == 0 {
 		return 0
@@ -460,16 +466,33 @@ func (bc *Blockchain) GetHeightUnsafe() int {
 	return len(bc.Chain) - 1
 }
 
-// GetBalance returns the confirmed balance on the blockchain for a given address
+// GetBalance returns the confirmed balance on the blockchain for a given address.
+// It holds bc.Lock for reading so concurrent state swaps (ValidateAndAddBlock, ResolveFork,
+// RebuildState) cannot race on bc.State; callers that already hold bc.Lock use GetBalanceLocked.
 func (bc *Blockchain) GetBalance(address string) int64 {
+	bc.Lock.RLock()
+	defer bc.Lock.RUnlock()
+	return bc.GetBalanceLocked(address)
+}
+
+// GetBalanceLocked is GetBalance for callers that already hold bc.Lock (read or write).
+func (bc *Blockchain) GetBalanceLocked(address string) int64 {
 	if bc.State == nil {
 		return 0
 	}
 	return bc.State.GetBalance(address)
 }
 
-// GetAccountNonce returns the confirmed transaction nonce for an address
+// GetAccountNonce returns the confirmed transaction nonce for an address.
+// It holds bc.Lock for reading; callers that already hold bc.Lock use GetAccountNonceLocked.
 func (bc *Blockchain) GetAccountNonce(address string) int64 {
+	bc.Lock.RLock()
+	defer bc.Lock.RUnlock()
+	return bc.GetAccountNonceLocked(address)
+}
+
+// GetAccountNonceLocked is GetAccountNonce for callers that already hold bc.Lock (read or write).
+func (bc *Blockchain) GetAccountNonceLocked(address string) int64 {
 	if bc.State == nil {
 		return 0
 	}
@@ -487,7 +510,7 @@ func (bc *Blockchain) GetPendingBalance(address string) int64 {
 
 // GetPendingBalanceLocked is GetPendingBalance for callers that hold bc.Lock (read or write).
 func (bc *Blockchain) GetPendingBalanceLocked(address string) int64 {
-	balance := bc.GetBalance(address)
+	balance := bc.GetBalanceLocked(address)
 	sHex, err := AddressToHex(address)
 	if err == nil {
 		bc.pendingLock.RLock()
@@ -509,7 +532,7 @@ func (bc *Blockchain) GetPendingNonce(address string) int64 {
 
 // GetPendingNonceLocked is GetPendingNonce for callers that hold bc.Lock (read or write).
 func (bc *Blockchain) GetPendingNonceLocked(address string) int64 {
-	nonce := bc.GetAccountNonce(address)
+	nonce := bc.GetAccountNonceLocked(address)
 	sHex, err := AddressToHex(address)
 	if err == nil {
 		bc.pendingLock.RLock()
@@ -811,12 +834,12 @@ func (bc *Blockchain) CleanMempoolLocked() int {
 		// 4. Address format and post-reorg account state validation [F6]
 		if _, ok := runningBalances[senderHex]; !ok {
 			immature := bc.GetImmatureBalanceLocked(tx.Sender)
-			spendable := bc.GetBalance(tx.Sender) - immature
+			spendable := bc.GetBalanceLocked(tx.Sender) - immature
 			if spendable < 0 {
 				spendable = 0
 			}
 			runningBalances[senderHex] = spendable
-			expectedNonces[senderHex] = bc.GetAccountNonce(tx.Sender) + 1
+			expectedNonces[senderHex] = bc.GetAccountNonceLocked(tx.Sender) + 1
 		}
 
 		totalCost := tx.Amount + tx.Fee
@@ -915,9 +938,9 @@ func (bc *Blockchain) SelectCandidateTransactionsLocked(maxTxs int, maxBytes int
 		acc, ok := accounts[addrHex]
 		if !ok {
 			acc = &simAccount{
-				balance:  bc.GetBalance(address),
+				balance:  bc.GetBalanceLocked(address),
 				immature: bc.GetImmatureBalanceLocked(address),
-				nonce:    bc.GetAccountNonce(address),
+				nonce:    bc.GetAccountNonceLocked(address),
 			}
 			accounts[addrHex] = acc
 		}

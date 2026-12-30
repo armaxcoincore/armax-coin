@@ -20,6 +20,15 @@ import (
 
 const DBFileName = "blockchain.db"
 
+const (
+	// maxStoredTipHeight bounds the tip height accepted from disk metadata so a corrupt
+	// database cannot wrap uint64(tipHeight+1) or overflow int slice sizing.
+	maxStoredTipHeight = uint64(math.MaxInt32)
+	// maxInitialBlockLoadCap caps initial slice preallocation during loadBlockchainFromPath
+	// so a corrupt database with a sparse high tip key cannot trigger an OOM preallocation.
+	maxInitialBlockLoadCap = 1 << 16
+)
+
 var (
 	dbPathMu     sync.RWMutex
 	customDBPath string
@@ -419,17 +428,27 @@ func loadBlockchainFromPath(dbPath string) (*Blockchain, bool, error) {
 		}
 
 		tipBytes := bktM.Get(keyTipHeight)
-		if tipBytes == nil {
-			return fmt.Errorf("tip height missing")
+		if len(tipBytes) != 8 {
+			return fmt.Errorf("tip height missing or malformed")
 		}
 		tipHeight = bytesToUint64(tipBytes)
+		if tipHeight > maxStoredTipHeight {
+			return fmt.Errorf("tip height %d exceeds maximum supported height (%d)", tipHeight, maxStoredTipHeight)
+		}
 
 		bktB := tx.Bucket(bktBlocks)
 		if bktB == nil {
 			return fmt.Errorf("blocks bucket missing")
 		}
+		if bktB.Get(uint64ToBytes(tipHeight)) == nil {
+			return fmt.Errorf("block at tip height %d missing", tipHeight)
+		}
 
-		blocks = make([]Block, 0, tipHeight+1)
+		initCap := int(tipHeight + 1)
+		if initCap > maxInitialBlockLoadCap {
+			initCap = maxInitialBlockLoadCap
+		}
+		blocks = make([]Block, 0, initCap)
 		for h := uint64(0); h <= tipHeight; h++ {
 			hBytes := uint64ToBytes(h)
 			bData := bktB.Get(hBytes)
