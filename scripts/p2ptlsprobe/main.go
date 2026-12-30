@@ -9,6 +9,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/mldsa"
 	"crypto/sha256"
@@ -19,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/armaxcoincore/armax-coin/node"
@@ -35,16 +37,26 @@ type probeResult struct {
 // offers (hybrid ML-KEM only on Mainnet) and no application data. The certificate is not
 // chain-verified: node identities are self-signed and authenticated by fingerprint.
 func probe(addr string, mainnet bool, timeout time.Duration) (probeResult, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
 	conf := &tls.Config{
 		InsecureSkipVerify: true, // self-signed node identity; compare the fingerprint instead
 		MinVersion:         tls.VersionTLS13,
 		CurvePreferences:   node.P2PCurvePreferences(mainnet),
 	}
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := tls.DialWithDialer(dialer, "tcp", addr, conf)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	tlsDialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: timeout},
+		Config:    conf,
+	}
+	rawConn, err := tlsDialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return probeResult{}, err
 	}
+	conn := rawConn.(*tls.Conn)
 	defer conn.Close()
 
 	cs := conn.ConnectionState()
@@ -77,11 +89,16 @@ func main() {
 	timeout := flag.Duration("timeout", 5*time.Second, "dial and handshake timeout")
 	flag.Parse()
 	if *addr == "" {
-		fmt.Fprintln(os.Stderr, "usage: p2ptlsprobe -addr host:port [-network testnet|mainnet]")
+		fmt.Fprintln(os.Stderr, "usage: p2ptlsprobe -addr host:port [-network testnet|mainnet] [-timeout 5s]")
+		os.Exit(2)
+	}
+	netName := strings.ToLower(strings.TrimSpace(*network))
+	if netName != "testnet" && netName != "mainnet" {
+		fmt.Fprintf(os.Stderr, "invalid -network %q: expected testnet or mainnet\n", *network)
 		os.Exit(2)
 	}
 
-	res, err := probe(*addr, *network == "mainnet", *timeout)
+	res, err := probe(*addr, netName == "mainnet", *timeout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "TLS handshake with %s failed: %v\n", *addr, err)
 		os.Exit(1)

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -96,4 +98,44 @@ func TestProbe_ReportsIdentityAndKeyExchange(t *testing.T) {
 			t.Fatal("probe of a closed port succeeded")
 		}
 	})
+}
+
+// TestProbe_TimesOutOnStalledTLSHandshake verifies that a peer which accepts TCP
+// connections but never answers the TLS ClientHello fails promptly within timeout.
+func TestProbe_TimesOutOnStalledTLSHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				<-done
+			}(c)
+		}
+	}()
+
+	start := time.Now()
+	_, err = probe(ln.Addr().String(), false, 200*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected stalled TLS handshake to time out, got nil error")
+	}
+	var netErr net.Error
+	if !errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &netErr) && netErr.Timeout()) {
+		t.Fatalf("expected deadline/timeout error, got: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("stalled TLS handshake took too long to time out: %v", elapsed)
+	}
 }

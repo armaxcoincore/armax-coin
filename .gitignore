@@ -1,17 +1,29 @@
-# Sensitive Wallet Credentials & Keystores (DO NOT COMMIT)
+# Sensitive Wallet Credentials, Runtime Config & Keystores (DO NOT COMMIT)
 wallet.json
+wallet.json.*
+wallets.json
+wallets_index.json
+*_wallet.json
+wallet_*.json
+*keystore*.json
 *.keystore
 keystore.json
+armax.conf
 armax.cookie
 *.cookie
 node/armax.cookie
+*.session
 peers.json
+bans.json
+whitelist.json
 signing_keys/
 *.pfx
 *.p12
 *.key
 *.pem
 *private*.asc
+gpg-revocation.asc
+*.rev
 GPG_*.txt
 WINDOWS_*.txt
 
@@ -57,6 +69,7 @@ blockchain.db.invalid-*
 /bin/
 release_assets/
 dist/
+build_temp_*
 
 # OS / Editor Artifacts
 .DS_Store
@@ -77,7 +90,7 @@ web-explorer/armax-web.exe
 # Temporary scratch directory
 scratch/
 build/
-build-all.ps1
+/build-all.ps1
 
 # Local Mainnet & Testnet Runtime Directories
 local_mainnet*/

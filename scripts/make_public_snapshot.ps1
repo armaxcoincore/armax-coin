@@ -33,6 +33,9 @@ param(
     [switch]$DryRun = $false,
 
     [Parameter()]
+    [string]$CommitMessage = "",
+
+    [Parameter()]
     [switch]$InjectPromotionFailure = $false
 )
 
@@ -244,6 +247,18 @@ if (-not $headCommit) {
     exit 1
 }
 
+if ([string]::IsNullOrWhiteSpace($CommitMessage)) {
+    $defaultVersion = "1.0.0"
+    $consensusFile = Join-Path $repoRootNorm "core\consensus.go"
+    if (Test-Path -LiteralPath $consensusFile) {
+        $consensusRaw = Get-Content -Raw -LiteralPath $consensusFile -ErrorAction SilentlyContinue
+        if ($consensusRaw -match '(?m)^\s*Version\s*=\s*"([^"]+)"') {
+            $defaultVersion = $Matches[1]
+        }
+    }
+    $CommitMessage = "Armaxcoin v$defaultVersion (Public Open Testnet)"
+}
+
 Write-Host "==================================================" -ForegroundColor Cyan
 Write-Host "[*] ARMAXCOIN - CLEAN PUBLIC SNAPSHOT GENERATOR" -ForegroundColor Cyan
 Write-Host "==================================================" -ForegroundColor Cyan
@@ -251,6 +266,7 @@ Write-Host "Target Directory : $TargetDir"
 Write-Host "Git User Name    : $GitUserName"
 Write-Host "Git User Email   : $GitUserEmail"
 Write-Host "Export Commit    : $headCommit"
+Write-Host "Snapshot Message : $CommitMessage"
 Write-Host "Apply / Execute  : $([bool]$Apply)"
 Write-Host "Force Overwrite  : $Force"
 Write-Host "Dry Run Mode     : $isDryRun"
@@ -272,9 +288,9 @@ if ($targetExists) {
 if ($isDryRun) {
     Write-Host "[DRY-RUN] Would create temporary staging directory next to target: $TargetDir"
     Write-Host "[DRY-RUN] Would export git archive HEAD ($headCommit) to staging directory"
-    Write-Host "[DRY-RUN] Would scrub internal audit references"
-    Write-Host "[DRY-RUN] Would verify prohibited files (*.cookie, *.exe, *.db, wallet.json, *.log, scratch/)"
-    Write-Host "[DRY-RUN] Would initialize pristine git repository with single commit"
+    Write-Host "[DRY-RUN] Would scrub internal references"
+    Write-Host "[DRY-RUN] Would verify prohibited files and directories (secrets, keystores, configs, databases, binaries, scratch/, signing_keys/)"
+    Write-Host "[DRY-RUN] Would initialize pristine git repository with single commit: $CommitMessage"
     if ($targetExists) {
         Write-Host "[DRY-RUN] Would atomically replace existing target with verified staging directory"
     } else {
@@ -345,23 +361,68 @@ try {
         Set-Content -Path $cleanupRepo -Value $content -NoNewline
     }
 
-    # 3. Prohibited file pattern verification in staging directory
-    Write-Host '[+] Verifying absence of prohibited files (*.cookie, *.exe, *.db, wallet.json, *.log, scratch/)...' -ForegroundColor Green
-    $prohibitedPatterns = @("*.cookie", "*.exe", "*.db", "wallet.json", "*.log")
+    # 3. Prohibited file and directory verification in staging directory (aligned with hygiene_test.go)
+    Write-Host '[+] Verifying absence of prohibited files and directories...' -ForegroundColor Green
     $prohibitedFound = 0
+    $prohibitedDirNames = @("scratch", "signing_keys")
+    $prohibitedExactFiles = @(
+        ".env", "gpg-revocation.asc",
+        "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+        "id_rsa.pub", "id_ed25519.pub", "id_ecdsa.pub", "id_dsa.pub",
+        "armax.conf", "armax.cookie", ".session",
+        "peers.json", "bans.json", "whitelist.json",
+        "wallet.json", "wallets.json", "wallets_index.json"
+    )
+    $prohibitedExtensions = @(
+        ".pfx", ".p12", ".pkcs12", ".jks", ".keystore", ".kdbx",
+        ".pem", ".key", ".rev", ".cookie", ".session", ".bak",
+        ".db", ".log", ".exe", ".dll", ".so", ".dylib", ".zip", ".tgz"
+    )
 
-    foreach ($pattern in $prohibitedPatterns) {
-        $matches = Get-ChildItem -Path $stagingDir -Filter $pattern -Recurse -File -ErrorAction SilentlyContinue
-        foreach ($m in $matches) {
-            Write-Host "[-] PROHIBITED FILE DETECTED: $($m.FullName)" -ForegroundColor Red
+    $allEntries = Get-ChildItem -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($entry in $allEntries) {
+        $rel = $entry.FullName.Substring($stagingDir.Length).TrimStart('\', '/').Replace('\', '/')
+        $baseLower = $entry.Name.ToLowerInvariant()
+        $segmentsLower = $rel.ToLowerInvariant().Split('/')
+
+        $isProhibited = $false
+        foreach ($seg in $segmentsLower) {
+            if ($prohibitedDirNames -contains $seg) {
+                $isProhibited = $true
+                break
+            }
+        }
+
+        if (-not $isProhibited -and -not $entry.PSIsContainer) {
+            if ($baseLower -eq ".env.example" -or $baseLower -eq ".env.template") {
+                $isProhibited = $false
+            } elseif (
+                ($prohibitedExactFiles -contains $baseLower) -or
+                $baseLower.StartsWith(".env.") -or
+                $baseLower.StartsWith("windows_pfx") -or
+                $baseLower.StartsWith("gpg_private_key") -or
+                ($baseLower.Contains("private") -and $baseLower.EndsWith(".asc")) -or
+                $baseLower.StartsWith("wallet.json.") -or
+                $baseLower.EndsWith("_wallet.json") -or
+                ($baseLower.StartsWith("wallet_") -and $baseLower.EndsWith(".json")) -or
+                ($baseLower.Contains("keystore") -and $baseLower.EndsWith(".json")) -or
+                $baseLower.Contains(".db.") -or
+                $baseLower.Contains("blockchain.db") -or
+                $baseLower.EndsWith(".tar.gz")
+            ) {
+                $isProhibited = $true
+            } else {
+                $extLower = [System.IO.Path]::GetExtension($baseLower)
+                if ($prohibitedExtensions -contains $extLower) {
+                    $isProhibited = $true
+                }
+            }
+        }
+
+        if ($isProhibited) {
+            Write-Host "[-] PROHIBITED ARTIFACT DETECTED: $rel" -ForegroundColor Red
             $prohibitedFound++
         }
-    }
-
-    $scratchDir = Join-Path $stagingDir "scratch"
-    if (Test-Path -LiteralPath $scratchDir) {
-        Write-Host "[-] PROHIBITED DIRECTORY DETECTED: $scratchDir" -ForegroundColor Red
-        $prohibitedFound++
     }
 
     if ($prohibitedFound -gt 0) {
@@ -379,7 +440,7 @@ try {
         & git config user.email $GitUserEmail
 
         & git add .
-        & git commit -m "Armaxcoin v1.0.0 (Public Open Testnet - Experimental)"
+        & git commit -m $CommitMessage
         if ($LASTEXITCODE -ne 0) {
             throw "git commit failed with exit code $LASTEXITCODE"
         }

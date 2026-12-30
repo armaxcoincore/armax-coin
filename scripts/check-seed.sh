@@ -19,23 +19,86 @@
 set -euo pipefail
 
 HOST="${1:-127.0.0.1}"
-NETWORK="${2:-testnet}"
+NETWORK="$(printf '%s' "${2:-testnet}" | tr '[:upper:]' '[:lower:]')"
+PROBE_TIMEOUT="${ARMX_CHECK_SEED_TIMEOUT:-5}"
 
-if [ "${NETWORK}" = "mainnet" ]; then
-    P2P_PORT=19334
-    RPC_PORT=19332
-else
-    P2P_PORT=19335
-    RPC_PORT=19333
+if ! [[ "${PROBE_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[-] ERROR: ARMX_CHECK_SEED_TIMEOUT must be a positive integer (got '${PROBE_TIMEOUT}')" >&2
+    exit 2
 fi
+
+case "${NETWORK}" in
+    mainnet)
+        P2P_PORT=19334
+        RPC_PORT=19332
+        ;;
+    testnet)
+        P2P_PORT=19335
+        RPC_PORT=19333
+        ;;
+    *)
+        echo "[-] ERROR: Unsupported network '${NETWORK}'. Expected 'mainnet' or 'testnet'." >&2
+        exit 2
+        ;;
+esac
+
+NETWORK_UPPER="$(printf '%s' "${NETWORK}" | tr '[:lower:]' '[:upper:]')"
+
+run_with_timeout() {
+    local secs="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${secs}" "$@"
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout "${secs}" "$@"
+    else
+        "$@"
+    fi
+}
+
+probe_tcp_port() {
+    local host="$1"
+    local port="$2"
+    if command -v nc &>/dev/null; then
+        nc -z -w "${PROBE_TIMEOUT}" "${host}" "${port}" 2>/dev/null
+    else
+        run_with_timeout "${PROBE_TIMEOUT}" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "${host}" "${port}" 2>/dev/null
+    fi
+}
+
+is_loopback_host() {
+    local h
+    h="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    h="${h#[}"
+    h="${h%]}"
+    case "${h}" in
+        localhost|localhost.|*.localhost|::1|0:0:0:0:0:0:0:1)
+            return 0
+            ;;
+    esac
+    if [[ "${h}" =~ ^127\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}"
+        if [ "${o1}" -le 255 ] && [ "${o2}" -le 255 ] && [ "${o3}" -le 255 ]; then
+            return 0
+        fi
+    fi
+    if [[ "${h}" =~ ^::ffff:127\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}"
+        if [ "${o1}" -le 255 ] && [ "${o2}" -le 255 ] && [ "${o3}" -le 255 ]; then
+            return 0
+        fi
+    fi
+    return 1
+}
 
 echo "=================================================="
 echo " ARMAXCOIN - SEED NODE HEALTH MONITOR"
 echo "=================================================="
 echo "Target Host    : ${HOST}"
-echo "Network Profile: ${NETWORK^^}"
+echo "Network Profile: ${NETWORK_UPPER}"
 echo "Expected P2P   : ${P2P_PORT} (Public Ingress)"
 echo "Expected RPC   : ${RPC_PORT} (Strict Loopback Only)"
+echo "Probe Timeout  : ${PROBE_TIMEOUT}s"
 echo "=================================================="
 
 ERRORS=0
@@ -44,11 +107,7 @@ ERRORS=0
 echo -n "[+] Testing P2P port ${P2P_PORT} connectivity... "
 P2P_OPEN=0
 
-if command -v nc &>/dev/null; then
-    if nc -z -w 3 "${HOST}" "${P2P_PORT}" 2>/dev/null; then
-        P2P_OPEN=1
-    fi
-elif (echo > "/dev/tcp/${HOST}/${P2P_PORT}") 2>/dev/null; then
+if probe_tcp_port "${HOST}" "${P2P_PORT}"; then
     P2P_OPEN=1
 fi
 
@@ -93,7 +152,7 @@ probe_tls_openssl() {
     if [ "${NETWORK}" = "mainnet" ]; then
         groups=(-groups X25519MLKEM768:SecP256r1MLKEM768)
     fi
-    out=$(openssl s_client -connect "${P2P_ADDR}" -tls1_3 "${groups[@]}" < /dev/null 2>&1) || return 1
+    out=$(run_with_timeout "${PROBE_TIMEOUT}" openssl s_client -connect "${P2P_ADDR}" -tls1_3 "${groups[@]}" < /dev/null 2>&1) || return 1
     cert=$(openssl x509 2>/dev/null <<< "${out}") || return 1
     text=$(openssl x509 -noout -text <<< "${cert}")
     local key_type
@@ -111,7 +170,7 @@ probe_tls_openssl() {
 }
 
 probe_tls_go() {
-    (cd "${REPO_ROOT}" && go run ./scripts/p2ptlsprobe -addr "${P2P_ADDR}" -network "${NETWORK}")
+    (cd "${REPO_ROOT}" && go run ./scripts/p2ptlsprobe -addr "${P2P_ADDR}" -network "${NETWORK}" -timeout "${PROBE_TIMEOUT}s")
 }
 
 case "${TLS_CHECKER}" in
@@ -169,15 +228,10 @@ if [ "${P2P_OPEN}" -eq 1 ]; then
 fi
 
 # 3. Probe RPC Port Security & Local Metrics
-is_loopback=0
-if [ "${HOST}" = "127.0.0.1" ] || [ "${HOST}" = "localhost" ] || [ "${HOST}" = "::1" ]; then
-    is_loopback=1
-fi
-
-if [ "${is_loopback}" -eq 1 ]; then
+if is_loopback_host "${HOST}"; then
     echo "[+] Probing local RPC daemon on 127.0.0.1:${RPC_PORT}..."
-    STATUS_JSON=$(curl -s --max-time 3 "http://127.0.0.1:${RPC_PORT}/status" 2>/dev/null || true)
-    STATS_JSON=$(curl -s --max-time 3 "http://127.0.0.1:${RPC_PORT}/stats" 2>/dev/null || true)
+    STATUS_JSON=$(curl -s --max-time "${PROBE_TIMEOUT}" "http://127.0.0.1:${RPC_PORT}/status" 2>/dev/null || true)
+    STATS_JSON=$(curl -s --max-time "${PROBE_TIMEOUT}" "http://127.0.0.1:${RPC_PORT}/stats" 2>/dev/null || true)
 
     if [ -n "${STATS_JSON}" ]; then
         HEIGHT=$(grep -o '"height":[0-9]*' <<< "${STATS_JSON}" | cut -d: -f2 || echo "N/A")
@@ -196,13 +250,9 @@ if [ "${is_loopback}" -eq 1 ]; then
     fi
 else
     # External target host: RPC port MUST be closed/firewalled to the public internet!
-    echo -n "[+] Security Audit: Verifying RPC port ${RPC_PORT} is BLOCKED from public internet... "
+    echo -n "[+] Security Check: Verifying RPC port ${RPC_PORT} is BLOCKED from public internet... "
     RPC_EXPOSED=0
-    if command -v nc &>/dev/null; then
-        if nc -z -w 3 "${HOST}" "${RPC_PORT}" 2>/dev/null; then
-            RPC_EXPOSED=1
-        fi
-    elif (echo > "/dev/tcp/${HOST}/${RPC_PORT}") 2>/dev/null; then
+    if probe_tcp_port "${HOST}" "${RPC_PORT}"; then
         RPC_EXPOSED=1
     fi
 

@@ -13,25 +13,25 @@ all: build
 build:
 	@echo "Building Armaxcoin binaries into $(BIN_DIR)/..."
 	@mkdir -p $(BIN_DIR)
-	go build -ldflags="-s -w" -o $(BINARY_DAEMON) .
-	go build -ldflags="-s -w" -o $(BINARY_MINER) ./miner
-	go build -ldflags="-s -w" -o $(BINARY_SEND) ./cli/armsend
-	go build -ldflags="-s -w" -o $(BINARY_WALLET) ./cli/armwallet
-	go build -ldflags="-s -w" -o $(BINARY_GUI) ./gui
-	go build -ldflags="-s -w" -o $(BINARY_RECONCILE) ./cli/armreconcile
+	go build -trimpath -ldflags="-s -w -buildid=" -o $(BINARY_DAEMON) .
+	go build -trimpath -ldflags="-s -w -buildid=" -o $(BINARY_MINER) ./miner
+	go build -trimpath -ldflags="-s -w -buildid=" -o $(BINARY_SEND) ./cli/armsend
+	go build -trimpath -ldflags="-s -w -buildid=" -o $(BINARY_WALLET) ./cli/armwallet
+	go build -trimpath -ldflags="-s -w -buildid=" -o $(BINARY_GUI) ./gui
+	go build -trimpath -ldflags="-s -w -buildid=" -o $(BINARY_RECONCILE) ./cli/armreconcile
 	@echo "Binaries built successfully."
 
 run:
-	./$(BINARY_DAEMON) -port 19332 -p2p 19334
+	./$(BINARY_DAEMON) -rpcport 19332 -p2pport 19334
 
 test:
-	go test ./...
+	go test -tags testhooks ./...
 
 test-race:
-	go test -race ./...
+	go test -tags testhooks -race ./...
 
 vet:
-	go vet ./...
+	go vet -tags testhooks ./...
 
 clean:
 	rm -rf $(BIN_DIR) armcoind armminer armsend armwallet armgui armreconcile *.exe blockchain.db.tmp
