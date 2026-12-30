@@ -66,14 +66,10 @@ func TestWalletIsolation_NetworkProfiles(t *testing.T) {
 				t.Fatalf("[%s] GetDefaultWalletPathForNetwork expected %q, got %q", p.name, expectedPath, path)
 			}
 
-			// Verify parent directory was created
+			// Verify path lookup did not create parent directory as a side effect
 			dir := filepath.Dir(path)
-			fi, err := os.Stat(dir)
-			if err != nil {
-				t.Fatalf("[%s] target directory %s was not created: %v", p.name, dir, err)
-			}
-			if !fi.IsDir() {
-				t.Fatalf("[%s] target %s is not a directory", p.name, dir)
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Fatalf("[%s] target directory %s should not be created by path lookup, stat err=%v", p.name, dir, err)
 			}
 		})
 	}
@@ -233,8 +229,8 @@ func TestWalletIsolation_SimultaneousNetworks(t *testing.T) {
 	}
 }
 
-// TestWalletIsolation_DirectoryPermissions verifies that newly created directories
-// have restrictive permissions (0700).
+// TestWalletIsolation_DirectoryPermissions verifies that path lookup does not create directories
+// as a side effect and that saving a keystore creates the parent directory (0700) and file (0600).
 func TestWalletIsolation_DirectoryPermissions(t *testing.T) {
 	baseDir := t.TempDir()
 	t.Setenv("ARMX_DATA_DIR", baseDir)
@@ -244,22 +240,25 @@ func TestWalletIsolation_DirectoryPermissions(t *testing.T) {
 	path := GetDefaultWalletPathForNetwork("regtest")
 	dir := filepath.Dir(path)
 
-	fi, err := os.Stat(dir)
-	if err != nil {
-		t.Fatalf("failed to stat created directory: %v", err)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("GetDefaultWalletPathForNetwork must not create directory as a side effect, stat err=%v", err)
 	}
 
-	if !fi.IsDir() {
-		t.Fatalf("expected %s to be a directory", dir)
-	}
-
-	// Save a wallet file into it to verify 0600 file permission enforcement
+	// Save a wallet file into it to verify directory creation (0700) and 0600 file permission enforcement
 	w, err := NewWallet()
 	if err != nil {
 		t.Fatalf("failed to create wallet: %v", err)
 	}
 	if err := EncryptAndSaveKeystore(w, "secret123456", path); err != nil {
 		t.Fatalf("failed to save keystore: %v", err)
+	}
+
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("failed to stat created directory after save: %v", err)
+	}
+	if !fi.IsDir() {
+		t.Fatalf("expected %s to be a directory", dir)
 	}
 
 	fileFi, err := os.Stat(path)

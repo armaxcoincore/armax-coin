@@ -203,3 +203,43 @@ func TestPQSig_SignVerifyLengthBoundaries(t *testing.T) {
 
 	t.Logf("[OK] ML-DSA-65 round-trip and boundary size validations passed.")
 }
+
+func TestPQSig_GenerateKeyAndSeedErrorHygiene(t *testing.T) {
+	sk, seed, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey failed: %v", err)
+	}
+	if sk == nil {
+		t.Fatal("GenerateKey returned nil PrivateKey")
+	}
+	if seed == ([32]byte{}) {
+		t.Fatal("GenerateKey returned all-zero seed")
+	}
+
+	repro, err := GenerateFromSeed(seed)
+	if err != nil {
+		t.Fatalf("GenerateFromSeed(seed) failed: %v", err)
+	}
+	if !bytes.Equal(sk.PublicKeyBytes(), repro.PublicKeyBytes()) {
+		t.Fatal("GenerateKey seed does not reproduce the generated public key")
+	}
+
+	msg := sha256.Sum256([]byte("generate-key-roundtrip"))
+	sig, err := sk.Sign(msg[:])
+	if err != nil {
+		t.Fatalf("Sign failed: %v", err)
+	}
+	if !Verify(repro.PublicKeyBytes(), msg[:], sig) {
+		t.Fatal("Verify failed for GenerateKey signature")
+	}
+
+	for _, bad := range [][]byte{nil, {}, make([]byte, 16), make([]byte, SeedSize-1)} {
+		gotSeed, err := DeriveSeedFromBIP39(bad, 0)
+		if err == nil {
+			t.Fatalf("DeriveSeedFromBIP39 accepted short seed of len %d", len(bad))
+		}
+		if gotSeed != ([32]byte{}) {
+			t.Fatalf("DeriveSeedFromBIP39 returned non-zero seed on error (len=%d): %x", len(bad), gotSeed)
+		}
+	}
+}

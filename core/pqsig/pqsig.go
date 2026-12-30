@@ -42,6 +42,7 @@ type PrivateKey struct {
 
 // GenerateFromSeed constructs a deterministic ML-DSA-65 private key from a 32-byte seed
 func GenerateFromSeed(seed [32]byte) (*PrivateKey, error) {
+	defer clear(seed[:])
 	sk, err := mldsa.NewPrivateKey(params, seed[:])
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize ML-DSA-65 private key: %w", err)
@@ -49,14 +50,19 @@ func GenerateFromSeed(seed [32]byte) (*PrivateKey, error) {
 	return &PrivateKey{inner: sk}, nil
 }
 
-// GenerateKey generates a fresh random ML-DSA-65 key pair using crypto/rand
-func GenerateKey() (*PrivateKey, [32]byte, error) {
+// GenerateKey generates a fresh random ML-DSA-65 key pair using crypto/rand.
+// The local seed copy is always cleared before returning, and an error returns a zero seed.
+func GenerateKey() (sk *PrivateKey, outSeed [32]byte, err error) {
 	var seed [32]byte
-	if _, err := io.ReadFull(rand.Reader, seed[:]); err != nil {
-		return nil, seed, fmt.Errorf("failed to read entropy for seed: %w", err)
+	defer clear(seed[:])
+	if _, err = io.ReadFull(rand.Reader, seed[:]); err != nil {
+		return nil, [32]byte{}, fmt.Errorf("failed to read entropy for seed: %w", err)
 	}
-	sk, err := GenerateFromSeed(seed)
-	return sk, seed, err
+	sk, err = GenerateFromSeed(seed)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	return sk, seed, nil
 }
 
 // PublicKeyBytes returns the raw 1952-byte encoding of the ML-DSA-65 public key
@@ -140,7 +146,8 @@ func DeriveSeedFromBIP39(bip39Seed []byte, accountIndex uint32) ([32]byte, error
 
 	kdf := hkdf.New(sha256.New, bip39Seed, salt, info)
 	if _, err := io.ReadFull(kdf, seed32[:]); err != nil {
-		return seed32, fmt.Errorf("hkdf seed derivation failed: %w", err)
+		clear(seed32[:])
+		return [32]byte{}, fmt.Errorf("hkdf seed derivation failed: %w", err)
 	}
 	return seed32, nil
 }

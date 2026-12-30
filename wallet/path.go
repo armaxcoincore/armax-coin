@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -56,6 +57,8 @@ func GetDefaultWalletPath() string {
 }
 
 // GetDefaultWalletPathForNetwork determines the wallet.json location for a specific network name.
+// It is a read-only path lookup and does not create directories on disk; keystore write routines
+// create parent directories with 0700 permissions when persisting files.
 // Network profiles are strictly isolated into respective subfolders:
 // mainnet -> <datadir>/mainnet/wallet.json
 // testnet -> <datadir>/testnet/wallet.json
@@ -81,16 +84,21 @@ func GetDefaultWalletPathForNetwork(netName string) string {
 
 	// 1. Check environment variable ARMX_DATA_DIR override
 	if envDir := os.Getenv("ARMX_DATA_DIR"); envDir != "" {
-		targetDir := envDir
-		if filepath.Base(envDir) != subDir {
-			targetDir = filepath.Join(envDir, subDir)
+		cleanedEnvDir := filepath.Clean(envDir)
+		base := filepath.Base(cleanedEnvDir)
+		alreadyScoped := base == subDir
+		if runtime.GOOS == "windows" {
+			alreadyScoped = strings.EqualFold(base, subDir)
 		}
-		_ = os.MkdirAll(targetDir, 0700)
+		targetDir := cleanedEnvDir
+		if !alreadyScoped {
+			targetDir = filepath.Join(cleanedEnvDir, subDir)
+		}
 		targetFile := filepath.Join(targetDir, WalletFileName)
 
 		// Check for legacy unisolated wallet in root data directory without mutating it
-		if targetDir != envDir {
-			legacyFile := filepath.Join(envDir, WalletFileName)
+		if targetDir != cleanedEnvDir {
+			legacyFile := filepath.Join(cleanedEnvDir, WalletFileName)
 			if _, err := os.Stat(legacyFile); err == nil {
 				if _, errT := os.Stat(targetFile); os.IsNotExist(errT) {
 					notifyLegacyWallet(legacyFile, netName, targetFile)
@@ -104,7 +112,6 @@ func GetDefaultWalletPathForNetwork(netName string) string {
 	if execPath, err := os.Executable(); err == nil {
 		execDir := filepath.Dir(execPath)
 		targetDir := filepath.Join(execDir, subDir)
-		_ = os.MkdirAll(targetDir, 0700)
 		candidate := filepath.Join(targetDir, WalletFileName)
 		if _, err := os.Stat(candidate); err == nil {
 			return candidate
@@ -117,7 +124,6 @@ func GetDefaultWalletPathForNetwork(netName string) string {
 
 	// 3. Check current working directory under subDir
 	baseDir := subDir
-	_ = os.MkdirAll(baseDir, 0700)
 	candidate := filepath.Join(baseDir, WalletFileName)
 	if _, err := os.Stat(candidate); err == nil {
 		if abs, err := filepath.Abs(candidate); err == nil {

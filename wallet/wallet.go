@@ -73,6 +73,8 @@ func AddressFromPubKeyHex(pubHex string) (string, error) {
 }
 
 // Zeroize overwrites the 32-byte seed in memory and clears the private key and mnemonic references.
+// Note: Go's standard-library *mldsa.PrivateKey does not expose an explicit in-place zeroization
+// method, so w.PrivateKey is detached for garbage collection while w.Seed32 is overwritten directly.
 func (w *Wallet) Zeroize() {
 	if w == nil {
 		return
