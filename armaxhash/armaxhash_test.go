@@ -1167,6 +1167,140 @@ func TestV2JobHasherLeavesRoomForLongestNonce(t *testing.T) {
 	}
 }
 
+func TestV2JobHasher_MidstatePrecompressesBlock0AndBoundaries(t *testing.T) {
+	prefix := []byte(fmt.Sprintf("%d:%d:%s:%s:%s:",
+		benchCanonicalIndex, benchCanonicalTimestamp, benchCanonicalPrevHash,
+		benchCanonicalMerkleRoot, benchCanonicalMiner))
+	suffix := []byte(":" + benchCanonicalTarget)
+
+	jh, err := NewV2JobHasher(benchCanonicalNetID, prefix, suffix)
+	if err != nil {
+		t.Fatalf("NewV2JobHasher: %v", err)
+	}
+	if len(jh.midstate) < 75 || string(jh.midstate[:3]) != "b2b" {
+		t.Fatalf("unexpected marshaled midstate length/header: len=%d", len(jh.midstate))
+	}
+	// Bytes 67..75 of x/crypto/blake2b's MarshalBinary hold the big-endian uint64 counter c[0].
+	// Canonical prefix (28B domain+net + 211B header prefix = 239B) must have Block 0 (128B) pre-compressed.
+	if gotCompressed := binary.BigEndian.Uint64(jh.midstate[67:75]); gotCompressed != blake2b.BlockSize {
+		t.Fatalf("canonical header midstate compressed %d bytes, want %d (Block 0)", gotCompressed, blake2b.BlockSize)
+	}
+
+	// Updating to a 600-byte prefix (628B total) must pre-compress 4 full blocks (512B).
+	if err := jh.UpdatePrefix(patternHeader(600)); err != nil {
+		t.Fatalf("UpdatePrefix(600): %v", err)
+	}
+	if gotCompressed := binary.BigEndian.Uint64(jh.midstate[67:75]); gotCompressed != 4*blake2b.BlockSize {
+		t.Fatalf("600B prefix midstate compressed %d bytes, want %d", gotCompressed, 4*blake2b.BlockSize)
+	}
+
+	// Exhaustive block-boundary check around 128B and 256B with both inline and heap tail buffers.
+	staticLen := len("ARMX-POW-V2\x00") + 2 + len(testNetID) // 28 bytes
+	totalPrefixLens := []int{28, 29, 127, 128, 129, 255, 256, 257, 384, 385}
+	suffixes := [][]byte{nil, suffix, patternHeader(200)}
+	nonces := []int64{math.MinInt64, -1, 0, 1, 9, 1234567890, math.MaxInt64}
+
+	for _, suf := range suffixes {
+		for _, totalLen := range totalPrefixLens {
+			pLen := totalLen - staticLen
+			p := patternHeader(pLen)
+			h, err := NewV2JobHasher(testNetID, p, suf)
+			if err != nil {
+				t.Fatalf("NewV2JobHasher(pLen=%d, sufLen=%d): %v", pLen, len(suf), err)
+			}
+			for _, nonce := range nonces {
+				hdr := append(append(append([]byte(nil), p...), strconv.FormatInt(nonce, 10)...), suf...)
+				want, err := HashV2(hdr, testNetID)
+				if err != nil {
+					t.Fatalf("HashV2(pLen=%d, sufLen=%d, nonce=%d): %v", pLen, len(suf), nonce, err)
+				}
+				if got := h.HashNonce(nonce); got != want {
+					t.Fatalf("mismatch pLen=%d sufLen=%d nonce=%d: got %x want %x", pLen, len(suf), nonce, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestV2JobHasher_NilAndZeroValueFailClosed(t *testing.T) {
+	var nilJH *V2JobHasher
+	if err := nilJH.UpdatePrefix([]byte("prefix:")); !errors.Is(err, ErrUninitializedHasher) {
+		t.Fatalf("nil UpdatePrefix error = %v, want ErrUninitializedHasher", err)
+	}
+	if got := nilJH.HashNonce(42); got != maxDigest {
+		t.Fatalf("nil HashNonce = %x, want maxDigest (%x)", got, maxDigest)
+	}
+
+	var zeroJH V2JobHasher
+	if err := zeroJH.UpdatePrefix([]byte("prefix:")); !errors.Is(err, ErrUninitializedHasher) {
+		t.Fatalf("zero-value UpdatePrefix error = %v, want ErrUninitializedHasher", err)
+	}
+	gotZero := zeroJH.HashNonce(42)
+	if gotZero != maxDigest {
+		t.Fatalf("zero-value HashNonce = %x, want maxDigest (%x)", gotZero, maxDigest)
+	}
+
+	// Verify maxDigest never meets a realistic PoW ceiling.
+	powLimit := bytes.Repeat([]byte{0x0f}, OutputSize)
+	if ok, err := MeetsTarget(gotZero[:], powLimit); err != nil || ok {
+		t.Fatalf("maxDigest must not meet PoW target: ok=%v err=%v", ok, err)
+	}
+
+	// Failed UpdatePrefix must preserve the previous valid midstate.
+	prefix := []byte("valid-prefix:")
+	suffix := []byte(":valid-suffix")
+	jh, err := NewV2JobHasher(testNetID, prefix, suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := jh.HashNonce(7)
+	if err := jh.UpdatePrefix(make([]byte, MaxHeaderSize)); !errors.Is(err, ErrHeaderTooLarge) {
+		t.Fatalf("oversized UpdatePrefix error = %v, want ErrHeaderTooLarge", err)
+	}
+	if after := jh.HashNonce(7); after != before {
+		t.Fatalf("failed UpdatePrefix corrupted midstate: before=%x after=%x", before, after)
+	}
+}
+
+func TestV2JobHasher_ConcurrentWorkersHeapBuffers(t *testing.T) {
+	const workers = 4
+	prefix := patternHeader(900)
+	updatedPrefix := patternHeader(1024)
+	suffix := patternHeader(200)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			jh, err := NewV2JobHasher(testNetID, prefix, suffix)
+			if err != nil {
+				t.Errorf("worker %d NewV2JobHasher: %v", id, err)
+				return
+			}
+			for step, p := range [][]byte{prefix, updatedPrefix} {
+				if step > 0 {
+					if err := jh.UpdatePrefix(p); err != nil {
+						t.Errorf("worker %d UpdatePrefix: %v", id, err)
+						return
+					}
+				}
+				nonce := int64(id)*1000 + int64(step)
+				hdr := append(append(append([]byte(nil), p...), strconv.FormatInt(nonce, 10)...), suffix...)
+				want, err := HashV2(hdr, testNetID)
+				if err != nil {
+					t.Errorf("worker %d HashV2: %v", id, err)
+					return
+				}
+				if got := jh.HashNonce(nonce); got != want {
+					t.Errorf("worker %d step %d mismatch: got %x want %x", id, step, got, want)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
 func FuzzHashV2MatchesReference(f *testing.F) {
 	f.Add([]byte("header"), testNetID)
 	f.Add([]byte{}, testNetID)

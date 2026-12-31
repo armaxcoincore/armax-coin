@@ -86,3 +86,45 @@ func TestModeSelection(t *testing.T) {
 		t.Error(`ParseAlgo("") reported an explicit algorithm`)
 	}
 }
+
+func TestHasher_NilAndUninitializedFailClosed(t *testing.T) {
+	var nilHasher *Hasher
+	if got := nilHasher.Mode(); got != SHA256d {
+		t.Fatalf("nil Mode() = %v, want SHA256d", got)
+	}
+	if err := nilHasher.UpdatePrefix([]byte("p")); err == nil {
+		t.Fatal("nil UpdatePrefix returned nil error")
+	}
+	if _, err := nilHasher.HashNonce(1); err == nil {
+		t.Fatal("nil HashNonce returned nil error")
+	}
+
+	uninitV2 := &Hasher{mode: ArmaxHashV2}
+	if err := uninitV2.UpdatePrefix([]byte("p")); err == nil {
+		t.Fatal("uninitialized v2 UpdatePrefix returned nil error")
+	}
+	if _, err := uninitV2.HashNonce(1); err == nil {
+		t.Fatal("uninitialized v2 HashNonce returned nil error")
+	}
+
+	prefix := HeaderPrefix(2600, 1_760_000_000, strings.Repeat("ab", 32), strings.Repeat("cd", 32), "armx1qexampleminer")
+	suffix := HeaderSuffix(strings.Repeat("0f", 32))
+	h, err := NewHasher(testNetID, ArmaxHashV2, prefix, suffix)
+	if err != nil {
+		t.Fatalf("NewHasher: %v", err)
+	}
+	before, err := h.HashNonce(9)
+	if err != nil {
+		t.Fatalf("HashNonce before: %v", err)
+	}
+	if err := h.UpdatePrefix(make([]byte, 2<<20)); err == nil {
+		t.Fatal("oversized UpdatePrefix returned nil error")
+	}
+	after, err := h.HashNonce(9)
+	if err != nil {
+		t.Fatalf("HashNonce after failed UpdatePrefix: %v", err)
+	}
+	if after != before {
+		t.Fatalf("failed UpdatePrefix altered digest: before=%x after=%x", before, after)
+	}
+}
