@@ -73,17 +73,29 @@ func redactSecret(val string) string {
 // isForbiddenFileName checks if a file path matches forbidden naming conventions for sensitive files.
 func isForbiddenFileName(path string) (bool, string) {
 	norm := filepath.ToSlash(path)
+	lowerNorm := strings.ToLower(norm)
 	base := strings.ToLower(filepath.Base(norm))
+
+	// Signing key staging directories must never be committed
+	if lowerNorm == "signing_keys" || strings.HasPrefix(lowerNorm, "signing_keys/") || strings.Contains(lowerNorm, "/signing_keys/") {
+		return true, "Signing key staging directory must not be committed to Git"
+	}
 
 	// .env files (strictly allow only .env.example, .env.template)
 	if base == ".env" || (strings.HasPrefix(base, ".env.") && base != ".env.example" && base != ".env.template") {
 		return true, "Environment configuration file containing possible credentials (use .env.example instead)"
 	}
 
-	// Keystore / archive files
+	// Keystore / archive files & exported signing secrets
 	ext := strings.ToLower(filepath.Ext(base))
 	if ext == ".pfx" || ext == ".p12" || ext == ".pkcs12" || ext == ".jks" || ext == ".keystore" || ext == ".kdbx" {
 		return true, "Encrypted keystore or certificate archive file"
+	}
+	if base == "windows_pfx_base64.txt" || strings.HasPrefix(base, "windows_pfx") ||
+		base == "gpg_private_key.txt" || strings.HasPrefix(base, "gpg_private_key") ||
+		base == "gpg-revocation.asc" || ext == ".rev" ||
+		(strings.Contains(base, "private") && ext == ".asc") {
+		return true, "Exported signing key, revocation certificate, or private key material"
 	}
 
 	// SSH private or personal identity keys
@@ -105,12 +117,15 @@ func isForbiddenFileName(path string) (bool, string) {
 		return true, "Runtime Desktop GUI session token file"
 	}
 
-	// Runtime peer discovery & ban stores
+	// Runtime peer discovery, whitelist & ban stores
 	if base == "peers.json" {
 		return true, "Runtime peer discovery cache database"
 	}
 	if base == "bans.json" {
 		return true, "Runtime P2P peer ban store containing peer IP addresses"
+	}
+	if base == "whitelist.json" {
+		return true, "Runtime P2P peer whitelist store containing operator peer IPs"
 	}
 
 	// P2P TLS node identity & PEM/key private files (.ppk stays handled by PuTTY content rule)
@@ -118,12 +133,13 @@ func isForbiddenFileName(path string) (bool, string) {
 		return true, "TLS identity or private key file"
 	}
 
-	// Wallet databases & multi-wallet keystores
-	if base == "wallet.json" || base == "wallets.json" ||
+	// Wallet databases, backups & multi-wallet keystores
+	if base == "wallet.json" || strings.HasPrefix(base, "wallet.json.") ||
+		base == "wallets.json" || base == "wallets_index.json" ||
 		strings.HasSuffix(base, "_wallet.json") ||
 		(strings.HasPrefix(base, "wallet_") && ext == ".json") ||
 		(strings.Contains(base, "keystore") && ext == ".json") {
-		return true, "Unencrypted or encrypted wallet credentials database"
+		return true, "Unencrypted or encrypted wallet credentials database or backup"
 	}
 
 	// Blockchain databases and backup files
@@ -131,9 +147,9 @@ func isForbiddenFileName(path string) (bool, string) {
 		return true, "Blockchain database or backup artifact"
 	}
 
-	// Compiled binaries and release archives
-	if ext == ".exe" || ext == ".dll" || ext == ".zip" || ext == ".tgz" || strings.HasSuffix(base, ".tar.gz") {
-		return true, "Compiled binary or release archive must not be committed to Git"
+	// Compiled binaries, shared libraries, and release archives
+	if ext == ".exe" || ext == ".dll" || ext == ".so" || ext == ".dylib" || ext == ".zip" || ext == ".tgz" || strings.HasSuffix(base, ".tar.gz") {
+		return true, "Compiled binary, shared library, or release archive must not be committed to Git"
 	}
 
 	return false, ""
@@ -191,28 +207,75 @@ func scanFileForHygiene(relPath string, content []byte) ([]HygieneViolation, err
 		})
 	}
 
-	// Skip binary content: check file extension or null byte in first 1024 bytes
+	// Skip known binary asset formats. Text/source/config extensions are always scanned
+	// even if they contain embedded NUL bytes, preventing NUL-prefix bypass of secret checks.
 	binaryExts := map[string]bool{
 		".syso": true,
 		".ico":  true,
 		".exe":  true,
 		".zip":  true,
+		".gz":   true,
 		".png":  true,
 		".jpg":  true,
 		".jpeg": true,
 		".cer":  true,
 	}
+	textExts := map[string]bool{
+		".go":       true,
+		".txt":      true,
+		".md":       true,
+		".json":     true,
+		".yml":      true,
+		".yaml":     true,
+		".sh":       true,
+		".ps1":      true,
+		".bat":      true,
+		".cmd":      true,
+		".py":       true,
+		".js":       true,
+		".ts":       true,
+		".html":     true,
+		".css":      true,
+		".conf":     true,
+		".cfg":      true,
+		".ini":      true,
+		".toml":     true,
+		".env":      true,
+		".asc":      true,
+		".ppk":      true,
+		".pem":      true,
+		".key":      true,
+		".mod":      true,
+		".sum":      true,
+		".xml":      true,
+		".csv":      true,
+		".sql":      true,
+		".manifest": true,
+		".example":  true,
+		".template": true,
+	}
+	textBaseNames := map[string]bool{
+		"makefile":       true,
+		"dockerfile":     true,
+		"license":        true,
+		".gitignore":     true,
+		".gitattributes": true,
+		".editorconfig":  true,
+	}
 	ext := strings.ToLower(filepath.Ext(relPath))
+	baseLower := strings.ToLower(filepath.Base(filepath.ToSlash(relPath)))
 	if binaryExts[ext] {
 		return violations, nil
 	}
 
-	headerLen := len(content)
-	if headerLen > 1024 {
-		headerLen = 1024
-	}
-	if bytes.IndexByte(content[:headerLen], 0) != -1 {
-		return violations, nil
+	if !textExts[ext] && !textBaseNames[baseLower] {
+		headerLen := len(content)
+		if headerLen > 1024 {
+			headerLen = 1024
+		}
+		if bytes.IndexByte(content[:headerLen], 0) != -1 {
+			return violations, nil
+		}
 	}
 
 	// Detect Armax encrypted wallet keystore JSON structure regardless of filename
@@ -651,6 +714,100 @@ func TestHygieneRules_DetectionAndRedaction(t *testing.T) {
 			name:            "Allowed Windows GUI syso resource",
 			path:            "gui/rsrc_windows_amd64.syso",
 			content:         "binary-resource-stub",
+			expectViolation: false,
+		},
+		{
+			name:              "Forbidden WINDOWS_PFX_BASE64.txt",
+			path:              "WINDOWS_PFX_BASE64.txt",
+			content:           "MIIK...\n",
+			expectViolation:   true,
+			expectedCategory:  CatForbiddenFile,
+			expectedRedaction: "WINDOWS_PFX_BASE64.txt",
+		},
+		{
+			name:              "Forbidden GPG_PRIVATE_KEY.txt",
+			path:              "GPG_PRIVATE_KEY.txt",
+			content:           "armored\n",
+			expectViolation:   true,
+			expectedCategory:  CatForbiddenFile,
+			expectedRedaction: "GPG_PRIVATE_KEY.txt",
+		},
+		{
+			name:              "Forbidden gpg-revocation.asc",
+			path:              "gpg-revocation.asc",
+			content:           "revocation\n",
+			expectViolation:   true,
+			expectedCategory:  CatForbiddenFile,
+			expectedRedaction: "gpg-revocation.asc",
+		},
+		{
+			name:              "Forbidden signing_keys directory artifact",
+			path:              "signing_keys/public.txt",
+			content:           "note\n",
+			expectViolation:   true,
+			expectedCategory:  CatForbiddenFile,
+			expectedRedaction: "signing_keys/public.txt",
+		},
+		{
+			name:              "Forbidden wallets_index.json",
+			path:              "testnet/wallets_index.json",
+			content:           "{}\n",
+			expectViolation:   true,
+			expectedCategory:  CatForbiddenFile,
+			expectedRedaction: "testnet/wallets_index.json",
+		},
+		{
+			name:              "Forbidden whitelist.json",
+			path:              "whitelist.json",
+			content:           "[]\n",
+			expectViolation:   true,
+			expectedCategory:  CatForbiddenFile,
+			expectedRedaction: "whitelist.json",
+		},
+		{
+			name:              "Forbidden wallet.json.bak backup",
+			path:              "wallet.json.bak",
+			content:           "{}\n",
+			expectViolation:   true,
+			expectedCategory:  CatForbiddenFile,
+			expectedRedaction: "wallet.json.bak",
+		},
+		{
+			name:              "Forbidden shared library .so",
+			path:              "libnative.so",
+			content:           "\x7fELF",
+			expectViolation:   true,
+			expectedCategory:  CatForbiddenFile,
+			expectedRedaction: "libnative.so",
+		},
+		{
+			name:              "Forbidden macOS shared library .dylib",
+			path:              "libnative.dylib",
+			content:           "\xcf\xfa\xed\xfe",
+			expectViolation:   true,
+			expectedCategory:  CatForbiddenFile,
+			expectedRedaction: "libnative.dylib",
+		},
+		{
+			name:              "NUL prefix does not bypass text extension secret scan",
+			path:              "ci.sh",
+			content:           "\x00\x00export GITHUB_TOKEN=ghp_123456789012345678901234567890123456\n",
+			expectViolation:   true,
+			expectedCategory:  CatPlatformToken,
+			expectedRedaction: "ghp_...3456 (len 40)",
+		},
+		{
+			name:              "NUL prefix does not bypass JSON keystore content scan",
+			path:              "backup.json",
+			content:           "\x00{\"kdf\":\"argon2id\",\"ciphertext\":\"0123456789abcdef\",\"salt\":\"abcd\"}\n",
+			expectViolation:   true,
+			expectedCategory:  CatCryptoSecret,
+			expectedRedaction: "[REDACTED_WALLET_KEYSTORE_JSON]",
+		},
+		{
+			name:            "Allowed gzipped binary vector file with NUL bytes",
+			path:            "core/pqsig/testdata/vectors.json.gz",
+			content:         "\x1f\x8b\x08\x00\x00\x00\x00\x00",
 			expectViolation: false,
 		},
 	}

@@ -6,10 +6,11 @@
 # Usage:
 #   ./scripts/make_public_snapshot.sh [OPTIONS] [TARGET_DIR] [GIT_USER_NAME] [GIT_USER_EMAIL]
 # Options:
-#   --apply            Explicitly execute snapshot creation (default is safe dry-run)
-#   --force, -f        Overwrite existing target directory (safe non-repo paths only; requires --apply)
-#   --dry-run          Explicit dry-run simulation (default)
-#   --skip-gitleaks    Skip gitleaks scan (explicit opt-in)
+#   --apply                 Explicitly execute snapshot creation (default is safe dry-run)
+#   --force, -f             Overwrite existing target directory (safe non-repo paths only; requires --apply)
+#   --dry-run               Explicit dry-run simulation (default)
+#   --commit-message <MSG>  Custom initial commit message (default reads version from core/consensus.go)
+#   --skip-gitleaks         Skip gitleaks scan (explicit opt-in)
 # ==============================================================================
 
 set -euo pipefail
@@ -19,33 +20,56 @@ FORCE=0
 APPLY=0
 DRY_RUN=1
 INJECT_PROMOTION_FAILURE=0
+COMMIT_MESSAGE=""
 POSITIONAL_ARGS=()
 
-for arg in "$@"; do
-    case "$arg" in
+while [ $# -gt 0 ]; do
+    case "$1" in
         --apply)
             APPLY=1
             DRY_RUN=0
+            shift
             ;;
         --dry-run)
             DRY_RUN=1
             APPLY=0
+            shift
             ;;
         --skip-gitleaks)
             SKIP_GITLEAKS=1
+            shift
             ;;
         --force|-f)
             FORCE=1
+            shift
+            ;;
+        --commit-message|-m)
+            if [ $# -lt 2 ] || [ -z "${2}" ]; then
+                echo "[x] ERROR: --commit-message requires a non-empty argument" >&2
+                exit 1
+            fi
+            COMMIT_MESSAGE="$2"
+            shift 2
+            ;;
+        --commit-message=*)
+            COMMIT_MESSAGE="${1#*=}"
+            if [ -z "${COMMIT_MESSAGE}" ]; then
+                echo "[x] ERROR: --commit-message requires a non-empty argument" >&2
+                exit 1
+            fi
+            shift
             ;;
         --inject-promotion-failure)
             INJECT_PROMOTION_FAILURE=1
+            shift
             ;;
         -*)
-            echo "[x] ERROR: Unknown option: $arg" >&2
+            echo "[x] ERROR: Unknown option: $1" >&2
             exit 1
             ;;
         *)
-            POSITIONAL_ARGS+=("$arg")
+            POSITIONAL_ARGS+=("$1")
+            shift
             ;;
     esac
 done
@@ -189,6 +213,14 @@ if [ "${HEAD_COMMIT}" = "UNKNOWN" ]; then
     exit 1
 fi
 
+if [ -z "${COMMIT_MESSAGE}" ]; then
+    DEFAULT_VERSION="$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_CANONICAL}/core/consensus.go" 2>/dev/null | head -n 1 || true)"
+    if [ -z "${DEFAULT_VERSION}" ]; then
+        DEFAULT_VERSION="1.0.0"
+    fi
+    COMMIT_MESSAGE="Armaxcoin v${DEFAULT_VERSION} (Public Open Testnet)"
+fi
+
 echo "=================================================="
 echo " ARMAXCOIN - CLEAN PUBLIC SNAPSHOT GENERATOR"
 echo "=================================================="
@@ -196,6 +228,7 @@ echo "Target Directory : ${TARGET_DIR}"
 echo "Git User Name    : ${GIT_USER_NAME}"
 echo "Git User Email   : ${GIT_USER_EMAIL}"
 echo "Export Commit    : ${HEAD_COMMIT}"
+echo "Snapshot Message : ${COMMIT_MESSAGE}"
 echo "Apply / Execute  : ${APPLY}"
 echo "Force Overwrite  : ${FORCE}"
 echo "Dry Run Mode     : ${DRY_RUN}"
@@ -216,11 +249,11 @@ if [ -e "${TARGET_DIR}" ] || [ -e "${TARGET_CANONICAL}" ]; then
 fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[DRY-RUN] Would create temporary staging directory next to target: ${TARGET_DIR}"
+    echo "[DRY-RUN] Would create temporary staging directory via mktemp -d next to target: ${TARGET_DIR}"
     echo "[DRY-RUN] Would export git archive HEAD (${HEAD_COMMIT}) to staging directory"
-    echo "[DRY-RUN] Would scrub internal audit references"
-    echo "[DRY-RUN] Would scan prohibited files (*.cookie, *.exe, *.db, wallet.json, *.log, scratch/)"
-    echo "[DRY-RUN] Would initialize pristine git repo with single commit"
+    echo "[DRY-RUN] Would scrub internal references"
+    echo "[DRY-RUN] Would scan prohibited files and directories (secrets, keystores, configs, databases, binaries, scratch/, signing_keys/)"
+    echo "[DRY-RUN] Would initialize pristine git repo with single commit: ${COMMIT_MESSAGE}"
     if [ "${TARGET_EXISTS}" -eq 1 ]; then
         echo "[DRY-RUN] Would atomically replace existing target with verified staging directory"
     else
@@ -237,12 +270,12 @@ fi
 # prohibited-file checks, and gitleaks scans have ALL succeeded!
 # ==============================================================================
 TARGET_PARENT="$(dirname "${TARGET_CANONICAL}")"
+TARGET_BASE="$(basename "${TARGET_CANONICAL}")"
 mkdir -p "${TARGET_PARENT}"
 
-STAGING_DIR="${TARGET_CANONICAL}.tmp.$$.$(date +%s%N 2>/dev/null || echo $RANDOM)"
-rm -rf "${STAGING_DIR}"
-mkdir -p "${STAGING_DIR}"
+STAGING_DIR="$(mktemp -d "${TARGET_PARENT}/.${TARGET_BASE}.staging.XXXXXX")"
 
+BACKUP_PARENT=""
 BACKUP_DIR=""
 cleanup_staging() {
     local exit_code=$?
@@ -252,6 +285,9 @@ cleanup_staging() {
             echo "[!] Staging cleanup trap: restoring backup to ${TARGET_CANONICAL}..." >&2
             mv "${BACKUP_DIR}" "${TARGET_CANONICAL}" 2>/dev/null || true
         fi
+    fi
+    if [ -n "${BACKUP_PARENT:-}" ] && [ -d "${BACKUP_PARENT}" ]; then
+        rm -rf "${BACKUP_PARENT}" 2>/dev/null || true
     fi
     if [ -n "${STAGING_DIR:-}" ] && [ -d "${STAGING_DIR}" ]; then
         rm -rf "${STAGING_DIR}" 2>/dev/null || true
@@ -267,8 +303,8 @@ git -C "${REPO_CANONICAL}" archive HEAD -o "${ARCHIVE_TAR}"
 tar -xf "${ARCHIVE_TAR}" -C "${STAGING_DIR}"
 rm -f "${ARCHIVE_TAR}"
 
-# 2. Remove internal audit files and files containing private emails / local paths in staging directory
-echo "[+] Scrubbing internal audit and local machine references..."
+# 2. Remove internal report files and local filesystem path references in staging directory
+echo "[+] Scrubbing internal and local machine references..."
 rm -f "${STAGING_DIR}/docs/HISTORY_AUDIT.md"
 
 if [ -f "${STAGING_DIR}/docs/CLEANUP_REPO.md" ]; then
@@ -276,14 +312,40 @@ if [ -f "${STAGING_DIR}/docs/CLEANUP_REPO.md" ]; then
     rm -f "${STAGING_DIR}/docs/CLEANUP_REPO.md.bak"
 fi
 
-# 3. Prohibited file pattern verification in staging directory
-echo "[+] Verifying absence of prohibited files (*.cookie, *.exe, *.db, wallet.json, *.log, scratch/)..."
+# 3. Prohibited file and directory verification in staging directory (aligned with hygiene_test.go)
+echo "[+] Verifying absence of prohibited files and directories..."
 PROHIBITED_FOUND=0
 
 while IFS= read -r -d '' file; do
-    echo "[-] PROHIBITED FILE DETECTED: ${file}"
+    echo "[-] PROHIBITED ARTIFACT DETECTED: ${file#"${STAGING_DIR}/"}"
     PROHIBITED_FOUND=1
-done < <(find "${STAGING_DIR}" \( -name "*.cookie" -o -name "*.exe" -o -name "*.db" -o -name "wallet.json" -o -name "*.log" -o -path "*/scratch/*" \) -print0)
+done < <(find "${STAGING_DIR}" -mindepth 1 \( \
+    \( -type d \( -iname "scratch" -o -iname "signing_keys" \) \) \
+    -o -ipath "*/scratch/*" \
+    -o -ipath "*/signing_keys/*" \
+    -o \( ! -type d \( \
+        -iname ".env" \
+        -o \( -iname ".env.*" ! -iname ".env.example" ! -iname ".env.template" \) \
+        -o -iname "*.pfx" -o -iname "*.p12" -o -iname "*.pkcs12" \
+        -o -iname "*.jks" -o -iname "*.keystore" -o -iname "*.kdbx" \
+        -o -iname "*.pem" -o -iname "*.key" -o -iname "*.rev" \
+        -o -iname "gpg-revocation.asc" -o -iname "*private*.asc" \
+        -o -iname "windows_pfx*" -o -iname "gpg_private_key*" \
+        -o -iname "id_rsa" -o -iname "id_ed25519" -o -iname "id_ecdsa" -o -iname "id_dsa" \
+        -o -iname "id_rsa.pub" -o -iname "id_ed25519.pub" -o -iname "id_ecdsa.pub" -o -iname "id_dsa.pub" \
+        -o -iname "armax.conf" -o -iname "armax.cookie" -o -iname "*.cookie" \
+        -o -iname ".session" -o -iname "*.session" \
+        -o -iname "peers.json" -o -iname "bans.json" -o -iname "whitelist.json" \
+        -o -iname "wallet.json" -o -iname "wallet.json.*" \
+        -o -iname "wallets.json" -o -iname "wallets_index.json" \
+        -o -iname "*_wallet.json" -o -iname "wallet_*.json" -o -iname "*keystore*.json" \
+        -o -iname "*.bak" \
+        -o -iname "*.db" -o -iname "*.db.*" -o -iname "*blockchain.db*" \
+        -o -iname "*.log" \
+        -o -iname "*.exe" -o -iname "*.dll" -o -iname "*.so" -o -iname "*.dylib" \
+        -o -iname "*.zip" -o -iname "*.tgz" -o -iname "*.tar.gz" \
+    \) \) \
+\) -print0)
 
 if [ "${PROHIBITED_FOUND}" -ne 0 ]; then
     echo "[x] ERROR: Prohibited files detected in public snapshot. Aborting without modifying destination." >&2
@@ -299,7 +361,7 @@ echo "[+] Initializing pristine Git repository on branch 'main'..."
     git config user.name "${GIT_USER_NAME}"
     git config user.email "${GIT_USER_EMAIL}"
     git add .
-    git commit -m "Armaxcoin v1.0.0 (Public Open Testnet - Experimental)"
+    git commit -m "${COMMIT_MESSAGE}"
 )
 
 # 5. Run gitleaks secret detection across the clean repository in staging directory
@@ -338,7 +400,8 @@ fi
 # 6. Replace/rename to destination only after successful checks and authorization [P1-5, P2]
 echo "[+] Replacing destination with validated snapshot..."
 if [ "${TARGET_EXISTS}" -eq 1 ]; then
-    BACKUP_DIR="${TARGET_CANONICAL}.old.$$.$(date +%s%N 2>/dev/null || echo $RANDOM)"
+    BACKUP_PARENT="$(mktemp -d "${TARGET_PARENT}/.${TARGET_BASE}.backup.XXXXXX")"
+    BACKUP_DIR="${BACKUP_PARENT}/${TARGET_BASE}"
     mv "${TARGET_CANONICAL}" "${BACKUP_DIR}"
 
     # Simulated promotion failure injection [P2]
@@ -347,6 +410,8 @@ if [ "${TARGET_EXISTS}" -eq 1 ]; then
         echo "[!] Rolling back: restoring backup to ${TARGET_CANONICAL}..." >&2
         mv "${BACKUP_DIR}" "${TARGET_CANONICAL}"
         BACKUP_DIR=""
+        rm -rf "${BACKUP_PARENT}" 2>/dev/null || true
+        BACKUP_PARENT=""
         rm -rf "${STAGING_DIR}" 2>/dev/null || true
         exit 1
     fi
@@ -359,19 +424,24 @@ if [ "${TARGET_EXISTS}" -eq 1 ]; then
         fi
         mv "${BACKUP_DIR}" "${TARGET_CANONICAL}"
         BACKUP_DIR=""
+        rm -rf "${BACKUP_PARENT}" 2>/dev/null || true
+        BACKUP_PARENT=""
         rm -rf "${STAGING_DIR}" 2>/dev/null || true
         exit 1
     fi
 
     # Confirm the new target before removing backup [P2]
     if [ -d "${TARGET_CANONICAL}" ] && [ -f "${TARGET_CANONICAL}/go.mod" ]; then
-        rm -rf "${BACKUP_DIR}"
+        rm -rf "${BACKUP_PARENT}"
         BACKUP_DIR=""
+        BACKUP_PARENT=""
     else
         echo "[x] ERROR: Target confirmation failed after promotion. Rolling back..." >&2
         rm -rf "${TARGET_CANONICAL}"
         mv "${BACKUP_DIR}" "${TARGET_CANONICAL}"
         BACKUP_DIR=""
+        rm -rf "${BACKUP_PARENT}" 2>/dev/null || true
+        BACKUP_PARENT=""
         rm -rf "${STAGING_DIR}" 2>/dev/null || true
         exit 1
     fi

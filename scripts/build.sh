@@ -11,7 +11,7 @@ echo "  COMPILING ARMAXCOIN (ARMX) ECOSYSTEM"
 echo "=================================================="
 
 echo "[+] Compiling Daemon Node (bin/armcoind)..."
-go build -trimpath -ldflags="-s -w -buildid=" -o bin/armcoind main.go
+go build -trimpath -ldflags="-s -w -buildid=" -o bin/armcoind .
 
 echo "[+] Compiling Miner (bin/armminer)..."
 go build -trimpath -ldflags="-s -w -buildid=" -o bin/armminer ./miner
