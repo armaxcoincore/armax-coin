@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/armaxcoincore/armax-coin/armaxhash"
 )
 
 // TestMiningJobCreationAndImmutability verifies the structural integrity of MiningJob.
@@ -22,12 +24,10 @@ func TestMiningJobCreationAndImmutability(t *testing.T) {
 	target := CalculateExpectedTargetWithParent(chain, &prev, prev.Index+1, ts)
 	tgtHex := fmt.Sprintf("%064x", target)
 
-	var tb [32]byte
-	bBytes := target.Bytes()
-	if len(bBytes) > 32 {
-		bBytes = bBytes[len(bBytes)-32:]
+	tb, err := armaxhash.BigIntToTarget(target)
+	if err != nil {
+		t.Fatalf("BigIntToTarget failed: %v", err)
 	}
-	copy(tb[32-len(bBytes):], bBytes)
 
 	job := &MiningJob{
 		JobVersion:     1,

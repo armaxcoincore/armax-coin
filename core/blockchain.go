@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/armaxcoincore/armax-coin/armaxhash"
 	"github.com/armaxcoincore/armax-coin/internal/powjob"
 	bolt "go.etcd.io/bbolt"
 )
@@ -1225,15 +1226,13 @@ func (bc *Blockchain) MineBlockContext(ctx context.Context, minerAddress string,
 	var activeJobVersion uint64 = 1
 	var jobMu sync.RWMutex
 
-	buildJobLocked := func(ver uint64, ts int64) *MiningJob {
+	buildJobLocked := func(ver uint64, ts int64) (*MiningJob, error) {
 		tgt := CalculateExpectedTargetWithParent(bc.Chain, &prevBlock, prevBlock.Index+1, ts)
-		var tb [32]byte
-		bBytes := tgt.Bytes()
-		if len(bBytes) > 32 {
-			bBytes = bBytes[len(bBytes)-32:]
+		tb, err := armaxhash.BigIntToTarget(tgt)
+		if err != nil {
+			return nil, fmt.Errorf("invalid mining target: %w", err)
 		}
-		copy(tb[32-len(bBytes):], bBytes)
-		tgtHex := fmt.Sprintf("%064x", tgt)
+		tgtHex := hex.EncodeToString(tb[:])
 
 		maxTs := ts + MaxFutureTimestampSeconds(prevBlock.Index+1)
 		if IsASERTActive(prevBlock.Index + 1) {
@@ -1263,10 +1262,15 @@ func (bc *Blockchain) MineBlockContext(ctx context.Context, minerAddress string,
 			TargetBytes:    tb,
 			PrefixBytes:    pfx,
 			SuffixBytes:    sfx,
-		}
+		}, nil
 	}
 
-	currentJob := buildJobLocked(activeJobVersion, now)
+	bc.Lock.RLock()
+	currentJob, err := buildJobLocked(activeJobVersion, now)
+	bc.Lock.RUnlock()
+	if err != nil {
+		return Block{}, err
+	}
 
 	for w := 0; w < threads; w++ {
 		wg.Add(1)
@@ -1366,15 +1370,25 @@ func (bc *Blockchain) MineBlockContext(ctx context.Context, minerAddress string,
 					curTime := minerNowUnix()
 					// Check if current job expired (e.g. crossing TEDR 1,200s boundary or future limit)
 					if curTime > localJob.MaxTimestamp {
+						var rotErr error
 						jobMu.Lock()
 						if atomic.LoadUint64(&activeJobVersion) == localJob.JobVersion {
-							atomic.AddUint64(&activeJobVersion, 1)
 							bc.Lock.RLock()
-							currentJob = buildJobLocked(activeJobVersion, curTime)
+							nextJob, jErr := buildJobLocked(activeJobVersion+1, curTime)
 							bc.Lock.RUnlock()
+							if jErr != nil {
+								rotErr = jErr
+							} else {
+								atomic.AddUint64(&activeJobVersion, 1)
+								currentJob = nextJob
+							}
 						}
 						localJob = currentJob
 						jobMu.Unlock()
+						if rotErr != nil {
+							recordError(rotErr)
+							return
+						}
 
 						b.Timestamp = localJob.MinTimestamp
 						b.Target = localJob.TargetHex
