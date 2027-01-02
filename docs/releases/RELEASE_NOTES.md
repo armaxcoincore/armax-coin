@@ -1,5 +1,32 @@
 # Armaxcoin Release Notes
 
+## Armaxcoin v1.0.15
+
+**Target Release:** Armaxcoin v1.0.15 — P2P/Sync/RPC Security Hardening, Consensus & State Validation Guards, ArmaxHash v2 Midstate & API Safety, Stratum/Miner Lifecycle Hardening, Wallet/CLI/GUI Security, and Build/Release Pipeline Integrity
+
+**Release Date:** 2027-01-02
+
+**Status:** Active Testnet Release, published on GitHub as **Latest** (100% rolling P2P & consensus backward compatible with `v1.0.10`–`v1.0.14` on `ARMX-TESTNET-1`; zero hard forks; `MainnetLaunched = false` — a Latest Testnet release does not launch Mainnet, and `tARMX` has no market value)
+
+**Detailed Technical Specification:** [docs/releases/v1.0.15.md](v1.0.15.md)
+
+### Highlights
+
+1. **P2P, Sync & RPC Hardening (`node/`, `main.go` — PR `#84`, `#88`, `#89`, `#92`, `#93`, `#96`, `#101`):**
+   - Bounded P2P JSON array allocations and sync inflate memory, added pre-hash intake checks, ranked sync peer failover with chainwork caps, address book and subnet limits, paced transaction relay, separate TOFU pin retention, lifecycle lock and idle RPC shutdown fixes, TLS 1.3 and loopback-only RPC cookies, `/chain` `64 MiB` response caps, and sync-gated built-in daemon mining.
+2. **Core Validation, State Locking & ArmaxHash v2 Midstate (`core/`, `armaxhash/`, `internal/powjob/` — PR `#87`, `#91`, `#94`, `#95`, `#108`, `#109`, `#112`, `#113`):**
+   - Canonical header binding and fork header pre-validation, stored undo persistence across restarts, candidate transaction recipient/maturity/nonce simulation, coinbase key/`SYSTEM` guards, isolated cross-profile validation and Mainnet override guards, locked balance/nonce reads (`*Locked`) and bounded tip loading, `armaxhash.BigIntToTarget` + nil-target guards, and BLAKE2b-512 midstate in `V2JobHasher` (**breaking Go API:** `NewV2JobHasher` returns `(*V2JobHasher, error)`).
+3. **Miner, Stratum & PoWJob Hardening (`miner/`, `internal/powjob/` — PR `#86`, `#97`, `#98`, `#114`, `#115`):**
+   - Isolated Stratum credentials from RPC cookies/secrets, ASERT solo template timestamping and daemon `X-Network-ID`/status/size checks, post-auth Stratum worker gating and queued share submission, canonical 64 lowercase hex Stratum targets, partition-bounded nonce wrapping (`< 2^52 - 1`), `V2JobHasher` benchmark after `core.SetNetwork`/`GetOptimalCPUWorkerThreads`, `powjob` delimiter checks, remote dial/TLS timeouts + HTTP `5xx` failover, and CPU SMT/`NaN` guards.
+4. **Wallet, CLI, Reconciler & GUI Hardening (`wallet/`, `cli/`, `gui/` — PR `#99`, `#100`, `#103`–`#106`, `#110`):**
+   - Stdlib `crypto/pbkdf2`, mnemonic/seed zeroization, read-only default wallet path lookup, multi-wallet import/rollback and symlink/junction guards, multisig spend/share/`-descriptor` hardening, centralized `armwallet` HTTP/backup/metadata checks, `armsend` fee-floor/self-transfer/`-yes`/`-dry-run`/`-wait` guards, `armreconcile` fee exclusion and policy checks, and GUI signing-lock/delegated-listener/path-redaction fixes.
+5. **Release Pipeline, Scripts & Dependencies (`.github/`, `scripts/`, `go.mod` — PR `#80`, `#81`, `#102`, `#107`, `#111`):**
+   - Strict Authenticode and clean-keyring GPG verification in `release.yml`, deterministic archives, stdin/ACL signing keygen, fail-closed `SHA256SUMS` verification, expanded `hygiene_test.go` and `.gitignore` rules, probe handshake timeouts, `go.etcd.io/bbolt` `v1.5.1`, and `golang.org/x` updates.
+
+**Upgrade notes:** reverse proxies to RPC TLS must use TLS 1.3 and forward `X-Network-ID` for `armminer`; Stratum pools must send canonical 64 lowercase hex targets; `armsend` requires `-yes` or `-json` for non-interactive scripts; `armaxhash.NewV2JobHasher` returns `(*V2JobHasher, error)`. See [§3 of the release notes](v1.0.15.md#3-upgrading-from-v1014-to-v1015).
+
+---
+
 ## Armaxcoin v1.0.14
 
 **Target Release:** Armaxcoin v1.0.14 — Node Reliability (Deadlocks, Workers & Fork Sync), P2P/TLS/RPC Hardening, Storage Size Reduction, Keystore v2 & Network-Aware Sends, Module-Boundary Refactors, and ArmaxHash Vectors & Portability CI
