@@ -950,6 +950,32 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 	}
 }
 
+// benchHashSink prevents the compiler from eliding benchmarkArmaxHashV2Worker's inner hash loop.
+var benchHashSink atomic.Uint32
+
+// benchmarkArmaxHashV2Worker measures ArmaxHash v2 throughput for a single worker using V2JobHasher.
+func benchmarkArmaxHashV2Worker(netID string, prefixBytes, suffixBytes []byte, startNonce int64, duration time.Duration) (int64, error) {
+	hasher, err := armaxhash.NewV2JobHasher(netID, prefixBytes, suffixBytes)
+	if err != nil {
+		return 0, err
+	}
+
+	nonce := startNonce
+	stop := time.Now().Add(duration)
+	var localCount int64
+	var sink uint8
+	for time.Now().Before(stop) {
+		for batch := 0; batch < 256; batch++ {
+			digest := hasher.HashNonce(nonce)
+			sink ^= digest[0]
+			nonce++
+		}
+		localCount += 256
+	}
+	benchHashSink.Add(uint32(sink))
+	return localCount, nil
+}
+
 // runMinerBenchmark measures production ArmaxHash v2 CPU mining throughput per thread and total
 // using the canonical serialized block header workload.
 func runMinerBenchmark() {
@@ -979,20 +1005,14 @@ func runMinerBenchmark() {
 		go func(threadID int) {
 			defer wg.Done()
 			b := dummyBlock
-			b.Nonce = int64(threadID+1) * 1000000000
+			startNonce := int64(threadID+1) * 1000000000
 			prefixBytes := buildHeaderPrefixBytes(&b)
 			suffixBytes := buildHeaderSuffixBytes(&b)
-			buf := make([]byte, 0, len(prefixBytes)+32+len(suffixBytes))
 
-			stop := time.Now().Add(duration)
-			var localCount int64
-			for time.Now().Before(stop) {
-				for batch := 0; batch < 256; batch++ {
-					buf = appendCanonicalHeaderBytes(buf, prefixBytes, b.Nonce, suffixBytes)
-					_, _ = armaxhash.HashV2(buf, netID)
-					b.Nonce++
-				}
-				localCount += 256
+			localCount, err := benchmarkArmaxHashV2Worker(netID, prefixBytes, suffixBytes, startNonce, duration)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "    Thread #%d benchmark failed: %v\n", threadID, err)
+				return
 			}
 			atomic.AddInt64(&totalHashes, localCount)
 			hps := float64(localCount) / duration.Seconds()
@@ -1294,11 +1314,17 @@ func parseStratumNotify(params []interface{}) (*StratumJob, error) {
 		return nil, fmt.Errorf("work notification has a pool address that is not valid on %s: %.100q", core.NetworkID(), poolAddr)
 	}
 
+	if !core.IsCanonicalTargetHex(targetHex) {
+		return nil, fmt.Errorf("work notification target is not 64 lowercase hex characters: %.80q", targetHex)
+	}
 	targetInt, ok := new(big.Int).SetString(targetHex, 16)
-	if !ok || len(targetHex) > 64 || targetHex[0] == '+' || targetInt.Sign() <= 0 {
+	if !ok || targetInt.Sign() <= 0 {
 		return nil, fmt.Errorf("work notification has out-of-range target %.80q", targetHex)
 	}
-	networkTarget, _ := bigIntToTargetBytes32(targetInt)
+	networkTarget, err := armaxhash.BigIntToTarget(targetInt)
+	if err != nil {
+		return nil, fmt.Errorf("work notification has out-of-range target %.80q: %w", targetHex, err)
+	}
 
 	// The target belongs to exactly this second (see newCandidateBlock), so there is no substitute
 	// for a missing time.
@@ -1440,10 +1466,28 @@ func calculateStratumBlockHash(b *core.Block, powAlgo string) (string, error) {
 // below 2^20. Only the low 20 bits of a larger value are used, so such values can map two miners
 // onto the same partition; stratumExtraNonce1Warning reports that case.
 const (
-	stratumNonceEn1Shift = 32
-	stratumNonceEn1Bits  = 20
-	stratumNonceEn1Mask  = uint64(1)<<stratumNonceEn1Bits - 1
+	stratumNonceEn1Shift    = 32
+	stratumNonceEn1Bits     = 20
+	stratumNonceEn1Mask     = uint64(1)<<stratumNonceEn1Bits - 1
+	stratumNonceLocalMask   = int64(1)<<stratumNonceEn1Shift - 1
+	maxSafeStratumNonceMask = int64(1)<<52 - 1
 )
+
+// stratumWorkerStartNonce returns the starting nonce for workerID in jobSeq inside partitionBase,
+// keeping the nonce within its extraNonce1 partition (bits 32..51) and below 2^52.
+func stratumWorkerStartNonce(partitionBase, jobSeq int64, workerID int) int64 {
+	partition := partitionBase &^ stratumNonceLocalMask & maxSafeStratumNonceMask
+	local := ((jobSeq&0xfff)<<20 + int64(workerID)) & stratumNonceLocalMask
+	return partition | local
+}
+
+// nextStratumNonce advances a Stratum nonce by step while wrapping bits 0..31 inside the
+// worker's extraNonce1 partition (bits 32..51) so it never crosses 2^52 - 1.
+func nextStratumNonce(nonce, step int64) int64 {
+	partition := nonce &^ stratumNonceLocalMask & maxSafeStratumNonceMask
+	local := (nonce + step) & stratumNonceLocalMask
+	return partition | local
+}
 
 // deriveSessionNonceBase converts extraNonce1 into the starting nonce of its partition (bits
 // 32..51). Any parseable hex value, including zero, selects its partition; a missing or invalid

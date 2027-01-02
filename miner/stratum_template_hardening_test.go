@@ -55,7 +55,10 @@ func TestStratum_ParseNotifyValidation(t *testing.T) {
 		{"height as text", height, "42", ""},
 		{"no clean flag", clean, nil, ""},
 		{"no algorithm", algo, nil, ""},
-		{"target without leading zeros", target, core.DifficultyToTarget(1).Text(16), ""},
+		{"target without leading zeros", target, core.DifficultyToTarget(1).Text(16), "target"},
+		{"uppercase target", target, strings.ToUpper(fmt.Sprintf("%064x", core.DifficultyToTarget(1))), "target"},
+		{"all-zero 64-char target", target, strings.Repeat("0", 64), "target"},
+		{"short 63-char target", target, strings.Repeat("f", 63), "target"},
 
 		{"empty job ID", jobID, "", "job ID"},
 		{"numeric job ID", jobID, 7.0, "job ID"},
