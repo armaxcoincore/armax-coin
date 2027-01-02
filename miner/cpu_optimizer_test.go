@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -121,5 +122,51 @@ func TestGetOptimalCPUWorkerThreads(t *testing.T) {
 	defaultOpt, _ := GetOptimalCPUWorkerThreads(0)
 	if defaultOpt < 1 {
 		t.Fatalf("expected at least 1 optimal thread, got %d", defaultOpt)
+	}
+}
+
+func TestNewSlidingEMA_NaNAndInvalidAlphaFallback(t *testing.T) {
+	base := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, alpha := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 0, -0.5, 1.5} {
+		ema := NewSlidingEMA(alpha)
+		if ema.alpha != 0.3 {
+			t.Fatalf("NewSlidingEMA(%v).alpha = %v, want 0.3", alpha, ema.alpha)
+		}
+		ema.Update(0, base)
+		inst, smooth := ema.Update(1000, base.Add(2*time.Second))
+		if math.IsNaN(inst) || math.IsNaN(smooth) || inst != 500 || smooth != 500 {
+			t.Fatalf("alpha=%v produced invalid EMA outputs inst=%v smooth=%v", alpha, inst, smooth)
+		}
+	}
+}
+
+func TestComputeOptimalCPUWorkerThreads_SMTAndMaxCap(t *testing.T) {
+	if got, phys := computeOptimalCPUWorkerThreads(0, 16, 128, true); got != 8 || !phys {
+		t.Fatalf("SMT 16 logical: got (%d, %v), want (8, true)", got, phys)
+	}
+	if got, phys := computeOptimalCPUWorkerThreads(0, 4, 128, false); got != 4 || phys {
+		t.Fatalf("non-SMT 4 logical: got (%d, %v), want (4, false)", got, phys)
+	}
+	if got, phys := computeOptimalCPUWorkerThreads(0, 16, 6, true); got != 6 || !phys {
+		t.Fatalf("SMT capped at 6: got (%d, %v), want (6, true)", got, phys)
+	}
+	if got, phys := computeOptimalCPUWorkerThreads(0, 8, 4, false); got != 4 || phys {
+		t.Fatalf("non-SMT capped at 4: got (%d, %v), want (4, false)", got, phys)
+	}
+
+	if !detectSMTActive("linux", "amd64", 8, func() (bool, bool) { return true, true }) {
+		t.Fatal("expected linux sysfs=1 to report SMT active")
+	}
+	if detectSMTActive("linux", "amd64", 8, func() (bool, bool) { return false, true }) {
+		t.Fatal("expected linux sysfs=0 to report SMT inactive")
+	}
+	if detectSMTActive("linux", "arm64", 8, nil) {
+		t.Fatal("expected arm64 without sysfs to report SMT inactive")
+	}
+	if detectSMTActive("windows", "amd64", 5, nil) {
+		t.Fatal("expected odd logical count fallback to report SMT inactive")
+	}
+	if !detectSMTActive("windows", "amd64", 8, nil) {
+		t.Fatal("expected even >=4 logical count fallback to report SMT active")
 	}
 }

@@ -154,3 +154,26 @@ func TestMinerCLI_RemoteModeReadsLateBody(t *testing.T) {
 		})
 	}
 }
+
+// TestMinerCLI_BenchmarkRespectsNetworkAndThreads verifies that -benchmark runs after
+// core.SetNetwork and GetOptimalCPUWorkerThreads rather than defaulting to Testnet/NumCPU.
+func TestMinerCLI_BenchmarkRespectsNetworkAndThreads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, getMinerBinary(t), "-local-mainnet", "-threads", "2", "-benchmark")
+	for _, name := range []string{"ARMX_RPC_USER", "ARMX_RPC_PASSWORD", "ARMX_MINE_KEY", "ARMX_MINER_KEY", "ARMX_NETWORK"} {
+		t.Setenv(name, "")
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("benchmark exited with %v:\n%s", err, out)
+	}
+	text := string(out)
+	if !strings.Contains(text, "ARMX-MAINNET-1") {
+		t.Fatalf("expected ARMX-MAINNET-1 in benchmark output, got:\n%s", text)
+	}
+	if !strings.Contains(text, "across 2 thread(s)") {
+		t.Fatalf("expected 2 threads in benchmark output, got:\n%s", text)
+	}
+}

@@ -1,7 +1,11 @@
 package main
 
 import (
+	"io"
+	"math"
+	"os"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -67,7 +71,7 @@ type SlidingEMA struct {
 
 // NewSlidingEMA creates a new sliding window calculator.
 func NewSlidingEMA(alpha float64) *SlidingEMA {
-	if alpha <= 0 || alpha > 1.0 {
+	if math.IsNaN(alpha) || math.IsInf(alpha, 0) || alpha <= 0 || alpha > 1.0 {
 		alpha = 0.3
 	}
 	return &SlidingEMA{
@@ -119,27 +123,67 @@ func (e *SlidingEMA) CurrentEMA() float64 {
 	return e.smoothedHps
 }
 
+func readLinuxSMTActive() (active, ok bool) {
+	f, err := os.Open("/sys/devices/system/cpu/smt/active")
+	if err != nil {
+		return false, false
+	}
+	defer f.Close()
+	buf, err := io.ReadAll(io.LimitReader(f, 16))
+	if err != nil {
+		return false, false
+	}
+	switch strings.TrimSpace(string(buf)) {
+	case "1":
+		return true, true
+	case "0":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func detectSMTActive(goos, goarch string, numLogical int, readLinuxSMT func() (bool, bool)) bool {
+	if goos == "linux" && readLinuxSMT != nil {
+		if active, ok := readLinuxSMT(); ok {
+			return active
+		}
+	}
+	if goarch == "arm64" {
+		return false
+	}
+	return numLogical >= 4 && numLogical%2 == 0
+}
+
+func computeOptimalCPUWorkerThreads(explicitThreads, numLogical, maxAllowed int, smtActive bool) (int, bool) {
+	clamp := func(n int) int {
+		if n < 1 {
+			n = 1
+		}
+		if maxAllowed > 0 && n > maxAllowed {
+			n = maxAllowed
+		}
+		return n
+	}
+
+	if explicitThreads > 0 {
+		return clamp(explicitThreads), false
+	}
+	if numLogical <= 1 {
+		return 1, false
+	}
+	if smtActive && numLogical >= 4 {
+		return clamp(numLogical / 2), true
+	}
+	return clamp(numLogical), false
+}
+
 // GetOptimalCPUWorkerThreads calculates the optimal thread count for compute-bound
 // PoW hashing. On machines with SMT/HyperThreading (e.g. 8 cores / 16 threads),
 // running on all logical threads saturates shared ALU execution ports and causes
 // heavy thermal throttling. Defaulting to physical cores sustains maximum Turbo clock.
 func GetOptimalCPUWorkerThreads(explicitThreads int) (optimalThreads int, isPhysicalOnly bool) {
-	if explicitThreads > 0 {
-		if maxAllowed := core.MaxAllowedMiningThreads(); maxAllowed > 0 && explicitThreads > maxAllowed {
-			explicitThreads = maxAllowed
-		}
-		return explicitThreads, false
-	}
-
 	numLogical := runtime.NumCPU()
-	if numLogical <= 1 {
-		return 1, false
-	}
-
-	// For SMT/HT enabled systems with >= 4 logical processors,
-	// physical cores = logical / 2.
-	if numLogical >= 4 {
-		return numLogical / 2, true
-	}
-	return numLogical, false
+	smtActive := detectSMTActive(runtime.GOOS, runtime.GOARCH, numLogical, readLinuxSMTActive)
+	return computeOptimalCPUWorkerThreads(explicitThreads, numLogical, core.MaxAllowedMiningThreads(), smtActive)
 }

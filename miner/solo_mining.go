@@ -131,6 +131,9 @@ func newSoloMiner(client *http.Client, daemons []string, auth daemonAuth, addres
 	if statsInterval <= 0 {
 		statsInterval = 10 * time.Second
 	}
+	if delay < 0 {
+		delay = 0
+	}
 	return &soloMiner{
 		client:        client,
 		daemons:       daemons,

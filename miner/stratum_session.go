@@ -93,13 +93,19 @@ func runStratumMiningLoop(stopChan <-chan os.Signal, pools []string, minerAddres
 
 	// The signal is delivered once. A context passes it on to everything that has to stop.
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	var sigWG sync.WaitGroup
+	sigWG.Add(1)
 	go func() {
+		defer sigWG.Done()
 		select {
 		case <-stopChan:
 			cancel()
 		case <-ctx.Done():
 		}
+	}()
+	defer func() {
+		cancel()
+		sigWG.Wait()
 	}()
 
 	opts := newStratumOptions(minerAddress, workerName, password, numThreads, statsIntervalSec)
