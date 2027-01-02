@@ -916,8 +916,8 @@ func TestCPUMiner_StatusAndRemovedGPUEndpoint(t *testing.T) {
 }
 
 func TestArmGUIVersionString(t *testing.T) {
-	if core.Version != "1.0.14" {
-		t.Fatalf("expected core.Version 1.0.14, got %q", core.Version)
+	if core.Version != "1.0.15" {
+		t.Fatalf("expected core.Version 1.0.15, got %q", core.Version)
 	}
 	want := "armgui v" + core.Version
 	if got := armguiVersionString(); got != want {
