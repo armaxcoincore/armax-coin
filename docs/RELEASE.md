@@ -27,24 +27,24 @@ Every official release tag (`v*`) publishes pre-compiled archive packages accomp
 ### Verification on Linux / macOS
 ```bash
 # Download archive and checksum file
-curl -LO https://github.com/armaxcoincore/armax-coin/releases/download/v1.0.14/armax-v1.0.14-linux-amd64.tar.gz
-curl -LO https://github.com/armaxcoincore/armax-coin/releases/download/v1.0.14/SHA256SUMS
+curl -LO https://github.com/armaxcoincore/armax-coin/releases/download/v1.0.15/armax-v1.0.15-linux-amd64.tar.gz
+curl -LO https://github.com/armaxcoincore/armax-coin/releases/download/v1.0.15/SHA256SUMS
 
 # Verify integrity using sha256sum
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 Expected output:
 ```text
-armax-v1.0.14-linux-amd64.tar.gz: OK
+armax-v1.0.15-linux-amd64.tar.gz: OK
 ```
 
 ### Verification on Windows (PowerShell)
 ```powershell
 # 1. Compute SHA-256 hash of downloaded zip
-Get-FileHash -Algorithm SHA256 .\armax-v1.0.14-windows-amd64.zip
+Get-FileHash -Algorithm SHA256 .\armax-v1.0.15-windows-amd64.zip
 
 # 2. Compare against the published hash in SHA256SUMS
-Get-Content .\SHA256SUMS | Select-String "armax-v1.0.14-windows-amd64.zip"
+Get-Content .\SHA256SUMS | Select-String "armax-v1.0.15-windows-amd64.zip"
 ```
 
 ---
@@ -59,14 +59,18 @@ Get-Content .\SHA256SUMS | Select-String "armax-v1.0.14-windows-amd64.zip"
 
 ## 5. Official Release Status
 
-- **Current Release (`v1.0.14` — 2026-12-12):** **Active Public Testnet Release** (first release published as **Latest**)
+- **Current Release (`v1.0.15` — 2027-01-02):** **Active Public Testnet Release** (published as **Latest**)
+  - **Release Notes:** [`docs/releases/v1.0.15.md`](releases/v1.0.15.md)
+  - **Status:** P2P JSON/inflate/intake/failover/address-book/TOFU/lifecycle hardening, RPC body/`/chain`/TLS 1.3/loopback cookie hardening, fork header pre-validation & stored undo across restarts, candidate tx simulation & coinbase key guards, cross-profile isolation & Mainnet override guards, locked balance/nonce reads & `BigIntToTarget` job/target guards, BLAKE2b-512 midstate in `V2JobHasher` (`*V2JobHasher, error`), Stratum credential isolation/post-auth gating/canonical targets/wrapped nonces `< 2^52`, ASERT solo timestamping & `V2JobHasher` benchmark, wallet PBKDF2/mnemonic/multi-wallet/multisig/`armwallet`/`armsend`/`armreconcile`/`armgui` hardening, and strict Authenticode/GPG/hygiene release gates
+  - **Target Architectures:**
+    - `armax-v1.0.15-linux-amd64.tar.gz` (Linux 64-bit x86; includes `armgui` Web GUI)
+    - `armax-v1.0.15-linux-arm64.tar.gz` (Linux 64-bit ARM / Raspberry Pi / SBC; includes `armgui` Web GUI)
+    - `armax-v1.0.15-windows-amd64.zip` (Windows 64-bit x86; includes `armgui.exe` WebView2 + System Tray)
+    - `armax-v1.0.15-darwin-arm64.tar.gz` (macOS Apple Silicon ARM64; includes `armgui` Web GUI)
+
+- **Previous Release (`v1.0.14` — 2026-12-12):**
   - **Release Notes:** [`docs/releases/v1.0.14.md`](releases/v1.0.14.md)
   - **Status:** Chain read-lock and ban/whitelist deadlock fixes, tracked sync/push workers and bounded gossip, bounded `PUSH_BLOCKS` staging and fork sync batches, RPC credentials only over `https://` or loopback, pinned inbound TLS identities, RPC route table and per-instance state, undo pruning + `-store-compact` + default record compression, keystore format version 2, network-aware send confirmations, Stratum nonce/`ntime` fixes, difficulty as expected hashes, canonical binary decoding, and ArmaxHash vectors with a Python reference and portability CI
-  - **Target Architectures:**
-    - `armax-v1.0.14-linux-amd64.tar.gz` (Linux 64-bit x86; includes `armgui` Web GUI)
-    - `armax-v1.0.14-linux-arm64.tar.gz` (Linux 64-bit ARM / Raspberry Pi / SBC; includes `armgui` Web GUI)
-    - `armax-v1.0.14-windows-amd64.zip` (Windows 64-bit x86; includes `armgui.exe` WebView2 + System Tray)
-    - `armax-v1.0.14-darwin-arm64.tar.gz` (macOS Apple Silicon ARM64; includes `armgui` Web GUI)
 
 - **Previous Release (`v1.0.13` — 2026-11-28):**
   - **Release Notes:** [`docs/releases/v1.0.13.md`](releases/v1.0.13.md)
@@ -152,7 +156,7 @@ This checklist defines the formal verification gates required before tagging, pa
 
 ### 6.1 Codebase & Toolchain Verification
 - [x] **Go Toolchain:** Verified building with Go 1.27.5+ (`go version`).
-- [ ] **Deterministic Formatting:** `gofmt -l .` reports zero unformatted files *(4 whitespace-only constant/comment files deferred to `v1.0.14` to keep the release merge stack conflict-free)*.
+- [x] **Deterministic Formatting:** `gofmt -l .` reports zero unformatted files.
 - [x] **Go Vet Analysis:** `go vet ./...` and `go vet -tags testhooks ./...` pass with 0 errors.
 - [x] **Static Analysis:** `staticcheck -tags testhooks ./...` passes repository-wide with 0 diagnostics.
 - [x] **Vulnerability Audit:** `govulncheck ./...` passes with 0 known vulnerabilities affecting code.
@@ -169,12 +173,12 @@ This checklist defines the formal verification gates required before tagging, pa
 - [x] **Linux arm64:** `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build .` compiles cleanly.
 - [x] **Windows amd64:** `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build .` compiles cleanly.
 - [x] **macOS arm64:** `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build .` compiles cleanly.
-- [x] **Windows GUI Asset:** Verified `gui/rsrc_windows_amd64.syso` embeds updated `1.0.14.0` manifest and icon without compilation warning.
+- [x] **Windows GUI Asset:** Verified `gui/rsrc_windows_amd64.syso` embeds updated `1.0.15.0` manifest and icon without compilation warning.
 - [x] **Release Packaging:** Verified `build-all.ps1` / `build-release.ps1` or `.github/workflows/release.yml` produces stripped binaries with SHA256 checksums.
 
 ### 6.4 Documentation & Public Information Verification
 - [x] **Canonical Module & Naming:** `go.mod` declares `module github.com/armaxcoincore/armax-coin` and documentation consistently refers to `armax-coin`.
-- [x] **Documentation Set Present & Synchronized:** `README.md`, `docs/architecture/WHITEPAPER.md`, `SECURITY.md`, `CHANGELOG.md`, `docs/releases/RELEASE_NOTES.md`, `docs/releases/v1.0.14.md`, `docs/governance/TREASURY_MIGRATION_PLAN.md`, `docs/TESTNET.md`, `docs/MINING_GUIDE.md`, `docs/NODE_OPERATIONS.md`, and `docs/CONSENSUS_AND_NETWORK.md`.
+- [x] **Documentation Set Present & Synchronized:** `README.md`, `docs/architecture/WHITEPAPER.md`, `SECURITY.md`, `CHANGELOG.md`, `docs/releases/RELEASE_NOTES.md`, `docs/releases/v1.0.15.md`, `docs/governance/TREASURY_MIGRATION_PLAN.md`, `docs/TESTNET.md`, `docs/MINING_GUIDE.md`, `docs/NODE_OPERATIONS.md`, and `docs/CONSENSUS_AND_NETWORK.md`.
 - [x] **Experimental Disclaimers:** Visible notices that testnet coins (`tARMX`) have no current market value (planned Mainnet migration ratio/terms remain non-final TBA) and mainnet remains locked.
 
 ### 6.5 Seed Infrastructure & Live P2P Connectivity
@@ -184,7 +188,7 @@ This checklist defines the formal verification gates required before tagging, pa
 
 ### 6.6 Git & Release Publication Procedures
 - [ ] Ensure local working tree is clean (`git status`).
-- [ ] Tag the release commit using strict SemVer (`v1.0.14`).
+- [ ] Tag the release commit using strict SemVer (`v1.0.15`).
 - [ ] Trigger `.github/workflows/release.yml` with version tag.
 - [ ] Binaries compiled and published for all 4 target platforms.
 - [ ] Master `SHA256SUMS` and detached PGP signature `SHA256SUMS.asc` generated and verified.

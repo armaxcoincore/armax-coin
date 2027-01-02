@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.0.15] - 2027-01-02
+
+Rolling compatible with `v1.0.10`–`v1.0.14` on `ARMX-TESTNET-1`. No consensus rules, Genesis data, network IDs, or activation heights change; `core.MainnetLaunched` stays `false`. Details: [`docs/releases/v1.0.15.md`](docs/releases/v1.0.15.md).
+
+### Changed
+- **`armaxhash.NewV2JobHasher` Midstate & Breaking Go API (`armaxhash/`, `internal/powjob/` — PR `#112`):** Precomputes BLAKE2b-512 midstate (`0 allocs/op`) and returns `(*V2JobHasher, error)` with `noCopy` and fail-closed nil/uninitialized guards (`internal/powjob` updated in-tree).
+- **Stratum Target & `armsend`/`armwallet` CLI Contracts (`miner/`, `cli/`, `docs/MINING_GUIDE.md` — PR `#105`, `#106`, `#114`):** `parseStratumNotify` requires canonical 64 lowercase hex non-zero targets; `armsend` requires interactive `'send'` confirmation (unless `-yes` or `-json` is passed), enforces minimum relay fees, and emits exact decimal strings + `*_armoids` in `-json`; `armwallet -backup` refuses overwriting without `-force`.
+- **Dependencies (`go.mod` — PR `#80`, `#81`):** Updated `golang.org/x` modules and `go.etcd.io/bbolt` to `v1.5.1`.
+
+### Fixed
+- **Core Validation, Target Conversion & State Locks (`core/`, `node/` — PR `#91`, `#94`, `#95`, `#108`, `#109`, `#113`):** Pre-validates fork headers before state copying, persists undo history across restarts, tracks recipient balances/immature rewards/nonces together in candidate selection, enforces coinbase key/`SYSTEM` checks before block size accounting, isolates cross-profile validation and Mainnet overrides, locks balance/nonce reads (`*Locked`), bounds stored `tip_height`, uses `armaxhash.BigIntToTarget` in `buildJobLocked`, and guards `HashMeetsTarget` against `nil`/negative targets.
+- **Miner, Daemon Miner & CPU Optimizer (`miner/`, `main.go`, `internal/powjob/` — PR `#97`, `#101`, `#114`, `#115`):** Stamps solo ASERT blocks with node template time, validates daemon `X-Network-ID`/status/size and templates, wraps Stratum nonces below `2^52 - 1`, runs `runMinerBenchmark` with `V2JobHasher` after `core.SetNetwork` and `GetOptimalCPUWorkerThreads`, gates the built-in daemon miner on P2P sync with block relay and shutdown cancellation, validates `:` delimiters in `powjob`, adds remote dial/TLS timeouts and HTTP `5xx` failover, clamps `-delay >= 0`, and fixes SMT/`NaN` CPU optimizer edge cases.
+- **Reconciler & GUI (`cli/armreconcile/`, `gui/` — PR `#99`, `#100`):** Excludes non-coinbase transaction fees from coinbase credits in `armreconcile` with embedded policy validation; coordinates `armgui` unlock locks across signing and fee estimation.
+
+### Security
+- **P2P, Sync, TLS & RPC Hardening (`node/` — PR `#84`, `#87`–`#89`, `#92`, `#93`, `#96`):** Enforces pre-allocation P2P JSON limits, sync inflate leases, intake pre-checks, canonical header binding, ranked sync failover and chainwork caps, address book/subnet limits, paced tx relay, separate TOFU pin retention, lifecycle lock and idle RPC shutdown fixes, `/chain` `64 MiB` response caps, TLS 1.3, loopback-only cookies, and IPv6 `/64` grouping.
+- **Stratum, Wallet, Multisig, CLI & GUI Isolation (`miner/`, `wallet/`, `cli/`, `gui/` — PR `#86`, `#98`, `#100`, `#103`–`#106`, `#110`):** Isolates Stratum credentials from local RPC cookies/secrets, gates Stratum workers behind confirmed auth with a dedicated share queue, migrates BIP-39 PBKDF2 to `crypto/pbkdf2` with mnemonic/seed zeroization and read-only wallet path lookup, hardens multi-wallet import/rollback/symlink-junction checks and multisig share verification, replaces inline GUI click handlers with delegated listeners, validates `/api/addressbook`, and redacts wallet paths.
+- **Release Signing, Scripts & Hygiene (`.github/`, `scripts/`, `hygiene_test.go` — PR `#102`, `#107`, `#111`):** Enforces strict Authenticode and clean-keyring GPG verification with deterministic archives, stdin/NTFS-ACL signing keygen, fail-closed `SHA256SUMS` verification, expanded `hygiene_test.go`/`.gitignore`/snapshot checks, and probe TLS handshake timeouts.
+
 ## [v1.0.14] - 2026-12-12
 
 Rolling compatible with `v1.0.10`–`v1.0.13` on `ARMX-TESTNET-1`. No consensus rules, Genesis data, network IDs, or activation heights change; `core.MainnetLaunched` stays `false`. Details: [`docs/releases/v1.0.14.md`](docs/releases/v1.0.14.md).

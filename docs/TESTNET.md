@@ -337,14 +337,14 @@ sudo systemctl start armcoind-testnet
 
 ---
 
-## 9. Node Upgrade and Rollback Runbook (v1.0.14 / v1.0.13)
+## 9. Node Upgrade and Rollback Runbook (v1.0.15 / v1.0.14)
 
 > [!IMPORTANT]
 > **ACTIVE TESTNET CONSENSUS FORKS (BLOCKS 13,293, 13,335 & 20,000):**
 > - **Block 13,293 (`v1.0.9` — Anti-Stall TEDR, Active):** Activates Testnet Anti-Stall Emergency Difficulty Adjustment (`AntiStallActivationHeight = 13293`). When a candidate block's timestamp exceeds the parent block's timestamp by more than **1,200 seconds (20 minutes)**, the candidate block qualifies for the emergency fallback target (`ArmaxHashPowLimitHex`, Difficulty 3) with Model 3 Synthetic Target Normalization (`720s` solve time, anchored to `lastNormalTarget`).
 > - **Block 13,335 (`v1.0.10` — Armax-ASERT-AW, Active):** Transitions the Testnet DAA from LWMA-1 ($N=60$) to **Armax-ASERT-AW (`aserti3-2d`)** (`ASERTActivationHeight = 13335`, anchored to Block `#13,334`, $T = 120\text{s}$, $\tau = 3600\text{s}$, per-block surge cap `14,400s`, TEDR boost `7,200s`).
-> - **Block 20,000 (`v1.0.11+` — Unified Proposal C6 + `TxBinaryV1`, Active):** Enforces `FutureTimestampLimitActivationHeight = 20000` (**`+600s`** forward timestamp limit with adaptive `5s`/`30s` miner margins) and `BlockBinarySizeActivationHeight = 20000` (`TxBinaryV1` binary accounting allowing **375 user ML-DSA-65 transactions** per 2 MB block). **`v1.0.14`** preserves 100% consensus & P2P wire compatibility with `v1.0.10`–`v1.0.13` (zero hard forks or activation-height changes) while adding deadlock fixes, bounded fork sync, P2P/TLS/RPC hardening, storage size reduction, and keystore format version 2.
-> - All node operators, miners, and GUI users should upgrade cleanly to **`v1.0.14`** while keeping clocks synchronized with NTP. Read the [upgrade notes](releases/v1.0.14.md#3-upgrading-from-v1013-to-v1014) first.
+> - **Block 20,000 (`v1.0.11+` — Unified Proposal C6 + `TxBinaryV1`, Active):** Enforces `FutureTimestampLimitActivationHeight = 20000` (**`+600s`** forward timestamp limit with adaptive `5s`/`30s` miner margins) and `BlockBinarySizeActivationHeight = 20000` (`TxBinaryV1` binary accounting allowing **375 user ML-DSA-65 transactions** per 2 MB block). **`v1.0.15`** preserves 100% consensus & P2P wire compatibility with `v1.0.10`–`v1.0.14` (zero hard forks or activation-height changes) while adding P2P/sync/RPC hardening, core validation & state-lock fixes, ArmaxHash v2 midstate, Stratum/miner lifecycle hardening, and wallet/CLI/GUI security.
+> - All node operators, miners, and GUI users should upgrade cleanly to **`v1.0.15`** while keeping clocks synchronized with NTP. Read the [upgrade notes](releases/v1.0.15.md#3-upgrading-from-v1014-to-v1015) first.
 
 > [!CAUTION]
 > **STORAGE & KEYSTORE ROLLBACK WARNING:**
@@ -356,7 +356,7 @@ sudo systemctl start armcoind-testnet
 > - Keystores created, restored, or re-encrypted by `v1.0.14` use format version 2, which `v1.0.13` and earlier cannot open. Keep the recovery mnemonic before rolling back.
 > - Always back up `blockchain.db` and wallet keystores before any store conversion or rollback.
 
-### Seamless Upgrade Procedure to v1.0.14
+### Seamless Upgrade Procedure to v1.0.15
 1. Verify the current tip height and peer connectivity:
    ```bash
    curl -s http://127.0.0.1:19333/status | jq .
@@ -375,10 +375,10 @@ sudo systemctl start armcoind-testnet
    ```
 4. Back up the database and working binary:
    ```bash
-   sudo cp /usr/local/bin/armcoind /usr/local/bin/armcoind.v1013.bak
-   sudo tar -czvf /var/backups/armax_db_pre_v1014_$(date +%F).tar.gz -C /var/armax testnet/blockchain.db
+   sudo cp /usr/local/bin/armcoind /usr/local/bin/armcoind.v1014.bak
+   sudo tar -czvf /var/backups/armax_db_pre_v1015_$(date +%F).tar.gz -C /var/armax testnet/blockchain.db
    ```
-5. Install the new v1.0.14 binary:
+5. Install the new v1.0.15 binary:
    ```bash
    sudo cp armcoind /usr/local/bin/armcoind
    sudo chmod 755 /usr/local/bin/armcoind
@@ -388,10 +388,10 @@ sudo systemctl start armcoind-testnet
    sudo systemctl start armcoind-testnet
    sudo journalctl -u armcoind-testnet -n 50 --no-pager
    ```
-7. Verify running software version is `"1.0.14"`:
+7. Verify running software version is `"1.0.15"`:
    ```bash
    curl -s http://127.0.0.1:19333/status | jq .version
-   # Expected output: "1.0.14"
+   # Expected output: "1.0.15"
    ```
 8. Optional, after the first start has finished pruning: stop the service again, run offline compaction as the user that owns the data directory (see [`NODE_OPERATIONS.md`](NODE_OPERATIONS.md) §7; `-store-rewrite compressed` also compresses records written by older versions), then start it:
    ```bash
@@ -400,13 +400,13 @@ sudo systemctl start armcoind-testnet
    sudo systemctl start armcoind-testnet
    ```
 
-### Emergency Rollback Procedure (to v1.0.13)
-Because `v1.0.14` and `v1.0.13` share identical consensus and BoltDB state schemas, and `v1.0.13` reads compressed records:
+### Emergency Rollback Procedure (to v1.0.14)
+Because `v1.0.15` and `v1.0.14` share identical consensus and BoltDB state schemas:
 1. Stop the daemon:
    ```bash
    sudo systemctl stop armcoind-testnet
    ```
-2. Restore the `v1.0.13` binary (`armcoind.v1013.bak`) and restart `armcoind-testnet` (note: do **not** roll back below `v1.0.11` on a post-Block `#20,000` chain). Wallets whose keystore was rewritten by `v1.0.14` must be restored from the recovery mnemonic on `v1.0.13`. See [`releases/v1.0.14.md`](releases/v1.0.14.md) for full details.
+2. Restore the `v1.0.14` binary (`armcoind.v1014.bak`) and restart `armcoind-testnet` (note: do **not** roll back below `v1.0.11` on a post-Block `#20,000` chain, and keep your recovery mnemonic if rolling back below `v1.0.14` with version 2 keystores). See [`releases/v1.0.15.md`](releases/v1.0.15.md) for full details.
 
 ---
 
