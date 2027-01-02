@@ -252,11 +252,6 @@ func main() {
 		return
 	}
 
-	if *benchPtr {
-		runMinerBenchmark()
-		return
-	}
-
 	effRPCPort := *rpcPortPtr
 	effP2PPort := *p2pPortNewPtr
 
@@ -362,6 +357,18 @@ func main() {
 		for _, seed := range cliNet.DefaultSeeds {
 			fmt.Printf("[+] Seed Peer        : %s\n", seed)
 		}
+		return
+	}
+
+	if *benchPtr {
+		benchThreads, usingPhysicalDefault := GetOptimalCPUWorkerThreads(*threadsPtr)
+		if benchThreads < 1 {
+			benchThreads = 1
+		}
+		if usingPhysicalDefault {
+			fmt.Printf("[+] CPU Threads      : %d physical core(s) auto-selected from %d logical cores (override with -threads N)\n", benchThreads, runtime.NumCPU())
+		}
+		runMinerBenchmark(benchThreads)
 		return
 	}
 
@@ -606,16 +613,21 @@ func main() {
 	}
 	fmt.Println("[+] Starting mining loop...")
 
+	delayMs := clampDelayMs(*delayPtr)
+	if *delayPtr < 0 {
+		fmt.Fprintf(os.Stderr, "[!] Warning: negative -delay (%d ms) clamped to 0 ms\n", *delayPtr)
+	}
+
 	// Branch: Delegated remote mining mode (POST /mine)
 	if *remotePtr {
-		runRemoteMiningLoop(stopChan, parsedDaemons, minerAddress, numThreads, creds.mineKey, creds.rpcUser, creds.rpcPass, *delayPtr)
+		runRemoteMiningLoop(stopChan, parsedDaemons, minerAddress, numThreads, creds.mineKey, creds.rpcUser, creds.rpcPass, delayMs)
 		return
 	}
 
 	// Default: Standard local CPU mining engine (getblocktemplate + local hashing + submitblock)
 	auth := daemonAuth{mineKey: creds.mineKey, user: creds.rpcUser, pass: creds.rpcPass}
 	newSoloMiner(client, parsedDaemons, auth, minerAddress, numThreads,
-		time.Duration(*statsIntervalPtr)*time.Second, time.Duration(*delayPtr)*time.Millisecond).run(stopChan)
+		time.Duration(*statsIntervalPtr)*time.Second, time.Duration(delayMs)*time.Millisecond).run(stopChan)
 }
 
 const maxCookieFileBytes = 4096
@@ -829,19 +841,70 @@ func guardDaemonCredentials(daemons []string, cookieAutoLoaded *bool, key, user,
 	return nil
 }
 
+var (
+	remoteFailoverWait = 1 * time.Second
+	remoteSyncWait     = 3 * time.Second
+)
+
+func clampDelayMs(delayMs int) int {
+	if delayMs < 0 {
+		return 0
+	}
+	return delayMs
+}
+
+func shortAddressLabel(addr string, maxLen int) string {
+	if maxLen <= 0 || len(addr) <= maxLen {
+		return addr
+	}
+	return addr[:maxLen] + "..."
+}
+
+func newRemoteMiningHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext:           dialer.DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+	}
+}
+
 // runRemoteMiningLoop executes delegated mining on the remote daemon via POST /mine (legacy fallback)
 func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerAddress string, threads int, key, user, pass string, delayMs int) {
-	client := &http.Client{}
+	runRemoteMiningLoopWithClient(stopChan, newRemoteMiningHTTPClient(), parsedDaemons, minerAddress, threads, key, user, pass, delayMs)
+}
+
+func runRemoteMiningLoopWithClient(stopChan <-chan os.Signal, client *http.Client, parsedDaemons []string, minerAddress string, threads int, key, user, pass string, delayMs int) {
+	if len(parsedDaemons) == 0 {
+		return
+	}
+	if client == nil {
+		client = newRemoteMiningHTTPClient()
+	}
+	delayMs = clampDelayMs(delayMs)
+	addrLabel := shortAddressLabel(minerAddress, 12)
 	currentDaemonIdx := 0
 
 	loopCtx, cancelLoop := context.WithCancel(context.Background())
-	defer cancelLoop()
+	var sigWG sync.WaitGroup
+	sigWG.Add(1)
 	go func() {
+		defer sigWG.Done()
 		select {
 		case <-stopChan:
 			cancelLoop()
 		case <-loopCtx.Done():
 		}
+	}()
+	defer func() {
+		cancelLoop()
+		sigWG.Wait()
 	}()
 
 	for {
@@ -860,10 +923,13 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 		reqCtx, cancelReq := context.WithTimeout(loopCtx, 15*time.Minute)
 
 		timestamp := time.Now().Format("15:04:05")
-		fmt.Printf("[%s] [*] Requesting block mining from %s (reward -> %s...)\n", timestamp, safeDaemon, minerAddress[:12])
+		fmt.Printf("[%s] [*] Requesting block mining from %s (reward -> %s)\n", timestamp, safeDaemon, addrLabel)
 
 		waitDone := make(chan struct{})
+		var progressWG sync.WaitGroup
+		progressWG.Add(1)
 		go func() {
+			defer progressWG.Done()
 			ticker := time.NewTicker(15 * time.Second)
 			defer ticker.Stop()
 			startTime := time.Now()
@@ -884,6 +950,7 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 		status, body, err := callDaemon(reqCtx, client, http.MethodPost, activeDaemon+"/mine", postPayload,
 			daemonAuth{mineKey: key, user: user, pass: pass}, maxBlockResponseBytes)
 		close(waitDone)
+		progressWG.Wait()
 		cancelReq()
 		if err != nil {
 			if loopCtx.Err() != nil {
@@ -895,7 +962,7 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 			if len(parsedDaemons) > 1 {
 				currentDaemonIdx = (currentDaemonIdx + 1) % len(parsedDaemons)
 				fmt.Printf("[ Auto-Failover] Redirecting mining to healthy node: %s\n", rpcauth.SanitizeURL(parsedDaemons[currentDaemonIdx]))
-				waitDur = 1 * time.Second
+				waitDur = remoteFailoverWait
 			} else {
 				fmt.Println("[-] Retrying in 5 seconds...")
 			}
@@ -918,7 +985,7 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 
 		if status == http.StatusOK && result.Status == "success" {
 			timestamp := time.Now().Format("15:04:05")
-			fmt.Printf("[%s] [OK] Block mined on %s! Reward to: %s...\n", timestamp, safeDaemon, minerAddress[:12])
+			fmt.Printf("[%s] [OK] Block mined on %s! Reward to: %s\n", timestamp, safeDaemon, addrLabel)
 		} else if status == http.StatusServiceUnavailable {
 			timestamp := time.Now().Format("15:04:05")
 			msg := result.Message
@@ -926,13 +993,36 @@ func runRemoteMiningLoop(stopChan chan os.Signal, parsedDaemons []string, minerA
 				msg = "Node is still synchronizing blocks"
 			}
 			fmt.Printf("[%s] [*] Waiting for sync on %s: %s\n", timestamp, safeDaemon, msg)
+			waitDur := remoteSyncWait
+			if len(parsedDaemons) > 1 {
+				currentDaemonIdx = (currentDaemonIdx + 1) % len(parsedDaemons)
+				fmt.Printf("[ Auto-Failover] Switching to healthy node: %s\n", rpcauth.SanitizeURL(parsedDaemons[currentDaemonIdx]))
+				waitDur = remoteFailoverWait
+			}
 			select {
 			case <-loopCtx.Done():
 				fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
 				return
-			case <-time.After(3 * time.Second):
+			case <-time.After(waitDur):
 			}
 			continue
+		} else if status >= http.StatusInternalServerError {
+			if result.Message != "" {
+				fmt.Printf("[-] Mining server error from %s (HTTP %d): %s\n", safeDaemon, status, result.Message)
+			} else {
+				fmt.Printf("[-] Mining server error from %s (HTTP %d)\n", safeDaemon, status)
+			}
+			if len(parsedDaemons) > 1 {
+				currentDaemonIdx = (currentDaemonIdx + 1) % len(parsedDaemons)
+				fmt.Printf("[ Auto-Failover] Redirecting mining to healthy node: %s\n", rpcauth.SanitizeURL(parsedDaemons[currentDaemonIdx]))
+				select {
+				case <-loopCtx.Done():
+					fmt.Println("\n[!] Miner shutdown requested. Stopping cleanly...")
+					return
+				case <-time.After(remoteFailoverWait):
+				}
+				continue
+			}
 		} else {
 			if result.Message != "" {
 				fmt.Printf("[-] Mining notice from %s (HTTP %d): %s\n", safeDaemon, status, result.Message)
@@ -978,12 +1068,17 @@ func benchmarkArmaxHashV2Worker(netID string, prefixBytes, suffixBytes []byte, s
 
 // runMinerBenchmark measures production ArmaxHash v2 CPU mining throughput per thread and total
 // using the canonical serialized block header workload.
-func runMinerBenchmark() {
-	numCPU := runtime.NumCPU()
-	netID := core.NetworkID()
-	fmt.Printf("[*] Benchmarking Armaxcoin CPU mining (armaxhash-v2, %s) across %d thread(s)...\n", netID, numCPU)
+func runMinerBenchmark(numThreads int) {
+	runMinerBenchmarkWith(numThreads, 2*time.Second)
+}
 
-	duration := 2 * time.Second
+func runMinerBenchmarkWith(numThreads int, duration time.Duration) {
+	if numThreads < 1 {
+		numThreads = 1
+	}
+	netID := core.NetworkID()
+	fmt.Printf("[*] Benchmarking Armaxcoin CPU mining (armaxhash-v2, %s) across %d thread(s)...\n", netID, numThreads)
+
 	dummyBlock := core.GetGenesisBlock()
 	dummyBlock.Index = 13052
 	if act := core.GetArmaxHashV2ActivationHeight(); act > int64(dummyBlock.Index) {
@@ -1000,7 +1095,7 @@ func runMinerBenchmark() {
 	var wg sync.WaitGroup
 
 	startTime := time.Now()
-	for i := 0; i < numCPU; i++ {
+	for i := 0; i < numThreads; i++ {
 		wg.Add(1)
 		go func(threadID int) {
 			defer wg.Done()
@@ -1025,7 +1120,7 @@ func runMinerBenchmark() {
 	fmt.Println("--------------------------------------------------")
 	fmt.Printf("[+] Total Hashes: %d in %.2fs\n", totalHashes, elapsed)
 	fmt.Printf("[+] Aggregate Hashrate: %.2f hash/s (%.2f kH/s, %.2f MH/s)\n", totalHPS, totalHPS/1000.0, totalHPS/1000000.0)
-	fmt.Printf("[+] Average Hashrate per Thread: %.2f hash/s\n", totalHPS/float64(numCPU))
+	fmt.Printf("[+] Average Hashrate per Thread: %.2f hash/s\n", totalHPS/float64(numThreads))
 	fmt.Println("--------------------------------------------------")
 }
 

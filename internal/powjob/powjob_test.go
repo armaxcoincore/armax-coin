@@ -128,3 +128,60 @@ func TestHasher_NilAndUninitializedFailClosed(t *testing.T) {
 		t.Fatalf("failed UpdatePrefix altered digest: before=%x after=%x", before, after)
 	}
 }
+
+func TestHeaderPrefixSuffix_RejectsColonInjection(t *testing.T) {
+	validHash := strings.Repeat("ab", 32)
+	validTarget := strings.Repeat("0f", 32)
+	if _, err := HeaderPrefixChecked(10, 1_700_000_000, validHash+":x", validHash, "armx1qminer"); err == nil {
+		t.Fatal("expected HeaderPrefixChecked to reject ':' in prevHash")
+	}
+	if _, err := HeaderPrefixChecked(10, 1_700_000_000, validHash, validHash+":x", "armx1qminer"); err == nil {
+		t.Fatal("expected HeaderPrefixChecked to reject ':' in merkleRoot")
+	}
+	if _, err := HeaderPrefixChecked(10, 1_700_000_000, validHash, validHash, "armx1q:miner"); err == nil {
+		t.Fatal("expected HeaderPrefixChecked to reject ':' in miner")
+	}
+	if _, err := HeaderSuffixChecked(validTarget + ":1"); err == nil {
+		t.Fatal("expected HeaderSuffixChecked to reject ':' in targetHex")
+	}
+
+	prefix := HeaderPrefix(10, 1_700_000_000, validHash, validHash, "armx1qminer")
+	suffix := HeaderSuffix(validTarget)
+
+	for _, badPrefix := range [][]byte{
+		[]byte("10:1700000000:" + validHash + ":" + validHash + ":miner"),   // missing trailing ':'
+		[]byte("10:1700000000:" + validHash + ":" + validHash + ":mi:ner:"), // 6 colons
+		[]byte("10:1700000000:" + validHash + ":miner:"),                    // 4 colons
+	} {
+		if _, err := NewHasher(testNetID, ArmaxHashV2, badPrefix, suffix); err == nil {
+			t.Fatalf("expected NewHasher to reject invalid prefix %q", badPrefix)
+		}
+	}
+	for _, badSuffix := range [][]byte{
+		[]byte(validTarget),
+		[]byte(":" + validTarget + ":extra"),
+	} {
+		if _, err := NewHasher(testNetID, ArmaxHashV2, prefix, badSuffix); err == nil {
+			t.Fatalf("expected NewHasher to reject invalid suffix %q", badSuffix)
+		}
+	}
+
+	h, err := NewHasher(testNetID, ArmaxHashV2, prefix, suffix)
+	if err != nil {
+		t.Fatalf("NewHasher: %v", err)
+	}
+	before, err := h.HashNonce(11)
+	if err != nil {
+		t.Fatalf("HashNonce before: %v", err)
+	}
+	if err := h.UpdatePrefix([]byte("10:1700000000:a:b:c:d:")); err == nil {
+		t.Fatal("expected UpdatePrefix to reject extra ':' delimiter")
+	}
+	after, err := h.HashNonce(11)
+	if err != nil {
+		t.Fatalf("HashNonce after: %v", err)
+	}
+	if after != before {
+		t.Fatalf("rejected UpdatePrefix altered digest: before=%x after=%x", before, after)
+	}
+}
