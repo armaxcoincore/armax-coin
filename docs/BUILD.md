@@ -21,7 +21,7 @@ This document describes the compilation process, toolchain requirements, cross-c
 
 ## 2. Standard Local Compilation
 
-To build all 5 binaries locally:
+To build all 6 binaries locally:
 
 ### On Linux / macOS:
 ```bash
@@ -33,7 +33,7 @@ chmod +x scripts/build.sh
 Or compile individual binaries manually:
 ```bash
 # 1. Main Node Daemon (armcoind)
-go build -trimpath -o armcoind ./main.go
+go build -trimpath -o armcoind .
 
 # 2. CPU Miner (armminer — pure Go CGO_ENABLED=0)
 CGO_ENABLED=0 go build -trimpath -o armminer ./miner
@@ -44,7 +44,10 @@ go build -trimpath -o armsend ./cli/armsend
 # 4. CLI Wallet Manager (armwallet)
 go build -trimpath -o armwallet ./cli/armwallet
 
-# 5. Desktop GUI Wallet v2 & Node Explorer (armgui — pure Go CGO_ENABLED=0)
+# 5. Offline Treasury & Migration Reconciler (armreconcile)
+go build -trimpath -o armreconcile ./cli/armreconcile
+
+# 6. Desktop GUI Wallet v2 & Node Explorer (armgui — pure Go CGO_ENABLED=0)
 # Uses embedded Microsoft Edge WebView2 + Shell_NotifyIconW system tray on Windows,
 # and local web server with browser interop + POSIX 0600 fallback on Linux/WSL/macOS.
 # MUST compile package directory './gui' to embed rsrc_windows_amd64.syso (manifest version 1.0.15.0 & icon).
@@ -54,7 +57,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-H=windowsgui" -o armgui.exe ./gui
 ### On Windows (PowerShell):
 ```powershell
 .\scripts\build.ps1
-# Or cross-compile all 3 core targets (15 binaries):
+# Or cross-compile all 4 targets (24 binaries):
 .\scripts\build-all.ps1
 ```
 
@@ -62,32 +65,35 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-H=windowsgui" -o armgui.exe ./gui
 
 ## 3. Cross-Compilation Commands
 
-To compile for target platforms from any host OS (all 5 binaries compile cleanly with `CGO_ENABLED=0`):
+To compile for target platforms from any host OS (all 6 binaries compile cleanly with `CGO_ENABLED=0`):
 
 ### Linux / amd64:
 ```bash
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-amd64/armcoind ./main.go
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-amd64/armcoind .
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-amd64/armminer ./miner
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-amd64/armsend ./cli/armsend
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-amd64/armwallet ./cli/armwallet
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-amd64/armreconcile ./cli/armreconcile
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-amd64/armgui ./gui
 ```
 
 ### Linux / arm64 (Raspberry Pi, Orange Pi, Armbian):
 ```bash
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-arm64/armcoind ./main.go
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-arm64/armcoind .
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-arm64/armminer ./miner
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-arm64/armsend ./cli/armsend
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-arm64/armwallet ./cli/armwallet
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-arm64/armreconcile ./cli/armreconcile
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/linux-arm64/armgui ./gui
 ```
 
 ### Windows / amd64:
 ```bash
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/windows-amd64/armcoind.exe ./main.go
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/windows-amd64/armcoind.exe .
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/windows-amd64/armminer.exe ./miner
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/windows-amd64/armsend.exe ./cli/armsend
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/windows-amd64/armwallet.exe ./cli/armwallet
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/windows-amd64/armreconcile.exe ./cli/armreconcile
 # Package path './gui' links rsrc_windows_amd64.syso (manifest version 1.0.15.0 & icon) and dynamically loads WebView2Loader.dll at runtime
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid= -H windowsgui" -o dist/windows-amd64/armgui.exe ./gui
 cp gui/armgui.exe.manifest dist/windows-amd64/
@@ -95,10 +101,11 @@ cp gui/armgui.exe.manifest dist/windows-amd64/
 
 ### macOS / arm64 (Apple Silicon):
 ```bash
-GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/darwin-arm64/armcoind ./main.go
+GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/darwin-arm64/armcoind .
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/darwin-arm64/armminer ./miner
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/darwin-arm64/armsend ./cli/armsend
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/darwin-arm64/armwallet ./cli/armwallet
+GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/darwin-arm64/armreconcile ./cli/armreconcile
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid=" -o dist/darwin-arm64/armgui ./gui
 ```
 

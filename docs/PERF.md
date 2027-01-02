@@ -84,7 +84,7 @@ JSON hexadecimal encoding inflates raw ML-DSA-65 keys and signatures (`5,261` ra
 
 ## 7. `ArmaxHash v2` CPU Prefix Caching Benchmarks (`V2JobHasher`)
 
-To eliminate Stage-1 header prefix hashing and slice assembly per nonce across multi-thread CPU mining (`core/blockchain.go`, `miner/miner.go`), `v1.0.12` introduces stack-allocated `armaxhash.V2JobHasher` with inline `[768]byte` prefix caching (`NewV2JobHasher`, `UpdatePrefix`, `HashNonce`), paired with 64-byte cache-line padded worker counters (`_ [56]byte`) to prevent cross-core MESI false sharing.
+To eliminate Stage-1 header prefix hashing and slice assembly per nonce across multi-thread CPU mining (`core/blockchain.go`, `miner/miner.go`), `v1.0.12` introduced `armaxhash.V2JobHasher` (`NewV2JobHasher`, `UpdatePrefix`, `HashNonce`), paired with 64-byte cache-line padded worker counters (`_ [56]byte`) to prevent cross-core MESI false sharing. In `v1.0.15` (PR `#112`), `V2JobHasher` precomputes the BLAKE2b-512 midstate of the prefix and `NewV2JobHasher` returns `(*V2JobHasher, error)` while keeping `0 B/op`, `0 allocs/op` per `HashNonce`.
 
 Measured on a 284-byte canonical `ArmaxHash v2` header (`go test -run='^$' -bench='Benchmark(HashV2Canonical|V2JobHasherCanonical)' -benchtime=500ms -count=3 ./armaxhash` on `Intel(R) Core(TM) i5-8365U @ 1.60GHz`, Windows `amd64`):
 

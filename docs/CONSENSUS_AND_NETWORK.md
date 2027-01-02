@@ -244,7 +244,7 @@ Instead of private mining, the following transparent launch procedure is strongl
      - Existing identity files are never rotated automatically.
      - ECDSA P-256 and ML-DSA-65 identities interoperate in both directions.
    - Handshake size (measured by `TestP2PTLS_HandshakeSizeMainnetVsTestnet`, Go 1.27, in-memory, both directions combined): about 4 KB between Testnet P-256 identities and about 21 KB between Mainnet ML-DSA-65 identities with a client certificate (about 12 KB without one). Each ML-DSA-65 side sends roughly 10 KB, mostly its 1,952-byte public key and two 3,309-byte signatures (certificate and CertificateVerify).
-   - Before any TLS work, inbound connection attempts are limited per IP (burst 30, refill 5/s). Exhausting the limit refuses the connection without adding ban score.
+   - Before any TLS work, inbound connection attempts are limited per subnet (`/24` IPv4, `/48` IPv6; burst 30, refill 5/s). Exhausting the limit refuses the connection without adding ban score.
 
    TOFU pins the remote certificate public-key fingerprint after first contact; identity is not verified through a PKI/CA, so the initial contact remains vulnerable to an active man-in-the-middle unless fingerprints are distributed out-of-band.
 2. **Handshake:**
