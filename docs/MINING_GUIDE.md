@@ -183,7 +183,7 @@ Pool software that serves `armminer` must follow these field rules. All miners o
 | Job ID (`mining.notify` param `[0]`) | both | 1 to 128 printable ASCII characters without spaces. The same ID with other parameters is new work; an exact repetition is ignored. |
 | `prevHash`, `merkleRoot` (params `[1]`, `[2]`) | pool → miner | Exactly 64 **lowercase** hex characters each. |
 | Pool address (param `[3]`) | pool → miner | A valid address of the network that the miner runs on, in lowercase. |
-| Network target (param `[4]`) | pool → miner | Hex, at most 64 characters. Send all 64 lowercase characters, as in the block header, because the text itself is hashed. |
+| Network target (param `[4]`) | pool → miner | Exactly 64 **lowercase** hex characters, non-zero (canonical block header target, because the text itself is hashed). |
 | `ntime` (`mining.notify` param `[5]`) | both | **Required.** Unix seconds in **hexadecimal**, optional `0x` prefix. Decimal is not accepted, because every decimal string is also valid hex. `armminer` returns the same hex value on submit. |
 | Clean flag (param `[6]`) | pool → miner | `true`: the pool takes no more shares of earlier jobs, and `armminer` drops those it has not sent yet. `false`: they are still sent. |
 | Height (param `[7]`) | pool → miner | **Required.** Height of the block being mined, 1 or more. |

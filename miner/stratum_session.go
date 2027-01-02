@@ -454,17 +454,17 @@ func (s *stratumSession) startJob(job *StratumJob) {
 	ctx, stop := context.WithCancel(s.ctx)
 	s.stopJob = stop
 
-	const maxSafeStratumNonceMask int64 = (1 << 52) - 1
-	seqOffset := (s.jobSeq & 0xfff) << 20
+	partitionBase := deriveSessionNonceBase(s.link.extraNonce1)
+	jobSeq := s.jobSeq
 	s.jobSeq++
-	baseNonce := (deriveSessionNonceBase(s.link.extraNonce1) + seqOffset) & maxSafeStratumNonceMask
 	fmt.Printf("[%s] [Stratum Job] Height #%d (%s) | Job: %s | Pool Diff: %.4f\n",
 		clockLabel(), job.Height, poolText(job.PoWAlgo), job.JobID, s.target.Load().difficulty)
 
 	epoch := s.epoch.Load()
 	for i := 0; i < s.opts.threads; i++ {
+		startNonce := stratumWorkerStartNonce(partitionBase, jobSeq, i)
 		s.workers.Go(func() {
-			if err := s.hashJob(ctx, i, job, epoch, baseNonce+int64(i)); err != nil {
+			if err := s.hashJob(ctx, i, job, epoch, startNonce); err != nil {
 				s.cancel(fmt.Errorf("hashing job %s failed: %w", job.JobID, err))
 			}
 		})
@@ -500,9 +500,14 @@ func (s *stratumSession) hashJob(ctx context.Context, workerID int, job *Stratum
 	if mode == powModeArmaxHashV1 { // memory-hard, about a millisecond per hash
 		batchLimit = 1
 	}
+	step := int64(s.opts.threads)
+	if step < 1 {
+		step = 1
+	}
+	nonce &= maxSafeStratumNonceMask
 	var batch int64
 	target := s.workTarget(job)
-	for ; ; nonce += int64(s.opts.threads) {
+	for ; ; nonce = nextStratumNonce(nonce, step) {
 		if batch >= batchLimit {
 			s.slots.AddHashes(workerID, uint64(batch))
 			batch = 0
