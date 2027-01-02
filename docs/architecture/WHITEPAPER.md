@@ -195,7 +195,7 @@ Node operators and external mining software can inspect live consensus metrics:
 Armaxcoin provides an autonomous, multi-threaded CPU miner client (`armminer`) paired with shared optimization primitives in `armaxhash` and `core`:
 - Connects to one or more failover daemon nodes via `/getblocktemplate` (automatically waiting through `HTTP 503` syncing responses) or Stratum TCP/TLS endpoints (`stratum+tcp://`, `stratum+ssl://`, `stratum+tls://`).
 - Defaults worker count to physical CPU core count (`GetOptimalCPUWorkerThreads`) unless overridden by `-threads <N>`.
-- Uses stack-allocated `armaxhash.V2JobHasher` (`[768]byte` inline prefix buffer, `0 B/op`, `0 allocs/op`) across `core.Blockchain.MineBlockContext` and `armminer`, combined with 64-byte cache-line padded worker counters (`_ [56]byte`), 1s Sliding-EMA telemetry, and contiguous positive nonce partitions (`startNonce + int64(workerID)*(1<<36)`, JSON IEEE-754 `< 2^53` safe).
+- Uses `*armaxhash.V2JobHasher` (precomputed BLAKE2b-512 prefix midstate, `0 B/op`, `0 allocs/op` per `HashNonce`) across `core.Blockchain.MineBlockContext` and `armminer`, combined with 64-byte cache-line padded worker counters (`_ [56]byte`), 1s Sliding-EMA telemetry, and contiguous positive nonce partitions (`startNonce + int64(workerID)*(1<<36)`, JSON IEEE-754 `< 2^53` safe).
 - Listens for new network tips and explicit cancellations (`POST /mine/stop`, isolated atomic `stopState`) to abandon stale work cleanly with minimal latency.
 - Delivers an integrated hardware benchmark suite via `-benchmark`.
 

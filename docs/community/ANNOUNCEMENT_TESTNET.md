@@ -163,10 +163,11 @@ cd armax-coin
 # Verify Go toolchain
 go version
 
-# Compile all 5 binaries
-go build -o armcoind main.go
+# Compile all 6 binaries
+go build -o armcoind .
 go build -o armwallet ./cli/armwallet
 go build -o armsend ./cli/armsend
+go build -o armreconcile ./cli/armreconcile
 go build -o armminer ./miner
 CGO_ENABLED=0 go build -o armgui ./gui
 [/code]

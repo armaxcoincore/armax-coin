@@ -118,7 +118,7 @@ When connecting to `armcoind`, `armminer` supports three authentication mechanis
 ## 5. Performance & Multi-Thread CPU Optimization
 
 - **Integrated Prefix-Caching Engine (`armaxhash.V2JobHasher`):**
-  Both `core.Blockchain.MineBlockContext` and `armminer` (solo RPC + Stratum v1) use the stack-allocated `armaxhash.V2JobHasher` (`NewV2JobHasher`, `UpdatePrefix`, `HashNonce`) with an inline `[768]byte` buffer to cache the immutable ArmaxHash v2 Stage-1 prefix across nonces (`0 B/op`, `0 allocs/op`, bit-identical with `HashV2`).
+  Both `core.Blockchain.MineBlockContext` and `armminer` (solo RPC + Stratum v1) use `*armaxhash.V2JobHasher` (`NewV2JobHasher`, `UpdatePrefix`, `HashNonce`), which caches the precomputed BLAKE2b-512 midstate of the immutable ArmaxHash v2 Stage-1 prefix across nonces (`0 B/op`, `0 allocs/op` per `HashNonce`, bit-identical with `HashV2`).
 - **64-Byte Cache-Line Worker Slots & Sliding-EMA Telemetry (`miner/cpu_optimizer.go`, `core/blockchain.go`):**
   Per-thread counters use 64-byte cache-line padded `WorkerSlot` / `miningWorkerSlot` structs (`_ [56]byte`) and 1-second Sliding-EMA smoothing (`alpha = 0.3`), eliminating cross-core MESI cache-line false sharing during parallel hashing. Workers check cancellation via an isolated atomic `stopState` flag (every 256 hashes on fast PoW, every hash on Argon2id v1), and Stratum workers read target/job updates via lock-free `atomic.Pointer`.
 - **Contiguous Positive Nonce Partitions & Thread Selection (`GetOptimalCPUWorkerThreads`):**
