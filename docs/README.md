@@ -27,7 +27,8 @@ This documentation directory contains official user guides, operator manuals, sp
 
 ## 4. Release History
 
-- [Release Notes Overview (v1.0.14)](releases/RELEASE_NOTES.md): Top-level summary of the active Testnet release: node reliability and fork sync, P2P/TLS/RPC hardening, storage size reduction, keystore v2, and ArmaxHash vectors.
+- [Release Notes Overview (v1.0.15)](releases/RELEASE_NOTES.md): Top-level summary of the active Testnet release: P2P/sync/RPC hardening, core validation & state locks, ArmaxHash v2 midstate, Stratum/miner lifecycle hardening, wallet/CLI/GUI security, and release pipeline integrity.
+- [v1.0.15 Release Notes](releases/v1.0.15.md): P2P JSON/inflate/failover/address-book/TOFU/lifecycle hardening, RPC TLS 1.3 & loopback cookies, fork pre-validation & stored undo, locked balance/nonce reads, `BigIntToTarget` guards, `V2JobHasher` midstate (`*V2JobHasher, error`), Stratum canonical targets & wrapped nonces, wallet/CLI/GUI security, and strict release signing/hygiene gates.
 - [v1.0.14 Release Notes](releases/v1.0.14.md): Deadlock fixes, bounded fork staging, RPC credential transport, inbound TLS identity checks, undo pruning and store compaction, keystore format version 2, network-aware sends, canonical binary decoding, ArmaxHash vectors and portability CI, and upgrade notes.
 - [v1.0.13 Release Notes](releases/v1.0.13.md): P2P DoS & slot hardening, pre-snapshot storage verification, `Option 1A` / `Option 2A-i` rolling compatibility, wallet/GUI/miner security, and Track 6 adversarial & 375-tx benchmarks.
 - [v1.0.12 Release Notes](releases/v1.0.12.md): Desktop Wallet GUI v2 (`armgui` `"Waiting for Sync"` & System Tray), Node Sync Gate (`HTTP 503`), integrated multi-thread CPU optimization (`armaxhash.V2JobHasher`, padded worker slots), Stratum TLS, additive Node RPC, and Go `1.27.4`.
