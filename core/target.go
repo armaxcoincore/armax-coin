@@ -228,8 +228,12 @@ func GetASERTScheduleDrift(chain []Block, tipIndex int) (int64, bool) {
 	return drift, true
 }
 
-// HashMeetsTarget verifies whether a double-SHA256 hash value numerically satisfies the target ceiling (hashNum <= target)
+// HashMeetsTarget verifies whether a 256-bit hash value numerically satisfies the target ceiling (hashNum <= target).
+// Returns false if hashHex is invalid or if target is nil or negative.
 func HashMeetsTarget(hashHex string, target *big.Int) bool {
+	if target == nil || target.Sign() < 0 {
+		return false
+	}
 	hashBytes, err := hex.DecodeString(hashHex)
 	if err != nil || len(hashBytes) != 32 {
 		return false
